@@ -740,7 +740,7 @@ public final class MixinFit {
 			String atTarget = asString(value(at, "target"));
 			if (atTarget == null || atValue == null) continue;
 			if ("NEW".equals(atValue)) {
-				out.add(newAnchor(injector, m, atTarget, hits, target.methods));
+				out.add(newAnchor(injector, m, atTarget, hits, target.methods, declarations(resolver)));
 				continue;
 			}
 			if (!RESOLVABLE_AT.contains(atValue)) continue;
@@ -769,7 +769,7 @@ public final class MixinFit {
 					ClassNode completeTarget = withLocals.get();
 					if (completeTarget != null) wideningTarget = completeTarget;
 				}
-				anywhere = MixinAtWidenedCall.wouldMove(m, injector, wideningTarget.methods, atValue, atTarget) != null
+				anywhere = MixinAtWidenedCall.wouldMove(m, injector, wideningTarget.methods, atValue, atTarget, declarations(resolver)) != null
 						|| MixinWrapOperationShim.wouldWrap(mixin, m, target) != null
 						// …and MixinSubtypeOwnerRetarget's: the same call through another owner (Decoder.parse made as
 						// Codec.parse, Monster.lookAt made as Mob.lookAt through the field the base widened).
@@ -1660,7 +1660,7 @@ public final class MixinFit {
 	 * construction of the type inside the hit methods; other injector kinds only need the construction to exist.
 	 */
 	private static Anchor newAnchor(AnnotationNode injector, MethodNode handler, String atTarget, List<MethodNode> hits,
-			List<MethodNode> declared) {
+			List<MethodNode> declared, Function<String, ClassNode> owners) {
 		String type;
 		Type[] wanted = null;
 		if (atTarget.startsWith("(")) {
@@ -1706,7 +1706,7 @@ public final class MixinFit {
 			if (MixinAtWidenedCall.argumentBlind(injector.desc)) {
 				for (MethodNode hit : hits) if (MixinAtWidenedCall.widenedNewIn(hit, atTarget) != null) { resolved = true; break; }
 			}
-		} else if (!resolved && wanted != null && MixinAtWidenedCall.wouldMove(handler, injector, declared, "NEW", atTarget) != null) {
+		} else if (!resolved && wanted != null && MixinAtWidenedCall.wouldMove(handler, injector, declared, "NEW", atTarget, owners) != null) {
 			resolved = true;
 		}
 		if (resolved) return new Anchor("@At(NEW)", simple + where, true);
@@ -1819,6 +1819,17 @@ public final class MixinFit {
 		int flags = ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES | (withCode ? 0 : ClassReader.SKIP_CODE);
 		new ClassReader(bytes).accept(node, flags);
 		return node;
+	}
+
+	/**
+	 * A class's declarations without code, as the resolver serves it; null when unseen. What MixinAtWidenedCall reads off an
+	 * owner to tell apart widened forms of two of its overloads, as its rewrite reads the same owner off the base.
+	 */
+	private static Function<String, ClassNode> declarations(Function<String, byte[]> resolver) {
+		return internalName -> {
+			byte[] bytes = resolver.apply(internalName + ".class");
+			return bytes == null ? null : read(bytes, false);
+		};
 	}
 
 	/** {@code internalName} with everything, local variable tables included, as the adapters read it; null when unseen. */

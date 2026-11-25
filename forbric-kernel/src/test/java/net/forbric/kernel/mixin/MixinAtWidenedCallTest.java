@@ -176,7 +176,9 @@ class MixinAtWidenedCallTest {
 
 	/**
 	 * The restriction. {@code @WrapOperation}'s handler takes the call's own arguments, so a longer call means a
-	 * handler Mixin rejects — the mixin stops applying entirely, which is worse than the point not matching.
+	 * handler Mixin rejects — the mixin stops applying entirely, which is worse than the point not matching. This rule
+	 * never moves a wrap of a call by itself: MixinWrapOperationShim binds a well-shaped one with a wrapper, and this
+	 * handler is not one.
 	 */
 	@Test
 	void anInjectorWhoseHandlerMirrorsTheCallIsLeftAlone() {
@@ -538,7 +540,10 @@ class MixinAtWidenedCallTest {
 		return writer.toByteArray();
 	}
 
-	/** A wrap or redirect of NEW mirrors the constructor's arguments: never widened. */
+	/**
+	 * A wrap of NEW whose handler is not the named construction's shape — here fabric-particles' value handler under a
+	 * {@code @WrapOperation} — has nothing a wrapper could hand the construction's arguments to: never widened.
+	 */
 	@Test void aConstructorWrapIsNeverWidened() throws Exception {
 		ClassNode mixin = StagedFabricMixinFixture.mixin("fabric-particles-v1", "net/fabricmc/fabric/mixin/particle/EntityMixin");
 		AnnotationNode injector = MixinFit.injectorOf(StagedFabricMixinFixture.method(mixin, "modifyBlockStateParticleOption"));
@@ -546,6 +551,315 @@ class MixinAtWidenedCallTest {
 		ClassNode merged = StagedFabricMixinFixture.game("net/minecraft/world/entity/Entity", false);
 		assertEquals(0, MixinAtWidenedCall.widen(mixin, name -> merged));
 		assertEquals(PARTICLE_NEW, MixinFit.value(StagedFabricMixinFixture.at(mixin, "modifyBlockStateParticleOption"), "target"));
+	}
+
+	// ---- The carrier widened two overloads: the owner's declarations say which widened form is whose ----
+
+	private static final String OUTLINE = "p/Outline";
+	private static final String EXTRACTOR = "net/example/Extractor";
+	private static final String OUTLINE_SHORT = "(Lp/Pos;Z)Lp/Outline;";
+	private static final String OUTLINE_SHORT_WIDE = "(Lp/Pos;ZLjava/util/List;)Lp/Outline;";
+	private static final String OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;";
+	private static final String WRAP_OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;";
+	private static final String MODIFY_EXPRESSION_VALUE = "Lcom/llamalad7/mixinextras/injector/ModifyExpressionValue;";
+
+	/**
+	 * The owner: vanilla's short {@code (Pos, boolean)} and, unless {@code withoutLongVanillaForm}, its long
+	 * {@code (Pos, boolean, Shape, Shape)}; and each with the carrier's {@code List} appended.
+	 */
+	private static ClassNode outline(boolean withoutLongVanillaForm) {
+		ClassNode owner = new ClassNode();
+		owner.version = Opcodes.V21;
+		owner.access = Opcodes.ACC_PUBLIC;
+		owner.name = OUTLINE;
+		owner.superName = "java/lang/Object";
+		owner.methods = new ArrayList<>();
+		List<String> forms = new ArrayList<>(List.of("(Lp/Pos;Z)V", "(Lp/Pos;ZLp/Shape;Lp/Shape;)V", "(Lp/Pos;ZLjava/util/List;)V",
+				"(Lp/Pos;ZLp/Shape;Lp/Shape;Ljava/util/List;)V"));
+		if (withoutLongVanillaForm) forms.remove("(Lp/Pos;ZLp/Shape;Lp/Shape;)V");
+		for (String form : forms) {
+			MethodNode init = new MethodNode(Opcodes.ACC_PUBLIC, "<init>", form, null, null);
+			init.instructions.add(new InsnNode(Opcodes.RETURN));
+			owner.methods.add(init);
+		}
+		return owner;
+	}
+
+	/** The carrier's body: both of its constructions in widened forms, the long one first. */
+	private static ClassNode extractor() {
+		ClassNode target = new ClassNode();
+		target.version = Opcodes.V21;
+		target.access = Opcodes.ACC_PUBLIC;
+		target.name = EXTRACTOR;
+		target.superName = "java/lang/Object";
+		MethodNode extract = new MethodNode(Opcodes.ACC_PUBLIC, "extract", "()Lp/Outline;", null, null);
+		extract.instructions.add(construction("(Lp/Pos;ZLp/Shape;Lp/Shape;Ljava/util/List;)V"));
+		extract.instructions.add(new InsnNode(Opcodes.POP));
+		extract.instructions.add(construction("(Lp/Pos;ZLjava/util/List;)V"));
+		extract.instructions.add(new InsnNode(Opcodes.ARETURN));
+		target.methods = new ArrayList<>(List.of(extract));
+		return target;
+	}
+
+	private static org.objectweb.asm.tree.InsnList construction(String init) {
+		org.objectweb.asm.tree.InsnList code = new org.objectweb.asm.tree.InsnList();
+		code.add(new TypeInsnNode(Opcodes.NEW, OUTLINE));
+		code.add(new InsnNode(Opcodes.DUP));
+		for (Type argument : Type.getArgumentTypes(init)) {
+			code.add(new InsnNode(argument.getSort() == Type.BOOLEAN ? Opcodes.ICONST_0 : Opcodes.ACONST_NULL));
+		}
+		code.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, OUTLINE, "<init>", init, false));
+		return code;
+	}
+
+	/** One handler on {@code extract} with one {@code @At(atValue, atTarget)}, under {@code injectorDesc}. */
+	private static ClassNode outlineMixin(String injectorDesc, String handlerDesc, String atValue, String atTarget) {
+		ClassNode mixin = new ClassNode();
+		mixin.version = Opcodes.V21;
+		mixin.name = "com/example/OutlineMixin";
+		mixin.superName = "java/lang/Object";
+		AnnotationNode type = new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		type.values = new ArrayList<>(List.of("value", new ArrayList<>(List.of(Type.getObjectType(EXTRACTOR)))));
+		mixin.invisibleAnnotations = new ArrayList<>(List.of(type));
+		AnnotationNode at = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+		at.values = new ArrayList<>(List.of("value", atValue, "target", atTarget));
+		AnnotationNode injector = new AnnotationNode(injectorDesc);
+		injector.values = new ArrayList<>(List.of("method", new ArrayList<>(List.of("extract")), "at", new ArrayList<>(List.of(at))));
+		MethodNode handler = new MethodNode(Opcodes.ACC_PRIVATE, "handler", handlerDesc, null, null);
+		handler.visibleAnnotations = new ArrayList<>(List.of(injector));
+		Type returned = Type.getReturnType(handlerDesc);
+		handler.instructions.add(new InsnNode(returned.getSort() == Type.VOID ? Opcodes.RETURN : Opcodes.ACONST_NULL));
+		if (returned.getSort() != Type.VOID) handler.instructions.add(new InsnNode(Opcodes.ARETURN));
+		mixin.methods = new ArrayList<>(List.of(handler));
+		return mixin;
+	}
+
+	private static java.util.function.Function<String, ClassNode> outlineBase(boolean withoutLongVanillaForm) {
+		return name -> name.equals(OUTLINE) ? outline(withoutLongVanillaForm) : name.equals(EXTRACTOR) ? extractor() : null;
+	}
+
+	private static MixinFit.Result outlineVerdict(ClassNode mixin, boolean withoutLongVanillaForm) {
+		byte[] owner = bytes(outline(withoutLongVanillaForm)), target = bytes(extractor());
+		return MixinFit.evaluate(bytes(mixin), name -> name.equals(OUTLINE + ".class") ? owner : name.equals(EXTRACTOR + ".class") ? target : null);
+	}
+
+	private static String outlinePoint(ClassNode mixin) {
+		MethodNode carrying = mixin.methods.stream().filter(m -> MixinFit.injectorOf(m) != null).findFirst().orElseThrow();
+		return (String) MixinFit.value(MixinFit.atNodes(MixinFit.injectorOf(carrying)).getFirst(), "target");
+	}
+
+	/**
+	 * The construction behind a block outline: vanilla's short and long forms both gained the carrier's list, and the body
+	 * builds both widened forms. By prefix both are the short form widened; the owner declares the long vanilla form, and the
+	 * long widened form is that one's. The short point lands on the short widened construction, and reads FIT.
+	 */
+	@Test void aConstructionWidenedBesideALongerWidenedOverloadIsTheShortFormsWidening() {
+		ClassNode mixin = outlineMixin(MODIFY_EXPRESSION_VALUE, "(Lp/Outline;)Lp/Outline;", "NEW", OUTLINE_SHORT);
+		MixinFit.Result verdict = outlineVerdict(mixin, false);
+		assertEquals(1, MixinAtWidenedCall.widen(mixin, outlineBase(false)));
+		assertEquals(OUTLINE_SHORT_WIDE, outlinePoint(mixin));
+		assertEquals(MixinFit.Verdict.FIT, verdict.verdict(), verdict.reason());
+		assertNull(MixinAtWidenedCall.widenedNewIn(extractor().methods.getFirst(), OUTLINE_SHORT),
+				"read off the body alone, without the owner's declarations, the two widened forms stay ambiguous");
+	}
+
+	/** Control: an owner that does not declare the long vanilla form says nothing about whose either widened form is. */
+	@Test void withoutALongerDeclaredFormTwoWidenedConstructionsStayAmbiguous() {
+		ClassNode mixin = outlineMixin(MODIFY_EXPRESSION_VALUE, "(Lp/Outline;)Lp/Outline;", "NEW", OUTLINE_SHORT);
+		MixinFit.Result verdict = outlineVerdict(mixin, true);
+		assertEquals(0, MixinAtWidenedCall.widen(mixin, outlineBase(true)));
+		assertEquals(OUTLINE_SHORT, outlinePoint(mixin));
+		assertEquals(MixinFit.Verdict.PARTIAL, verdict.verdict(), verdict.reason());
+	}
+
+	private static final String DECORATING_BUF = "p/Buf";
+	private static final String DECORATE_SHORT = "L" + DECORATING_BUF + ";decorate(Lp/Access;)Lp/Fn;";
+
+	/** The same for a call: the owner declares {@code decorate(Access)} and {@code decorate(Access, Flags)}, each widened. */
+	@Test void aCallWidenedBesideALongerWidenedOverloadIsTheShortFormsWidening() {
+		ClassNode buf = new ClassNode();
+		buf.version = Opcodes.V21;
+		buf.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT;
+		buf.name = DECORATING_BUF;
+		buf.superName = "java/lang/Object";
+		buf.methods = new ArrayList<>();
+		for (String form : List.of("(Lp/Access;)Lp/Fn;", "(Lp/Access;Lp/Flags;)Lp/Fn;", "(Lp/Access;Lp/Type;)Lp/Fn;",
+				"(Lp/Access;Lp/Flags;Lp/Type;)Lp/Fn;")) {
+			MethodNode declared = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "decorate", form, null, null);
+			declared.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+			declared.instructions.add(new InsnNode(Opcodes.ARETURN));
+			buf.methods.add(declared);
+		}
+		ClassNode target = new ClassNode();
+		target.version = Opcodes.V21;
+		target.name = EXTRACTOR;
+		target.superName = "java/lang/Object";
+		MethodNode extract = new MethodNode(Opcodes.ACC_PUBLIC, "extract", "()V", null, null);
+		for (String form : List.of("(Lp/Access;Lp/Flags;Lp/Type;)Lp/Fn;", "(Lp/Access;Lp/Type;)Lp/Fn;")) {
+			for (Type argument : Type.getArgumentTypes(form)) extract.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+			extract.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DECORATING_BUF, "decorate", form, true));
+			extract.instructions.add(new InsnNode(Opcodes.POP));
+		}
+		extract.instructions.add(new InsnNode(Opcodes.RETURN));
+		target.methods = new ArrayList<>(List.of(extract));
+		ClassNode mixin = outlineMixin("Lorg/spongepowered/asm/mixin/injection/Inject;",
+				"(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", "INVOKE", DECORATE_SHORT);
+		byte[] bufBytes = bytes(buf), targetBytes = bytes(target);
+		MixinFit.Result verdict = MixinFit.evaluate(bytes(mixin),
+				name -> name.equals(DECORATING_BUF + ".class") ? bufBytes : name.equals(EXTRACTOR + ".class") ? targetBytes : null);
+		assertEquals(1, MixinAtWidenedCall.widen(mixin, name -> name.equals(DECORATING_BUF) ? buf : name.equals(EXTRACTOR) ? target : null));
+		assertEquals("L" + DECORATING_BUF + ";decorate(Lp/Access;Lp/Type;)Lp/Fn;", outlinePoint(mixin));
+		assertEquals(MixinFit.Verdict.FIT, verdict.verdict(), verdict.reason());
+	}
+
+	/**
+	 * A {@code @WrapOperation} of the short construction: its handler takes the short form's arguments, so the point moves
+	 * only with a wrapper. The handler keeps its name and annotation on a method shaped for the widened construction, whose
+	 * {@code @Local} capture moves with it; the original is set aside and is handed the arguments it was written for, with
+	 * an {@code Operation} that appends the call site's list ({@code KernelWrapOperations.reordered}).
+	 */
+	@Test void aConstructionWrapMovesThroughAWrapperThatHandsOnTheAppendedArguments() {
+		ClassNode mixin = wrapOfShortOutline();
+		MixinFit.Result verdict = outlineVerdict(mixin, false);
+		assertEquals(1, MixinAtWidenedCall.widen(mixin, outlineBase(false)));
+		MethodNode outer = mixin.methods.stream().filter(m -> m.name.equals("handler")).findFirst().orElseThrow();
+		assertEquals("(Lp/Pos;ZLjava/util/List;" + OPERATION + "Lp/State;)Lp/Outline;", outer.desc);
+		assertEquals(WRAP_OPERATION, MixinFit.injectorOf(outer).desc);
+		assertEquals(OUTLINE_SHORT_WIDE, outlinePoint(mixin));
+		assertEquals("Lcom/llamalad7/mixinextras/sugar/Local;", outer.invisibleParameterAnnotations[4].getFirst().desc,
+				"the capture moves with its parameter");
+		assertTrue(outer.instructions.toArray().length > 0 && java.util.Arrays.stream(outer.instructions.toArray()).anyMatch(insn ->
+				insn instanceof MethodInsnNode call && call.name.equals("reordered")), "the Operation is wrapped");
+		String aside = MixinHandlerShim.asideName(mixin.name, "handler", MixinHandlerShim.INNER_SUFFIX);
+		MethodNode inner = mixin.methods.stream().filter(m -> m.name.equals(aside)).findFirst().orElseThrow();
+		assertEquals("(Lp/Pos;Z" + OPERATION + "Lp/State;)Lp/Outline;", inner.desc);
+		assertNull(MixinFit.injectorOf(inner), "the original gives its annotation to the wrapper");
+		assertEquals(MixinFit.Verdict.FIT, verdict.verdict(), verdict.reason());
+		assertEquals(0, MixinAtWidenedCall.widen(mixin, outlineBase(false)), "a second pass changes nothing");
+	}
+
+	/**
+	 * The wrapper is made only for a handler whose shape is the named construction's: its arguments first, unannotated,
+	 * then the Operation, returning the constructed type; one point, no ordinal; and not with the rule switched off.
+	 */
+	@Test void aConstructionWrapOfAnotherShapeOrSwitchedOffStaysAsCompiled() {
+		List<java.util.function.Consumer<ClassNode>> spoilers = List.of(
+				mixin -> mixin.methods.getFirst().desc = "(Lp/Pos;Z" + OPERATION + "Lp/State;)Ljava/lang/Object;",
+				mixin -> mixin.methods.getFirst().desc = "(Lp/Pos;" + OPERATION + "Lp/State;)Lp/Outline;",
+				mixin -> mixin.methods.getFirst().invisibleParameterAnnotations[1] = List.of(new AnnotationNode("Lcom/llamalad7/mixinextras/sugar/Local;")),
+				mixin -> MixinFit.atNodes(MixinFit.injectorOf(mixin.methods.getFirst())).getFirst().values.addAll(List.of("ordinal", 0)),
+				mixin -> mixin.methods.getFirst().access |= Opcodes.ACC_STATIC);
+		for (int i = 0; i < spoilers.size(); i++) {
+			ClassNode mixin = wrapOfShortOutline();
+			spoilers.get(i).accept(mixin);
+			assertEquals(0, MixinAtWidenedCall.widen(mixin, outlineBase(false)), "spoiler " + i);
+			assertEquals(OUTLINE_SHORT, outlinePoint(mixin), "spoiler " + i);
+		}
+		System.setProperty(MixinAtWidenedCall.WRAP_PROPERTY, "off");
+		try {
+			ClassNode mixin = wrapOfShortOutline();
+			MixinFit.Result verdict = outlineVerdict(mixin, false);
+			assertEquals(0, MixinAtWidenedCall.widen(mixin, outlineBase(false)));
+			assertEquals(MixinFit.Verdict.PARTIAL, verdict.verdict(), verdict.reason());
+			assertEquals(1, verdict.unresolved().stream().filter(u -> u.contains("handler wraps a 2-arg constructor")).count(),
+					verdict.unresolved().toString());
+		} finally {
+			System.clearProperty(MixinAtWidenedCall.WRAP_PROPERTY);
+		}
+	}
+
+	/** {@code (Pos, boolean, Operation, @Local(ordinal = 0) State) -> Outline}, wrapping the short construction. */
+	@SuppressWarnings("unchecked")
+	private static ClassNode wrapOfShortOutline() {
+		ClassNode mixin = outlineMixin(WRAP_OPERATION, "(Lp/Pos;Z" + OPERATION + "Lp/State;)Lp/Outline;", "NEW", OUTLINE_SHORT);
+		AnnotationNode local = new AnnotationNode("Lcom/llamalad7/mixinextras/sugar/Local;");
+		local.values = new ArrayList<>(List.of("ordinal", 0));
+		MethodNode handler = mixin.methods.getFirst();
+		handler.invisibleParameterAnnotations = new List[4];
+		handler.invisibleParameterAnnotations[3] = new ArrayList<>(List.of(local));
+		return mixin;
+	}
+
+	/**
+	 * A fixed-index {@code @ModifyArg} whose other parameter is a MixinExtras {@code @Share}: a value the target method shares
+	 * among its handlers, neither an argument of the call nor a local of the method, so it says nothing about the call and
+	 * the point moves as a single-argument handler's does. A {@code @Share} on what is not a reference type, or beside a
+	 * {@code @Local}, still keeps the point as compiled.
+	 */
+	@SuppressWarnings("unchecked")
+	@Test void aSharedSugarParameterDoesNotDescribeTheWidenedCall() {
+		String shared = "(Ljava/util/List;Lcom/llamalad7/mixinextras/sugar/ref/LocalRef;)Ljava/util/List;";
+		AnnotationNode share = new AnnotationNode("Lcom/llamalad7/mixinextras/sugar/Share;");
+		share.values = new ArrayList<>(List.of("value", "usedResources"));
+		ClassNode mixin = mixin("Lorg/spongepowered/asm/mixin/injection/ModifyArg;");
+		MethodNode handler = mixin.methods.getFirst();
+		handler.desc = shared;
+		handler.visibleAnnotations.getFirst().values.addAll(List.of("index", 0));
+		handler.invisibleParameterAnnotations = new List[2];
+		handler.invisibleParameterAnnotations[1] = List.of(share);
+		assertEquals(1, MixinAtWidenedCall.widen(mixin, name -> targetClass(LONG_DESC)));
+		assertEquals(MOVED, atTarget(mixin));
+
+		ClassNode notARef = mixin("Lorg/spongepowered/asm/mixin/injection/ModifyArg;");
+		notARef.methods.getFirst().desc = "(Ljava/util/List;Ljava/lang/Object;)Ljava/util/List;";
+		notARef.methods.getFirst().visibleAnnotations.getFirst().values.addAll(List.of("index", 0));
+		notARef.methods.getFirst().invisibleParameterAnnotations = new List[2];
+		notARef.methods.getFirst().invisibleParameterAnnotations[1] = List.of(share);
+		assertEquals(0, MixinAtWidenedCall.widen(notARef, name -> targetClass(LONG_DESC)), "@Share on what is no LocalRef");
+
+		ClassNode withLocal = mixin("Lorg/spongepowered/asm/mixin/injection/ModifyArg;");
+		withLocal.methods.getFirst().desc = shared;
+		withLocal.methods.getFirst().visibleAnnotations.getFirst().values.addAll(List.of("index", 0));
+		withLocal.methods.getFirst().invisibleParameterAnnotations = new List[2];
+		withLocal.methods.getFirst().invisibleParameterAnnotations[1] = List.of(share, new AnnotationNode("Lcom/llamalad7/mixinextras/sugar/Local;"));
+		assertEquals(0, MixinAtWidenedCall.widen(withLocal, name -> targetClass(LONG_DESC)), "@Share beside @Local");
+	}
+
+	private static final String BLOCK_OUTLINE = "net/minecraft/client/renderer/state/level/BlockOutlineRenderState";
+	private static final String LEVEL_EXTRACTOR = "net/minecraft/client/renderer/extract/LevelExtractor";
+	private static final String OUTLINE_ARGS = "Lnet/minecraft/core/BlockPos;ZZLnet/minecraft/world/phys/shapes/VoxelShape;";
+	private static final String SHAPES = "Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;"
+			+ "Lnet/minecraft/world/phys/shapes/VoxelShape;";
+
+	/**
+	 * The staged base's block outline: the extractor builds the outline state only through the carrier's two widened
+	 * constructors, and the state still declares both vanilla forms. A wrap of vanilla's four-argument form, shaped as a
+	 * highlight library writes it, lands on the five-argument widened one and reads FIT; a point on the seven-argument
+	 * vanilla form still lands on the eight-argument one, as it always did.
+	 */
+	@SuppressWarnings("unchecked")
+	@Test void theStagedOutlineConstructionsEachMoveToTheirOwnWidenedForm() throws Exception {
+		ClassNode extractor = StagedFabricMixinFixture.game(LEVEL_EXTRACTOR, false);
+		ClassNode state = StagedFabricMixinFixture.game(BLOCK_OUTLINE, false);
+		java.util.function.Function<String, ClassNode> base = name -> name.equals(LEVEL_EXTRACTOR) ? extractor
+				: name.equals(BLOCK_OUTLINE) ? state : null;
+		java.util.function.Function<String, byte[]> resolver = name -> name.equals(LEVEL_EXTRACTOR + ".class")
+				? StagedFabricMixinFixture.bytes(extractor) : name.equals(BLOCK_OUTLINE + ".class") ? StagedFabricMixinFixture.bytes(state) : null;
+
+		ClassNode wrap = stagedOutlineMixin(WRAP_OPERATION, "(" + OUTLINE_ARGS + OPERATION
+				+ "Lnet/minecraft/world/level/block/state/BlockState;)L" + BLOCK_OUTLINE + ";", "(" + OUTLINE_ARGS + ")L" + BLOCK_OUTLINE + ";");
+		AnnotationNode local = new AnnotationNode("Lcom/llamalad7/mixinextras/sugar/Local;");
+		local.values = new ArrayList<>(List.of("ordinal", 0));
+		wrap.methods.getFirst().invisibleParameterAnnotations = new List[6];
+		wrap.methods.getFirst().invisibleParameterAnnotations[5] = List.of(local);
+		MixinFit.Result verdict = MixinFit.evaluate(StagedFabricMixinFixture.bytes(wrap), resolver);
+		assertEquals(MixinFit.Verdict.FIT, verdict.verdict(), verdict.reason());
+		assertEquals(1, MixinAtWidenedCall.widen(wrap, base));
+		assertEquals("(" + OUTLINE_ARGS + "Ljava/util/List;)L" + BLOCK_OUTLINE + ";", outlinePoint(wrap));
+
+		ClassNode longForm = stagedOutlineMixin(MODIFY_EXPRESSION_VALUE, "(L" + BLOCK_OUTLINE + ";)L" + BLOCK_OUTLINE + ";",
+				"(" + OUTLINE_ARGS + SHAPES + ")L" + BLOCK_OUTLINE + ";");
+		assertEquals(1, MixinAtWidenedCall.widen(longForm, base));
+		assertEquals("(" + OUTLINE_ARGS + SHAPES + "Ljava/util/List;)L" + BLOCK_OUTLINE + ";", outlinePoint(longForm));
+	}
+
+	private static ClassNode stagedOutlineMixin(String injectorDesc, String handlerDesc, String atTarget) {
+		ClassNode mixin = outlineMixin(injectorDesc, handlerDesc, "NEW", atTarget);
+		AnnotationNode type = mixin.invisibleAnnotations.getFirst();
+		type.values.set(1, new ArrayList<>(List.of(Type.getObjectType(LEVEL_EXTRACTOR))));
+		AnnotationNode injector = MixinFit.injectorOf(mixin.methods.getFirst());
+		injector.values.set(1, new ArrayList<>(List.of("extractBlockOutline")));
+		return mixin;
 	}
 
 	/** A target class whose {@code <clinit>} makes one call to {@code OWNER.codec} with {@code descriptor}. */

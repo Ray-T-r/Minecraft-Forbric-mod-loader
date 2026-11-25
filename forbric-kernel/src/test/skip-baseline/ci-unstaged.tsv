@@ -597,6 +597,7 @@ test	net.forbric.kernel.mixin.MixinAtWidenedCallTest	actualFabricRegistryListRep
 test	net.forbric.kernel.mixin.MixinAtWidenedCallTest	actualFabricTagReplacementKeepsItsBuilderCaptureOnTheExpandedConstructor()	[fixture:staged] actual Fabric API and staged game required
 test	net.forbric.kernel.mixin.MixinAtWidenedCallTest	everyRedirectableRowIsAStaticCallBesideTheVanillaFormItWidened()	[fixture:staged] staged base required
 test	net.forbric.kernel.mixin.MixinAtWidenedCallTest	fabricParticlesDustFollowsNeoForgesPositionedConstructor()	[fixture:staged] actual Fabric API fixture required
+test	net.forbric.kernel.mixin.MixinAtWidenedCallTest	theStagedOutlineConstructionsEachMoveToTheirOwnWidenedForm()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinAtWidenedCallTest	theVerdictAgreesWithTheRewrite()	[fixture:staged] actual Fabric API fixture required
 test	net.forbric.kernel.mixin.MixinBlockInteractionCaptureTest	aBreakControlCapturingWhatNoNativeLocalHoldsStays()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.mixin.MixinBlockInteractionCaptureTest	aBreakControlWithOtherCapturesIsHandedEachWhereThePlatformsCallStands()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar

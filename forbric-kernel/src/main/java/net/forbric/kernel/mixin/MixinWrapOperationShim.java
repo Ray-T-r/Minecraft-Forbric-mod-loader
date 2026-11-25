@@ -60,6 +60,10 @@ import net.forbric.kernel.util.ForbricLog;
  * would make the mapping a guess, and a guess here hands a handler the wrong object silently; it is refused, like a
  * {@code @Group}, a slice, an ordinal, a static-ness the handler does not match, or a handler whose parameters are not
  * (receiver, arguments, Operation, trailing captures). {@code -Dforbric.wrapOperationShim=off} wraps nothing.
+ *
+ * <p>A wrap of a construction the carrier widened is decided by {@link MixinAtWidenedCall}, which moves its
+ * {@code @At(NEW)} and asks {@link #wrapWidenedConstruction} for the same wrapper with no receiver
+ * ({@code -Dforbric.mixinAtWidenWrap=off} there).
  */
 public final class MixinWrapOperationShim {
 	public static final String PROPERTY = "forbric.wrapOperationShim";
@@ -87,7 +91,7 @@ public final class MixinWrapOperationShim {
 		if(params.length<receiver+wanted.length+1||!params[receiver+wanted.length].equals(Type.getObjectType(OPERATION)))return 0;
 		for(int i=0;i<wanted.length;i++)if(!params[receiver+i].equals(wanted[i]))return 0;
 		var renamed=new MixinAtWidenedCall.Member(live.owner,live.name,old.descriptor());
-		mixin.methods.add(wrap(mixin,handler,new Plan(injector,at,renamed,live.desc,mapping,receiver==0,null)));return 1;
+		mixin.methods.add(wrap(mixin,handler,new Plan(injector,at,renamed,live.desc,mapping,receiver==0,null,null)));return 1;
 	}
 
 	static boolean enabled() {
@@ -124,18 +128,44 @@ public final class MixinWrapOperationShim {
 		ClassNode view = new ClassNode();
 		view.methods = new ArrayList<>(declared);
 		Plan plan = plan(mixinName, handler, List.of(view), null);
-		return plan == null ? null : "L" + plan.named().owner() + ";" + plan.named().name() + plan.merged();
+		return plan == null ? null : plan.point();
 	}
 
 	public static String wouldWrap(ClassNode mixin, MethodNode handler, ClassNode target) {
 		if (!enabled()) return null;
 		Plan plan = plan(mixin.name, handler, List.of(target), target);
-		return plan == null ? null : "L" + plan.named().owner() + ";" + plan.named().name() + plan.merged();
+		return plan == null ? null : plan.point();
 	}
 
-	/** One wrap, decided: the injector and its point, the call it named, the current call, and the argument mapping. */
+	/**
+	 * One wrap, decided: the injector and its point, the call it named, the current call, and the argument mapping.
+	 * {@code construction} is the {@code @At(NEW)} target the point now names when the wrapped operation is a
+	 * construction, null for a call.
+	 */
 	private record Plan(AnnotationNode injector, AnnotationNode at, MixinAtWidenedCall.Member named, String merged,
-			int[] mapping, boolean staticCall, Integer ordinal) {
+			int[] mapping, boolean staticCall, Integer ordinal, String construction) {
+		/** The {@code @At} target of the current operation. */
+		String point() {
+			return construction != null ? construction : "L" + named.owner() + ";" + named.name() + merged;
+		}
+	}
+
+	/**
+	 * The wrapper for a {@code @WrapOperation} of a construction {@link MixinAtWidenedCall} moved from {@code named} to
+	 * {@code moved} (both {@code @At(NEW)} constructor targets, the second the first with the carrier's arguments
+	 * appended): built as a call's wrapper is, with no receiver — the handler is set aside under its own arguments and an
+	 * {@code Operation} that hands the construction the call site's appended ones. MixinAtWidenedCall decided the shape.
+	 */
+	static MethodNode wrapWidenedConstruction(ClassNode mixin, MethodNode handler, AnnotationNode injector, String named,
+			String moved) {
+		Type type = Type.getReturnType(named);
+		Type[] wanted = Type.getArgumentTypes(named);
+		String merged = Type.getMethodDescriptor(Type.VOID_TYPE, Type.getArgumentTypes(moved));
+		int[] mapping = argumentMapping(wanted, Type.getArgumentTypes(merged));
+		MixinAtWidenedCall.Member constructor = new MixinAtWidenedCall.Member(type.getInternalName(), "<init>",
+				Type.getMethodDescriptor(Type.VOID_TYPE, wanted));
+		return wrap(mixin, handler, new Plan(injector, MixinFit.atNodes(injector).getFirst(), constructor, merged, mapping, true,
+				null, moved));
 	}
 
 	private static Plan plan(String mixinName, MethodNode handler, List<ClassNode> classes, ClassNode target) {
@@ -198,7 +228,7 @@ public final class MixinWrapOperationShim {
 		for (MethodNode body : bodies) {
 			if (handlerStatic != ((body.access & Opcodes.ACC_STATIC) != 0)) return null;
 		}
-		return new Plan(injector, at, named, merged, mapping, staticCall, ordinal);
+		return new Plan(injector, at, named, merged, mapping, staticCall, ordinal, null);
 	}
 
 	/** Builds the outer handler along {@code plan} and turns {@code handler} into its inner one. */
@@ -273,7 +303,7 @@ public final class MixinWrapOperationShim {
 		outer.maxStack = 8 + slot * 2;
 
 		for (int i = 0; i + 1 < at.values.size(); i += 2) {
-			if ("target".equals(at.values.get(i))) at.values.set(i + 1, "L" + named.owner() + ";" + named.name() + merged);
+			if ("target".equals(at.values.get(i))) at.values.set(i + 1, plan.point());
 			if ("ordinal".equals(at.values.get(i)) && plan.ordinal() != null) at.values.set(i + 1, plan.ordinal());
 		}
 		if (plan.ordinal() != null) CurrentBodyOrdinals.mark(outer);
@@ -288,9 +318,16 @@ public final class MixinWrapOperationShim {
 		handler.invisibleAnnotations = without(handler.invisibleAnnotations, injector.desc);
 		handler.visibleParameterAnnotations = null;
 		handler.invisibleParameterAnnotations = null;
-		ForbricLog.info("[Forbric/Mixin] %s: %s now wraps %s%s — the surviving carrier's form of the call it was written for "
-				+ "(%s), and hands the handler its own argument order", mixin.name.replace('/', '.'), outer.name,
-				named.name(), merged, named.descriptor());
+		if (plan.construction() != null) {
+			ForbricLog.info("[Forbric/Mixin] %s: %s wraps NEW %s%s — the surviving carrier's form of the construction it was "
+					+ "written for (%s), with the arguments the carrier appended; the handler is handed the arguments it was "
+					+ "written for, and the construction it asks for gets the appended ones as the call site had them",
+					mixin.name.replace('/', '.'), outer.name, named.owner().replace('/', '.'), merged, named.descriptor());
+		} else {
+			ForbricLog.info("[Forbric/Mixin] %s: %s now wraps %s%s — the surviving carrier's form of the call it was written for "
+					+ "(%s), and hands the handler its own argument order", mixin.name.replace('/', '.'), outer.name,
+					named.name(), merged, named.descriptor());
+		}
 		return outer;
 	}
 
