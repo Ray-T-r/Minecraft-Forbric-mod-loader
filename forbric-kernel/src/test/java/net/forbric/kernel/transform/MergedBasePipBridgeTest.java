@@ -36,6 +36,7 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
@@ -115,6 +116,7 @@ class MergedBasePipBridgeTest {
 		MethodNode init = method(node, "<init>");
 		int pools = 0;
 		int plain = 0;
+		int built = 0;
 		for (AbstractInsnNode insn : init.instructions) {
 			if (!(insn instanceof MethodInsnNode call)) continue;
 			if ("createPools".equals(call.name)) {
@@ -123,16 +125,25 @@ class MergedBasePipBridgeTest {
 						"the real pool must never receive Physics Mod's plain renderer instances");
 				pools++;
 			}
-			if (helper.equals(call.owner) && "build".equals(call.name)) {
-				assertEquals("(Ljava/util/List;)Ljava/util/Map;", call.desc);
+			if (helper.equals(call.owner) && "putRenderers".equals(call.name)) {
+				assertEquals("(Ljava/lang/Object;Ljava/util/List;)V", call.desc);
 				assertTrue(call.getPrevious() instanceof VarInsnNode load
 						&& load.getOpcode() == Opcodes.ALOAD && load.var == 3,
 						"the plain map must receive the original constructor argument, including guest renderers");
 				plain++;
 			}
+			// Vanilla's last call, made by the constructor itself on vanilla's builder local and assigned to the plain field.
+			if ("com/google/common/collect/ImmutableMap$Builder".equals(call.owner) && "buildOrThrow".equals(call.name)) {
+				assertTrue(call.getPrevious() instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD
+						&& load.var == Type.getArgumentsAndReturnSizes(init.desc) >> 2, "built from the builder in vanilla's slot");
+				assertTrue(call.getNext() instanceof FieldInsnNode put && put.getOpcode() == Opcodes.PUTFIELD
+						&& "pictureInPictureRenderers".equals(put.name), "the built map is the plain field's");
+				built++;
+			}
 		}
 		assertEquals(1, pools);
 		assertEquals(1, plain);
+		assertEquals(1, built);
 		assertTrue(calls(method(node, "close"), helper, "close"));
 		assertTrue(!calls(method(node, "render"), helper, "close"),
 				"plain renderers must survive unused frames");

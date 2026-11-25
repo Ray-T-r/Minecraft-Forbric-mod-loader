@@ -19,7 +19,6 @@ package net.forbric.kernel.runtime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -70,32 +69,31 @@ public final class KernelForgePipRenderers {
 		return registrations;
 	}
 
-	/** Keeps the exact renderer instances supplied by constructor mixins, in the order the list holds them. */
-	public static Map<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>> build(List<?> mixed) {
-		Map<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>> renderers = new LinkedHashMap<>();
+	/**
+	 * Vanilla's loop in {@code GuiRenderer.<init>}: puts the constructor list's renderer instances into the builder the
+	 * constructor makes where vanilla makes it (which guest injectors may have replaced, wrapped or already filled), in
+	 * the order the list holds them, keyed by their render-state class. NeoForge's registrations in the same list are
+	 * left to {@link #poolRegistrations(List)}.
+	 *
+	 * <p>The constructor then builds the map itself with vanilla's {@code buildOrThrow()}, on vanilla's builder local, so
+	 * an injector at that last call (and a local capture there) finds what it finds on vanilla; a state class put twice
+	 * throws there exactly as it does on vanilla. {@code builder} is typed {@code Object} so that this entry point, which
+	 * the game's own constructor calls, can be listed in {@code KernelRuntimeClasses}: Guava's type is the game's, and
+	 * the boot side cannot name it.
+	 */
+	@SuppressWarnings("unchecked")
+	public static void putRenderers(Object builder, List<?> mixed) {
+		ImmutableMap.Builder<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>> plain =
+				(ImmutableMap.Builder<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>>) builder;
 		int direct = 0;
 		for (Object value : mixed) {
 			if (value instanceof PictureInPictureRenderer<?> renderer) {
-				renderers.put(renderer.getRenderStateClass(), renderer);
+				plain.put(renderer.getRenderStateClass(), renderer);
 				direct++;
 			}
 		}
 		if (direct > 0) ForbricLog.info("[Forbric/PipRenderers] retained %d constructor-supplied renderer(s) "
 				+ "in the plain map, separate from NeoForge's pools", direct);
-		return renderers;
-	}
-
-	/**
-	 * The plain map from the builder {@code GuiRenderer.<init>} makes where vanilla makes it — which guest injectors may
-	 * have replaced, wrapped or filled — plus the constructor list's renderers
-	 * ({@link #build(List)}). A state class registered twice keeps the later renderer, as {@link #build(List)} always
-	 * has: never a throw inside the game's own constructor.
-	 */
-	public static Map<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>> complete(
-			ImmutableMap.Builder<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>> builder,
-			Map<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>> registered) {
-		builder.putAll(registered);
-		return builder.buildKeepingLast();
 	}
 
 	/** NeoForge's close() only closes pools; plain renderers retain vanilla's whole-GuiRenderer lifetime. */

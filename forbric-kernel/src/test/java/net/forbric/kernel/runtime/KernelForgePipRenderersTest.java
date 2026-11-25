@@ -40,8 +40,11 @@ class KernelForgePipRenderersTest {
 						 public static Builder builder() { return new Builder(); }
 						 public static class Builder {
 						  private final ImmutableMap values = new ImmutableMap();
-						  public void put(Object key, Object value) { values.put(key, value); }
-						  public ImmutableMap buildKeepingLast() { return values; }
+						  public Builder put(Object key, Object value) {
+						   if (values.putIfAbsent(key, value) != null) throw new IllegalArgumentException("Multiple entries with same key: " + key);
+						   return this;
+						  }
+						  public ImmutableMap buildOrThrow() { return values; }
 						 }
 						}
 						""",
@@ -74,9 +77,13 @@ class KernelForgePipRenderersTest {
 			Class<?> bridge = loader.loadClass("net.forbric.kernel.runtime.KernelForgePipRenderers");
 			Object renderer = loader.loadClass("net.minecraft.client.gui.render.pip.PictureInPictureRenderer").getConstructor().newInstance();
 			Object registration = loader.loadClass("net.neoforged.neoforge.client.gui.PictureInPictureRendererRegistration").getConstructor().newInstance();
+			Class<?> immutableMap = loader.loadClass("com.google.common.collect.ImmutableMap");
 			for (List<?> input : List.of(List.of(), List.of(renderer), List.of(registration), List.of(registration, renderer))) {
 				List<?> pools = (List<?>) bridge.getMethod("poolRegistrations", List.class).invoke(null, input);
-				Map<?, ?> plain = (Map<?, ?>) bridge.getMethod("build", List.class).invoke(null, input);
+				// As GuiRenderer.<init> calls it: on the builder it made, which it then builds itself.
+				Object builder = immutableMap.getMethod("builder").invoke(null);
+				bridge.getMethod("putRenderers", Object.class, List.class).invoke(null, builder, input);
+				Map<?, ?> plain = (Map<?, ?>) builder.getClass().getMethod("buildOrThrow").invoke(builder);
 				assertEquals(input.contains(registration) ? List.of(registration) : List.of(), pools);
 				assertEquals(input.contains(renderer) ? 1 : 0, plain.size(), "only the constructor list's renderers go in");
 				if (input.contains(renderer)) assertSame(renderer, plain.get(renderer.getClass()));

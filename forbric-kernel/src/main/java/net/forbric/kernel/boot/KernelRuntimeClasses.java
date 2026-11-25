@@ -202,10 +202,10 @@ public final class KernelRuntimeClasses {
 		// NeoForge's recipe-sync payload without the recipes their own serializer cannot encode; CommonHooks.sendRecipes.
 		CLASSES.put("net.forbric.kernel.runtime.KernelRecipeSync", new Entry(Origin.COMPILED, List.of()));
 		// Vanilla's plain picture-in-picture map. NeoForge's GuiRenderer's constructor and close() call these
-		// directly, so a renamed entry point here is a NoSuchMethodError inside the game's own constructor. complete()
-		// is not listed: it takes Guava's ImmutableMap.Builder, a game-side type this boot class cannot name.
+		// directly, so a renamed entry point here is a NoSuchMethodError inside the game's own constructor. putRenderers
+		// takes Guava's ImmutableMap.Builder as an Object for exactly this list: a game-side type this boot class cannot name.
 		CLASSES.put("net.forbric.kernel.runtime.KernelForgePipRenderers", new Entry(Origin.COMPILED, List.of(
-				new Call("build", java.util.Map.class, List.class),
+				new Call("putRenderers", void.class, Object.class, List.class),
 				new Call("poolRegistrations", List.class, List.class),
 				new Call("close", void.class, java.util.Map.class))));
 		// The kernel's own server duties (KernelServerDutiesInstaller): the game instance, the server-started work, the

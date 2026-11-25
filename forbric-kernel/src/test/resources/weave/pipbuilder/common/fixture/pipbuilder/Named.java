@@ -9,6 +9,7 @@ public final class Named extends PictureInPictureRenderer<PictureInPictureRender
 	public interface FrameState extends PictureInPictureRenderState { }
 	public interface PlateState extends PictureInPictureRenderState { }
 	public interface DialState extends PictureInPictureRenderState { }
+	public interface GaugeState extends PictureInPictureRenderState { }
 
 	private final String name;
 	private final Class<? extends PictureInPictureRenderState> state;
