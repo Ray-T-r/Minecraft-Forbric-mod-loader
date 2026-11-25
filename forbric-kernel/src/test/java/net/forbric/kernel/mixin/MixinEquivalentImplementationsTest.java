@@ -97,6 +97,33 @@ class MixinEquivalentImplementationsTest {
   }finally{NativeGameReferences.bind(null);NativeGameReferences.configure(null);}
  }
 
+ /**
+  * The same proof, made where the mixin is handed to Mixin, on the bytes the pipeline would define: a side that never defines
+  * the target (the client never loads the dedicated server's watchdog) has no final class to observe, and the preflight row
+  * stayed SUSPECTED there although the class it would define already does the injector's job. RED before the fix.
+  */
+ @Test void theWholeMixinRowIsAnsweredAsHandedWithoutTheTargetEverBeingDefined()throws Exception{
+  classes();
+  Path module=temporary.resolve("crash-info-handed.jar");
+  try(ZipFile z=new ZipFile(TestFixtures.fabricApi().toFile())){ZipEntry e=z.stream().filter(x->x.getName().startsWith("META-INF/jars/fabric-crash-report-info-v1-")).findFirst().orElseThrow();Files.write(module,z.getInputStream(e).readAllBytes());}
+  String config="fabric-crash-report-info-v1.mixins.json";
+  MixinConfigOwners.publish(List.of(new MixinConfigOwners.Owned(config,"crash-info",Ecosystem.FABRIC)));
+  byte[] json="{\"required\":true,\"package\":\"net.fabricmc.fabric.mixin.crash.report.info\",\"mixins\":[\"ServerWatchdogMixin\"],\"injectors\":{\"defaultRequire\":1}}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+  MixinCompatibility.rememberOriginalConfig(config,json);
+  try(var loader=new net.forbric.kernel.classloading.ForbricClassLoader(new java.net.URL[]{TestFixtures.stagedBase().toUri().toURL(),neo().toUri().toURL(),module.toUri().toURL()},getClass().getClassLoader())){
+   NativeGameReferences.configure(TestFixtures.launchSources(TestFixtures.stagedBase()));NativeGameReferences.bind(loader);
+   Function<String,byte[]> resource=path->{try(var in=loader.getGameResourceAsStream(path)){return in==null?null:in.readAllBytes();}catch(java.io.IOException absent){return null;}};
+   assertEquals(List.of(),KernelGuestMixinAdapter.unfitMixins(config,json,resource),"kept, partial");
+   String id=MixinCompatibility.id(config,DUMP_MIXIN.replace('/','.'));
+   Function<String,CompatibilityFinding> row=key->CompatibilityFindings.all().stream().filter(f->f.id().equals(key)).findFirst().orElse(null);
+   assertEquals(CompatibilityFinding.Confidence.SUSPECTED,row.apply(id).confidence(),"premise: the preflight row "+CompatibilityFindings.all());
+   ClassNode mixin=StagedFabricMixinFixture.mixin("fabric-crash-report-info-v1",DUMP_MIXIN);
+   FinalMixinApplications.remember(mixin);KernelGuestMixinAdapter.judgeAsHanded(mixin);
+   assertEquals(CompatibilityFinding.Confidence.RESOLVED,row.apply(id).confidence(),CompatibilityFindings.all().toString());
+   assertFalse(KernelGuestMixinAdapter.partiallyApplied().contains(config+":ServerWatchdogMixin"));
+  }finally{NativeGameReferences.bind(null);NativeGameReferences.configure(null);}
+ }
+
  /** A synthetic pair sharing no name with anything upstream: an equal body proves it, one that differs does not. */
  @Test void aSyntheticModifierAndAnEqualCarrierRendererAreProvedAndAnUnequalOneIsNot()throws Exception{
   for(boolean equal:new boolean[]{true,false}){

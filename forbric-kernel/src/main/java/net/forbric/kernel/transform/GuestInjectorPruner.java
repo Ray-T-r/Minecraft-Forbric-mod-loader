@@ -450,8 +450,21 @@ public final class GuestInjectorPruner implements ClassTransformer {
 	 * the handler {@code name}{@code desc}, the refused binding, and whether its loss is required -- the author's own count
 	 * for it ({@code require}, else the config's {@code defaultRequire}) is at least one, as FinalMixinApplications judges
 	 * an injector that did not attach.
+	 *
+	 * <p>{@code plugin} is the config's {@code IMixinConfigPlugin} (dotted, null when it declares none or Mixin never asks it
+	 * about this mixin), {@code mixinEntry} the mixin as the config names it and {@code targets} its {@code @Mixin} targets,
+	 * dotted: what the plugin is asked before the loss is put on the mod's row ({@code MixinCompatibility}).
 	 */
-	public record Refused(String config, String mixin, String name, String desc, String reason, boolean required) {
+	public record Refused(String config, String mixin, String name, String desc, String reason, boolean required, String plugin,
+			String mixinEntry, List<String> targets) {
+		public Refused {
+			targets = targets == null ? List.of() : List.copyOf(targets);
+		}
+
+		/** One whose config has no plugin to ask: recorded the moment it is taken out. */
+		public Refused(String config, String mixin, String name, String desc, String reason, boolean required) {
+			this(config, mixin, name, desc, reason, required, null, null, List.of());
+		}
 	}
 
 	/** Mixin (internal name) → the injectors to take out of it. */
@@ -537,13 +550,16 @@ public final class GuestInjectorPruner implements ClassTransformer {
 			remove(node, entry.name(), entry.desc());
 			removed++;
 			String mixin = node.name.replace('/', '.');
+			// Mixin asks the config's plugin whether to apply this mixin right after reading it, here: one it declines never
+			// applies, and the injector taken out of it cost the mod nothing. So the row waits for that answer.
 			net.forbric.kernel.mixin.MixinCompatibility.recordRemovedInjector(entry.config(), mixin, entry.name(), entry.desc(),
 					"the kernel removed injector " + entry.name() + " before Mixin read it: " + why + ". Mixin would have "
 							+ "rejected it (\"Invalid descriptor\") and failed the mixin with it; the rest of the mixin applies",
 					entry.required(),
 					List.of("kernel pruned " + entry.name() + entry.desc() + " from " + mixin, "refused binding: " + why,
 							"source=GuestInjectorPruner (an injector Mixin rejects outright)",
-							"-D" + REFUSED_PROPERTY + "=off keeps it, and Mixin rejects the mixin"));
+							"-D" + REFUSED_PROPERTY + "=off keeps it, and Mixin rejects the mixin"),
+					entry.plugin(), entry.mixinEntry(), entry.targets());
 			if (REFUSED_DONE.add(key)) {
 				ForbricLog.info("[Forbric/GuestInjectorPruner] pruned %s.%s — %s; Mixin would have rejected it and failed the "
 						+ "mixin with it, so the other %d injector(s) apply as written", mixin, entry.name(), why, countInjectors(node));

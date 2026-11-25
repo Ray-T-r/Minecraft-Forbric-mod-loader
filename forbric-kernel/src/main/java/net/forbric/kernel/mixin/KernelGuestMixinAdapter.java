@@ -126,29 +126,109 @@ public final class KernelGuestMixinAdapter {
 		Handed handed = HANDED.remove(node.name);
 		if (handed == null) return;
 		try {
-			org.objectweb.asm.ClassWriter writer = new org.objectweb.asm.ClassWriter(0);
-			node.accept(writer);
-			MixinFit.Result fit = MixinFit.evaluate(writer.toByteArray(), handed.resource(), net.forbric.kernel.classloading.DelegationPolicy::alwaysGame,
+			byte[] bytes = bytesOf(node);
+			MixinFit.Result fit = MixinFit.evaluate(bytes, handed.resource(), net.forbric.kernel.classloading.DelegationPolicy::alwaysGame,
 					handed.added(), handed.nativeView());
 			List<String> landed = new ArrayList<>();
 			for (String missing : handed.kept().unresolved()) if (!fit.unresolved().contains(missing)) landed.add(missing);
-			if (landed.isEmpty()) return;
+			// An injector still without its anchor can have nothing left to do: the class the pipeline will define for its
+			// target already does what it would (MixinEquivalentImplementations). The final ledger proves the same on the
+			// class when it is defined, but a side that never defines it (the client never loads the dedicated server's
+			// classes) has no definition to wait for, so the proof is made here, on the bytes the pipeline would define.
+			Map<String, String> replaced = fit.verdict() == MixinFit.Verdict.FIT ? Map.of() : replacedAsDefined(node);
+			boolean answered = !replaced.isEmpty() && MixinFit.evaluate(net.forbric.kernel.transform.GuestInjectorPruner.without(bytes,
+					List.copyOf(replaced.keySet())), handed.resource(), net.forbric.kernel.classloading.DelegationPolicy::alwaysGame,
+					handed.added(), handed.nativeView()).verdict() == MixinFit.Verdict.FIT;
+			if (landed.isEmpty() && !answered) return;
 			String key = handed.configName() + ":" + handed.mixin();
-			boolean fits = fit.verdict() == MixinFit.Verdict.FIT;
-			ForbricLog.info("[Forbric/Mixin] guest mixin %s:%s as handed to Mixin — %d anchor(s) the config-time read missed now land "
-							+ "where the game runs them, withdrawn: %s; verdict %s→%s%s", MixinConfigOwners.describe(handed.configName()),
-					handed.mixin(), landed.size(), String.join(", ", landed), handed.kept().verdict(), fit.verdict(),
-					fits ? "" : " (" + fit.reason() + ")");
+			boolean fits = fit.verdict() == MixinFit.Verdict.FIT || answered;
+			if (!landed.isEmpty()) {
+				ForbricLog.info("[Forbric/Mixin] guest mixin %s:%s as handed to Mixin — %d anchor(s) the config-time read missed now land "
+								+ "where the game runs them, withdrawn: %s; verdict %s→%s%s", MixinConfigOwners.describe(handed.configName()),
+						handed.mixin(), landed.size(), String.join(", ", landed), handed.kept().verdict(), fit.verdict(),
+						fit.verdict() == MixinFit.Verdict.FIT ? "" : " (" + fit.reason() + ")");
+			}
+			if (answered) {
+				ForbricLog.info("[Forbric/Mixin] guest mixin %s:%s as handed to Mixin — the class the game will define already does what "
+								+ "its injector(s) %s would do, verified on the class as the pipeline defines it (%s); verdict %s→FIT",
+						MixinConfigOwners.describe(handed.configName()), handed.mixin(), String.join(", ", replaced.keySet()),
+						String.join("; ", new LinkedHashSet<>(replaced.values())), fit.verdict());
+			}
 			if (fits) {
 				PARTIAL.remove(key);
 				REJECTING.remove(key);
-				MixinCompatibility.resolveAs(MixinCompatibility.id(handed.configName(), handed.pkg() + "." + handed.mixin()), handed.configName(),
-						"every anchor lands where the game runs it, as the mixin is handed to Mixin");
+				String reason = answered
+						? "every injector whose anchor is missing is replaced by a verified implementation in the class the game will define, "
+								+ "proved as the mixin is handed to Mixin"
+						: "every anchor lands where the game runs it, as the mixin is handed to Mixin";
+				String binary = handed.pkg() + "." + handed.mixin();
+				// A config with a plugin writes this row only at the load report, after this; it is answered then.
+				FIT_AS_HANDED.put(binary, reason);
+				MixinCompatibility.resolveAs(MixinCompatibility.id(handed.configName(), binary), handed.configName(), reason);
 			}
-		} catch (RuntimeException unreadable) {
+		} catch (RuntimeException | LinkageError unreadable) {
+			// LinkageError too: the proof reads the targets' pre-Mixin bytes, and this runs inside Mixin's read of the mixin.
 			Caught.warn(unreadable, "[Forbric/Mixin] could not read guest mixin %s again as it is handed to Mixin; its config-time verdict stands",
 					node.name);
 		}
+	}
+
+	/** Dotted mixin → why it fits as handed to Mixin ({@link #judgeAsHanded}); read where a held-back row is written. */
+	private static final Map<String, String> FIT_AS_HANDED = new java.util.concurrent.ConcurrentHashMap<>();
+
+	/** Why {@code mixinClass} (dotted) fits as it was handed to Mixin, or null when it was not found to. */
+	static String fitAsHanded(String mixinClass) {
+		return mixinClass == null ? null : FIT_AS_HANDED.get(mixinClass);
+	}
+
+	/** A new loader session judges its own mixins ({@link MixinCompatibility#reset}). */
+	static void forgetFitAsHanded() {
+		FIT_AS_HANDED.clear();
+	}
+
+	/**
+	 * Each injector of {@code mixin} whose job the class the pipeline will define for every {@code @Mixin} target already
+	 * does, as {@code name+desc} → the proof; read off the pre-Mixin bytes of each target
+	 * ({@link NativeGameReferences#current}). A proof must hold on every target: an injector replaced on one target and
+	 * not on another still does a job on the other.
+	 */
+	private static Map<String, String> replacedAsDefined(ClassNode mixin) {
+		Map<String, String> proved = new LinkedHashMap<>();
+		List<String> targets = MixinFit.mixinTargets(mixin);
+		if (targets.isEmpty()) return proved;
+		Map<String, ClassNode> defined = new LinkedHashMap<>();
+		for (String target : targets) {
+			ClassNode current = NativeGameReferences.current(target);
+			if (current == null) return proved;
+			defined.put(target, current);
+		}
+		String binary = mixin.name.replace('/', '.');
+		for (MethodNode method : mixin.methods) {
+			if (!injects(method)) continue;
+			String fingerprint = MixinEquivalentImplementations.needsFingerprint(binary, method) ? MixinInstructionFingerprint.hash(method) : "";
+			String proof = null;
+			for (ClassNode current : defined.values()) {
+				proof = MixinEquivalentImplementations.proof(binary, method.name, method.desc, fingerprint, current);
+				if (proof == null) break;
+			}
+			if (proof != null) proved.put(method.name + method.desc, proof);
+		}
+		return proved;
+	}
+
+	/** Whether {@code method} carries an injector annotation the final-class ledger counts. */
+	private static boolean injects(MethodNode method) {
+		for (List<AnnotationNode> annotations : java.util.Arrays.asList(method.visibleAnnotations, method.invisibleAnnotations)) {
+			if (annotations == null) continue;
+			for (AnnotationNode a : annotations) if (FinalMixinApplications.isInjector(a.desc)) return true;
+		}
+		return false;
+	}
+
+	private static byte[] bytesOf(ClassNode node) {
+		org.objectweb.asm.ClassWriter writer = new org.objectweb.asm.ClassWriter(0);
+		node.accept(writer);
+		return writer.toByteArray();
 	}
 
 	private static void handed(String configName, String pkg, String mixin, Function<String, byte[]> resource, MixinAddedMembers.View added,
@@ -210,6 +290,13 @@ public final class KernelGuestMixinAdapter {
 	 * Only the retarget is taken (a plan MixinRetarget would adopt for a listed mixin); Mixin already selected the mixin,
 	 * so nothing is left out. A class of no plugin config's package, or one already judged, is left alone.
 	 * {@code -Dforbric.lateMixinJudgment=off} leaves plugin-added mixins unjudged, as before.
+	 *
+	 * <p>And it is accounted for as a listed one is, apart from being left out: owned by its config in the final-class ledger
+	 * ({@link FinalMixinApplications#pluginAdded}), so the final class says which of its injectors did not attach; and a
+	 * PARTIAL one without a retarget is counted in the partial summary, has its preflight row and is read again as handed
+	 * to Mixin, an UNFIT one has its preflight row. Its rows are written at once: Mixin prepares a mixin the plugin added
+	 * with the plugin suppressed and never asks {@code shouldApplyMixin} about it, so there is no answer to wait for, and
+	 * asking would let the plugin clear a loss Mixin never gave it the chance to prevent.
 	 */
 	public static void judgeLate(String internalName, byte[] classBytes) {
 		if (!enabled() || "off".equalsIgnoreCase(System.getProperty(LATE_PROPERTY, "on")) || internalName == null || classBytes == null
@@ -218,6 +305,7 @@ public final class KernelGuestMixinAdapter {
 		for (String p = parentPackage(internalName); p != null && config == null; p = parentPackage(p)) config = LATE.get(p);
 		if (config == null || !JUDGED.add(internalName)) return;
 		String mixin = internalName.substring(config.pkg().replace('.', '/').length() + 1).replace('/', '.');
+		FinalMixinApplications.pluginAdded(internalName.replace('/', '.'), config.configName(), config.required(), config.configMinimum());
 		try {
 			if (isPureAccessorMixin(classBytes) || isExplicitlyKept(config.configName(), mixin)) return;
 			Function<String, byte[]> resource = config.resource();
@@ -232,8 +320,18 @@ public final class KernelGuestMixinAdapter {
 			if (fit.verdict() != MixinFit.Verdict.PARTIAL && fit.verdict() != MixinFit.Verdict.UNFIT) return;
 			ForbricLog.info("[Forbric/Mixin] %s:%s was added by its config's plugin, so it is judged as Mixin reads it — %s (%s)",
 					MixinConfigOwners.describe(config.configName()), mixin, fit.verdict(), fit.reason());
-			retargeted(config.configName(), config.pkg(), mixin, config.pluginClass(), classBytes, config.required(), judged, fit, resource,
-					added, config.configMinimum(), new ArrayList<>(), config.nativeView());
+			// No plugin to ask (pluginClass null): Mixin never asks it about a mixin it added.
+			if (retargeted(config.configName(), config.pkg(), mixin, null, classBytes, config.required(), judged, fit, resource,
+					added, config.configMinimum(), new ArrayList<>(), config.nativeView())) return;
+			if (fit.verdict() == MixinFit.Verdict.PARTIAL) {
+				suspectDrift(config.configName(), config.pkg(), mixin, null, classBytes, config.required(), fit);
+				notePartial(config.configName(), mixin, fit);
+				preflight(config.configName(), config.pkg(), mixin, null, classBytes, config.required(), fit.reason(), fit.unresolved());
+				handed(config.configName(), config.pkg(), mixin, resource, added, config.nativeView(), fit);
+			} else {
+				// Selected by Mixin already, so not left out: the final class says which of its injectors attached nowhere.
+				preflight(config.configName(), config.pkg(), mixin, null, classBytes, config.required(), fit.reason(), fit.unresolved());
+			}
 		} catch (RuntimeException perMixin) {
 			Caught.warn(perMixin, "[Forbric/Mixin] could not judge plugin-added mixin %s; it is left as its plugin added it", internalName);
 		}
@@ -630,12 +728,14 @@ public final class KernelGuestMixinAdapter {
 			MixinFit.Result after = alone ? MixinFit.evaluate(net.forbric.kernel.transform.GuestInjectorPruner.without(judged,
 					handlers), resource, net.forbric.kernel.classloading.DelegationPolicy::alwaysGame, added, nativeView) : null;
 			if (after != null && (claimed || !after.shouldSuppress()) && after.rejected().isEmpty()) {
+				// The plugin, the entry and the targets: what the config's plugin is asked before the loss is put on the mod.
+				List<String> targets = dottedTargets(classBytes);
 				for (MixinFit.Rejection r : fit.rejected()) {
 					MethodNode handler = null;
 					for (MethodNode m : node.methods) if (m.name.equals(r.handler()) && m.desc.equals(r.desc())) handler = m;
 					net.forbric.kernel.transform.GuestInjectorPruner.rememberRefused(new net.forbric.kernel.transform
 							.GuestInjectorPruner.Refused(configName, node.name, r.handler(), r.desc(), r.reason(),
-							minimumOf(handler, configMinimum) >= 1));
+							minimumOf(handler, configMinimum) >= 1, pluginClass, mixin, targets));
 				}
 				ForbricLog.info("[Forbric/Mixin] guest mixin %s:%s keeps %d injector(s) Mixin would reject outright, failing "
 						+ "the mixin with them — %s; the kernel takes them out before Mixin reads the mixin, and the rest "

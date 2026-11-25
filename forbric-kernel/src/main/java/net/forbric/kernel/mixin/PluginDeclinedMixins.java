@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 import net.forbric.api.CompatibilityFinding;
 import net.forbric.kernel.util.Caught;
@@ -53,6 +54,10 @@ import net.forbric.kernel.util.ForbricLog;
  * Constructing a second one would be a side effect nobody asked for, and would answer for a plugin that had not
  * been initialised.
  *
+ * <p>The same holds for ONE injector the kernel takes out of such a mixin because Mixin would reject it outright
+ * ({@code GuestInjectorPruner.pruneRefused}): the pruning happens as Mixin reads the class, before Mixin asks the
+ * plugin, so a mixin the plugin then declines lost nothing by it ({@link MixinCompatibility#recordRemovedInjector}).
+ *
  * <p>{@code -Dforbric.pluginDeclinedMixins=off} attributes everything, which is how the claim in each skipped
  * line can be checked against the Mods screen.
  */
@@ -64,15 +69,21 @@ public final class PluginDeclinedMixins {
 	 *
 	 * <p>Every {@code @Mixin} target, not the first: Mixin asks the plugin once PER TARGET and applies the mixin
 	 * to each one it accepts, so a plugin that declines one target and accepts another still wanted the mixin.
+	 *
+	 * <p>{@code recorder}, when not null, is how the row is written instead of {@link MixinCompatibility#recordAs}: a row
+	 * with its own shape and log line (an injector the pruner took out, {@link MixinCompatibility#recordRemovedInjector}),
+	 * handed the evidence as settled.
 	 */
 	record Pending(String id, String configName, String pluginClass, String mixinEntry, String mixinClass,
 			List<String> targets, String detail, CompatibilityFinding.Confidence confidence, boolean required,
-			List<String> evidence) {
+			List<String> evidence, Consumer<List<String>> recorder) {
 	}
 
 	private static final List<Pending> PENDING = java.util.Collections.synchronizedList(new ArrayList<>());
 	/** Dotted plugin class name → the instance Mixin built. */
 	private static final Map<String, Object> PLUGINS = new ConcurrentHashMap<>();
+	/** The rows a plugin's decline cleared, so a mixin Mixin reads twice says so once. */
+	private static final java.util.Set<String> CLEARED = ConcurrentHashMap.newKeySet();
 
 	private PluginDeclinedMixins() {
 	}
@@ -114,9 +125,16 @@ public final class PluginDeclinedMixins {
 	static boolean defer(String id, String configName, String pluginClass, String mixinEntry, String mixinClass,
 			List<String> targets, String detail, CompatibilityFinding.Confidence confidence, boolean required,
 			List<String> evidence) {
+		return defer(id, configName, pluginClass, mixinEntry, mixinClass, targets, detail, confidence, required, evidence, null);
+	}
+
+	/** The same, for a row {@code recorder} writes when the plugin does not clear it ({@link Pending#recorder}). */
+	static boolean defer(String id, String configName, String pluginClass, String mixinEntry, String mixinClass,
+			List<String> targets, String detail, CompatibilityFinding.Confidence confidence, boolean required,
+			List<String> evidence, Consumer<List<String>> recorder) {
 		if (!enabled() || pluginClass == null || pluginClass.isEmpty()) return false;
 		PENDING.add(new Pending(id, configName, pluginClass, mixinEntry, mixinClass, List.copyOf(targets), detail,
-				confidence, required, evidence));
+				confidence, required, evidence, recorder));
 		return true;
 	}
 
@@ -139,8 +157,7 @@ public final class PluginDeclinedMixins {
 				// The load report calls this; one bad entry must not cost the whole file. Mark and move on.
 				Caught.warn(t, "[Forbric/Mixin] could not settle the attribution for %s; recorded as first reported",
 						p.mixinClass());
-				MixinCompatibility.recordAs(p.id(), p.configName(), p.mixinClass(), p.detail(), p.confidence(),
-						p.required(), p.evidence());
+				record(p, p.evidence());
 			}
 		}
 	}
@@ -161,7 +178,7 @@ public final class PluginDeclinedMixins {
 		}
 		if (!declined.isEmpty() && wanted.isEmpty()) {
 			MixinCompatibility.resolveAs(p.id(), p.configName(), "the mod's own plugin disabled this mixin");
-			ForbricLog.info("[Forbric/Mixin] not marking %s for %s:%s — the mod's own config plugin %s does not "
+			if (CLEARED.add(p.id())) ForbricLog.info("[Forbric/Mixin] not marking %s for %s:%s — the mod's own config plugin %s does not "
 					+ "apply that mixin on this instance either, so leaving it out cost the mod nothing",
 					String.valueOf(MixinConfigOwners.modIdOf(p.configName())),
 					MixinConfigOwners.describe(p.configName()), p.mixinEntry(), p.pluginClass());
@@ -173,8 +190,7 @@ public final class PluginDeclinedMixins {
 			evidence.add("the mod's own plugin declines it for " + String.join(", ", declined));
 			evidence.add("the mod's own plugin applies it, or gives no answer, for " + String.join(", ", wanted));
 		}
-		MixinCompatibility.recordAs(p.id(), p.configName(), p.mixinClass(), p.detail(), p.confidence(), p.required(),
-				evidence);
+		record(p, evidence);
 		// A repair proved before this row could be written resolved nothing then; it answers the row now.
 		String proved = p.id().equals(MixinCompatibility.id(p.configName(), p.mixinClass()))
 				? SupersededMixins.provedReplacement(p.mixinClass()) : null;
@@ -189,7 +205,24 @@ public final class PluginDeclinedMixins {
 				&& p.id().equals(MixinCompatibility.id(p.configName(), p.mixinClass()))
 				&& FinalMixinApplications.discharged(p.mixinClass())) {
 			MixinCompatibility.resolveAs(p.id(), p.configName(), FinalMixinApplications.DISCHARGE);
+			return;
 		}
+		// …and so did the mixin's verdict as it was handed to Mixin, which on a side that never defines the target is the
+		// only answer the suspicion will get.
+		String fit = p.confidence() == CompatibilityFinding.Confidence.SUSPECTED
+				&& p.id().equals(MixinCompatibility.id(p.configName(), p.mixinClass()))
+				? KernelGuestMixinAdapter.fitAsHanded(p.mixinClass()) : null;
+		if (fit != null) MixinCompatibility.resolveAs(p.id(), p.configName(), fit);
+	}
+
+	/** Writes the held-back row as it would have been written at once, with {@code evidence} as settled. */
+	private static void record(Pending p, List<String> evidence) {
+		if (p.recorder() != null) {
+			p.recorder().accept(evidence);
+			return;
+		}
+		MixinCompatibility.recordAs(p.id(), p.configName(), p.mixinClass(), p.detail(), p.confidence(), p.required(),
+				evidence);
 	}
 
 	/**
@@ -221,5 +254,6 @@ public final class PluginDeclinedMixins {
 	static void reset() {
 		PENDING.clear();
 		PLUGINS.clear();
+		CLEARED.clear();
 	}
 }

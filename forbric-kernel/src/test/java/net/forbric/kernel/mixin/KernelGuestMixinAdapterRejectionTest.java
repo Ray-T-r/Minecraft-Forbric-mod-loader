@@ -62,6 +62,7 @@ class KernelGuestMixinAdapterRejectionTest {
 		System.clearProperty(GuestInjectorPruner.REFUSED_PROPERTY);
 		System.clearProperty("forbric.suppressMixins");
 		GuestInjectorPruner.forgetRefused();
+		PluginDeclinedMixins.reset();
 		MixinCompatibility.reset();
 		CompatibilityFindings.reset();
 	}
@@ -125,15 +126,112 @@ class KernelGuestMixinAdapterRejectionTest {
 	}
 
 	private static Run run(String config, String pkg, String simpleName, java.util.function.Consumer<ClassNode> edit) {
+		return run(config, pkg, simpleName, edit, null);
+	}
+
+	/** As above, for a config that declares {@code plugin} as its {@code IMixinConfigPlugin}. */
+	private static Run run(String config, String pkg, String simpleName, java.util.function.Consumer<ClassNode> edit, String plugin) {
 		ClassNode mixin = mixinNode(pkg, simpleName);
 		if (edit != null) edit.accept(mixin);
 		Map<String, byte[]> classes = new HashMap<>();
 		classes.put(TARGET + ".class", bytes(targetNode()));
 		classes.put(pkg + "/" + simpleName + ".class", bytes(mixin));
 		byte[] json = ("{\"package\":\"" + pkg.replace('/', '.') + "\",\"required\":true,\"injectors\":{\"defaultRequire\":1},"
+				+ (plugin == null ? "" : "\"plugin\":\"" + plugin + "\",")
 				+ "\"mixins\":[\"" + simpleName + "\"]}").getBytes(StandardCharsets.UTF_8);
 		List<String> dropped = KernelGuestMixinAdapter.unfitMixins(config, json, classes::get);
 		return new Run(dropped, MixinFit.parse(bytes(mixin)), config);
+	}
+
+	// --- the mod's own config plugin: an injector taken out of a mixin the plugin does not apply cost the mod nothing ---
+
+	/** Says no to every mixin, on every target: the mod switched the mixin off itself (a disabled feature option). */
+	public static final class DecliningPlugin {
+		final List<String> asked = new ArrayList<>();
+
+		public boolean shouldApplyMixin(String target, String mixin) {
+			asked.add(target + "|" + mixin);
+			return false;
+		}
+	}
+
+	public static final class AcceptingPlugin {
+		public boolean shouldApplyMixin(String target, String mixin) {
+			return true;
+		}
+	}
+
+	public static final class ThrowingPlugin {
+		public boolean shouldApplyMixin(String target, String mixin) {
+			throw new IllegalStateException("the plugin read a config that is not there");
+		}
+	}
+
+	private static List<CompatibilityFinding> injectorRows(String config) {
+		return CompatibilityFindings.all().stream().filter(f -> f.id().startsWith("mixin-injector:" + config + ":")).toList();
+	}
+
+	/**
+	 * The injector is taken out of the node Mixin receives either way; whether the mod is marked for it is the plugin's
+	 * answer. A plugin that declines the mixin on its target means Mixin never applies it (it asks right after reading the
+	 * class), so the injector that went cost the mod nothing -- and a CONFIRMED required row would stop a server whose
+	 * native Fabric twin boots. RED before the fix: the row was written the moment the pruner took the injector out.
+	 */
+	@Test void anInjectorTakenOutOfAMixinTheModsPluginDeclinesDoesNotMarkTheMod() {
+		DecliningPlugin plugin = new DecliningPlugin();
+		PluginDeclinedMixins.rememberPlugin(plugin);
+		Run run = run("rejection-declined.mixins.json", "net/example/declined", "RefusingMixin", null, DecliningPlugin.class.getName());
+		assertEquals(List.of(), run.dropped());
+		assertEquals(1, run.pruned(), "the pruning itself is unchanged: Mixin still never sees the refused injector");
+		assertEquals(List.of(), injectorRows(run.config()), "nothing is marked before the plugin has been asked");
+		PluginDeclinedMixins.resolve();
+		assertEquals(List.of("net.minecraft.world.RejectionTarget|net.example.declined.RefusingMixin"), plugin.asked,
+				"asked what Mixin asks: the @Mixin target and the mixin");
+		assertEquals(List.of(), CompatibilityFindings.confirmedRequired(), CompatibilityFindings.all().toString());
+		assertEquals(List.of(), injectorRows(run.config()));
+	}
+
+	/** Control: a plugin that applies the mixin wanted the injector, which is lost; the row is today's, CONFIRMED and required. */
+	@Test void anInjectorTakenOutOfAMixinTheModsPluginAppliesStillMarksTheMod() {
+		PluginDeclinedMixins.rememberPlugin(new AcceptingPlugin());
+		Run run = run("rejection-accepted.mixins.json", "net/example/accepted", "RefusingMixin", null, AcceptingPlugin.class.getName());
+		assertEquals(1, run.pruned());
+		PluginDeclinedMixins.resolve();
+		List<CompatibilityFinding> rows = injectorRows(run.config());
+		assertEquals(1, rows.size(), CompatibilityFindings.all().toString());
+		assertEquals(CompatibilityFinding.Confidence.CONFIRMED, rows.getFirst().confidence());
+		assertTrue(rows.getFirst().required());
+		assertTrue(rows.getFirst().detail().contains("Invalid descriptor"), rows.getFirst().detail());
+	}
+
+	/** Control: no plugin, nobody to ask -- marked at once, as before. And the switch puts every row back where it was. */
+	@Test void withoutAPluginOrWithTheSwitchOffTheRowIsWrittenAtOnce() {
+		Run plain = run("rejection-noplugin.mixins.json", "net/example/noplugin", "RefusingMixin", null);
+		assertEquals(1, plain.pruned());
+		assertEquals(0, PluginDeclinedMixins.pending());
+		assertEquals(1, injectorRows(plain.config()).size());
+
+		System.setProperty(PluginDeclinedMixins.PROPERTY, "off");
+		try {
+			PluginDeclinedMixins.rememberPlugin(new DecliningPlugin());
+			Run off = run("rejection-switch.mixins.json", "net/example/switchoff", "RefusingMixin", null, DecliningPlugin.class.getName());
+			assertEquals(1, off.pruned());
+			assertEquals(0, PluginDeclinedMixins.pending());
+			assertEquals(1, injectorRows(off.config()).size(), "-Dforbric.pluginDeclinedMixins=off attributes everything");
+		} finally {
+			System.clearProperty(PluginDeclinedMixins.PROPERTY);
+		}
+	}
+
+	/** Control: a plugin with no usable answer is not a licence to drop the row. */
+	@net.forbric.kernel.ExpectCaught("the plugin read a config that is not there")
+	@Test void anInjectorTakenOutOfAMixinWhosePluginThrowsStillMarksTheMod() {
+		PluginDeclinedMixins.rememberPlugin(new ThrowingPlugin());
+		Run run = run("rejection-throwing.mixins.json", "net/example/throwing", "RefusingMixin", null, ThrowingPlugin.class.getName());
+		assertEquals(1, run.pruned());
+		PluginDeclinedMixins.resolve();
+		assertEquals(1, injectorRows(run.config()).size(), CompatibilityFindings.all().toString());
+		assertTrue(injectorRows(run.config()).getFirst().confirmedRequired());
 	}
 
 	@Test void theRejectedInjectorIsTakenOutAndTheRestApplies() {

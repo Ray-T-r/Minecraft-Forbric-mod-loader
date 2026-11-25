@@ -70,6 +70,13 @@ public final class FinalMixinApplications {
   }
  }
 
+ /** A mixin {@code configName}'s plugin added from {@code getMixins()} ({@code binary} dotted): owned by that config, as a
+  * listed one is, with the config's declaration as the mod wrote it. A binary another config also lists stays ambiguous. */
+ static void pluginAdded(String binary,String configName,boolean required,int minimum) {
+  if(binary==null||configName==null)return;
+  CONFIGS.computeIfAbsent(binary,k->ConcurrentHashMap.newKeySet()).add(new Config(configName,required,Math.max(0,minimum)));
+ }
+
  /** Whether {@code desc} is an injector annotation this ledger counts (Mixin's own and MixinExtras'). */
  static boolean isInjector(String desc) { return STANDARD.contains(desc)||EXTRAS_INJECTORS.contains(desc); }
 
