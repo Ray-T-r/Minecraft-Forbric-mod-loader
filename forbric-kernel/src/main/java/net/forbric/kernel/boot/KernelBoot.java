@@ -765,6 +765,10 @@ public final class KernelBoot {
 		// NeoForge's ItemStack.useOn makes its Item.useOn calls in CommonHooks.onPlaceItemIntoWorld and a lambda; both go
 		// through one ItemStack relay that Fabric's ItemEvents.USE_ON wraps (MixinRelocatedCall moves the injector).
 		chain.register(TransformPhase.COREMOD, new net.forbric.kernel.transform.ItemUseOnInjector());
+		// NeoForge's handleBlockDrops hands every block's spawnAfterBreak dropXp=false and takes the experience from its drops
+		// event: a Fabric block whose own override pops its experience on dropXp is handed true there, as vanilla hands it,
+		// and the event starts from no experience where that override stands for the game's own.
+		chain.register(TransformPhase.COREMOD, new net.forbric.kernel.transform.NativeDropXpInjector());
 		// A Fabric or MinecraftForge mod's fluid has no NeoForge type; it gets the one its fluid tags imply.
 		chain.register(TransformPhase.COREMOD, new net.forbric.kernel.transform.ForeignFluidTypeInjector());
 		// …and a tag a Fabric mod gave a fluid behaviour has that behaviour's fluid type where NeoForge's

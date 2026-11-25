@@ -1,1 +1,1 @@
-{"schemaVersion":1,"id":"forbricxprelay","version":"1.0.0","name":"Ore experience hooks (gate M43)","environment":"*","mixins":["forbricxprelay.mixins.json"],"depends":{"fabricloader":"*"}}
+{"schemaVersion":1,"id":"forbricxprelay","version":"1.0.0","name":"Ore experience hooks and own-experience blocks (gate M43)","environment":"*","entrypoints":{"main":["forbric.xpblocks.OwnBlocks"]},"mixins":["forbricxprelay.mixins.json"],"depends":{"fabricloader":"*"}}
