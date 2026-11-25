@@ -1,0 +1,1 @@
+{"required": true, "package": "io.wren.gesso.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["CanvasGateMixin"], "injectors": {"defaultRequire": 1}}

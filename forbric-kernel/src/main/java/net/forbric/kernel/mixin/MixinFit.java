@@ -305,8 +305,9 @@ public final class MixinFit {
 			java.util.function.Predicate<String> gameClass, MixinAddedMembers.View added,
 			NativeAbsentTargets.Context nativeView) {
 		ClassNode mixin = read(mixinBytes, false);
-		// Most checks need only annotation metadata. A same-mixin target also needs the body Mixin will add.
-		if (mixin.methods.stream().anyMatch(MixinFit::selfAddedCandidate)) {
+		// Most checks need only annotation metadata. A same-mixin target also needs the body Mixin will add, and a
+		// @WrapMethod the body that shows whether it only gates its method, which MixinSplitBodyEdges then moves.
+		if (mixin.methods.stream().anyMatch(m -> selfAddedCandidate(m) || wrapsMethod(m))) {
 			mixin = new ClassNode();
 			new ClassReader(mixinBytes).accept(mixin, ClassReader.SKIP_FRAMES);
 		}
@@ -574,6 +575,12 @@ public final class MixinFit {
 			view.methods.add(copy);
 		}
 		return view;
+	}
+
+	/** Whether {@code method} is a {@code @WrapMethod} handler, whose body MixinSplitBodyEdges reads to tell whether it only gates. */
+	private static boolean wrapsMethod(MethodNode method) {
+		AnnotationNode injector = injectorOf(method);
+		return injector != null && "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;".equals(injector.desc);
 	}
 
 	private static boolean selfAddedCandidate(MethodNode method) {
