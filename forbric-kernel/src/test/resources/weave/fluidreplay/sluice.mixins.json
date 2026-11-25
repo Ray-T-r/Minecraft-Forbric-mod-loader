@@ -1,0 +1,1 @@
+{"required": true, "package": "org.example.sluice.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["SluiceGateMixin"], "injectors": {"defaultRequire": 1}}

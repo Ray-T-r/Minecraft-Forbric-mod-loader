@@ -9,12 +9,14 @@ import java.util.stream.Stream;
 import net.forbric.kernel.TestFixtures.Fixture;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.commons.ClassRemapper;
 import org.objectweb.asm.commons.SimpleRemapper;
 import org.objectweb.asm.tree.*;
 
 /** Real released callbacks, renamed without altering their source contracts, and adversarial source shapes. */
+@ResourceLock("system-properties")
 class MixinCallbackContractsTest {
     @FunctionalInterface interface Source { ClassNode read() throws Exception; }
     @FunctionalInterface interface Adapter { int apply(ClassNode mixin, Function<String, ClassNode> targets); }
@@ -90,27 +92,36 @@ class MixinCallbackContractsTest {
             assertEquals(0,contract.adapter().apply(renamed,MixinCallbackContractsTest::target),"idempotence");
         }));
     }
+    /**
+     * A grouped or duplicated callback is never moved. MixinFluidReactionAdapter's replay moves nothing (it asks vanilla's
+     * method again, where Mixin binds such a handler as written: MixinFluidReactionReplayTest), so the LiquidBlock rows are
+     * judged on what does move a callback, its per-handler wraps (the replay off).
+     */
     @TestFactory Stream<DynamicTest> groupedOrAmbiguousCallbacksCannotBeSilentlyMoved() {
         return contracts().stream().map(contract -> DynamicTest.dynamicTest(contract.id()+" / unsafe source", () -> {
-            ClassNode grouped=unrelatedNames(contract.source().read());
-            for(MethodNode method:grouped.methods) if(MixinFit.injectorOf(method)!=null) {
-                if(method.visibleAnnotations==null)method.visibleAnnotations=new ArrayList<>();
-                method.visibleAnnotations.add(new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Group;"));
-            }
-            byte[] before=CarpetMixinAdapterTest.bytes(grouped);
-            assertEquals(0,contract.adapter().apply(grouped,MixinCallbackContractsTest::target));
-            assertArrayEquals(before,CarpetMixinAdapterTest.bytes(grouped));
-            if(contract.id().equals("chunk status")) return; // Independent argument modifiers compose; this per-handler plan has no class-level ambiguity.
-            // Each key hook names its own native return; a duplicate names the same one and moves the same way.
-            if(contract.kind().equals("MixinKeyActionAdapter")) return;
-            ClassNode ambiguous=unrelatedNames(contract.source().read());
-            for(MethodNode method:new ArrayList<>(ambiguous.methods)) if(MixinFit.injectorOf(method)!=null) {
-                MethodNode copy=new MethodNode(method.access,method.name+"Duplicate",method.desc,method.signature,method.exceptions.toArray(String[]::new));
-                method.accept(copy);ambiguous.methods.add(copy);
-            }
-            before=CarpetMixinAdapterTest.bytes(ambiguous);
-            assertEquals(0,contract.adapter().apply(ambiguous,MixinCallbackContractsTest::target));
-            assertArrayEquals(before,CarpetMixinAdapterTest.bytes(ambiguous));
+            if(contract.id().startsWith("LiquidBlock_")){CarpetMixinAdapterTest.perHandlerWraps(()->unsafeSourceStaysAsWritten(contract));return;}
+            unsafeSourceStaysAsWritten(contract);
         }));
+    }
+    private static void unsafeSourceStaysAsWritten(Contract contract) throws Exception {
+        ClassNode grouped=unrelatedNames(contract.source().read());
+        for(MethodNode method:grouped.methods) if(MixinFit.injectorOf(method)!=null) {
+            if(method.visibleAnnotations==null)method.visibleAnnotations=new ArrayList<>();
+            method.visibleAnnotations.add(new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Group;"));
+        }
+        byte[] before=CarpetMixinAdapterTest.bytes(grouped);
+        assertEquals(0,contract.adapter().apply(grouped,MixinCallbackContractsTest::target));
+        assertArrayEquals(before,CarpetMixinAdapterTest.bytes(grouped));
+        if(contract.id().equals("chunk status")) return; // Independent argument modifiers compose; this per-handler plan has no class-level ambiguity.
+        // Each key hook names its own native return; a duplicate names the same one and moves the same way.
+        if(contract.kind().equals("MixinKeyActionAdapter")) return;
+        ClassNode ambiguous=unrelatedNames(contract.source().read());
+        for(MethodNode method:new ArrayList<>(ambiguous.methods)) if(MixinFit.injectorOf(method)!=null) {
+            MethodNode copy=new MethodNode(method.access,method.name+"Duplicate",method.desc,method.signature,method.exceptions.toArray(String[]::new));
+            method.accept(copy);ambiguous.methods.add(copy);
+        }
+        before=CarpetMixinAdapterTest.bytes(ambiguous);
+        assertEquals(0,contract.adapter().apply(ambiguous,MixinCallbackContractsTest::target));
+        assertArrayEquals(before,CarpetMixinAdapterTest.bytes(ambiguous));
     }
 }

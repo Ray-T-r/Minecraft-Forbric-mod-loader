@@ -1,0 +1,1 @@
+{"required": true, "package": "forbric.fluidcapture.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["LiquidBlockCaptureMixin"], "injectors": {"defaultRequire": 1}}

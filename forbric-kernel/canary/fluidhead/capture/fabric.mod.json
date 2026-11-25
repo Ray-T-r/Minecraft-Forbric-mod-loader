@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"forbricfluidcapture","version":"1.0.0","name":"Fluid capture probe for gate M61","environment":"*","mixins":["forbricfluidcapture.mixins.json"],"depends":{"fabricloader":"*"}}

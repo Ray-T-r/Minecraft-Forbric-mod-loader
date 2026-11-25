@@ -91,6 +91,7 @@ class RuntimeSeamLivenessStagedTest {
 			guest("KernelShears", "mixin/MixinShearsRelay.java", "a Fabric shears wrap at the carrier's canPerformAction"),
 			guest("KernelMobShears", "mixin/MixinShearsRelay.java", "a Fabric shears wrap of a sheep's or snow golem's mobInteract"),
 			guest("KernelFluidReactions", "mixin/MixinFluidReactionAdapter.java", "a guest's neighbour-change wrap of LiquidBlock"),
+			guest("KernelFluidReplay", "mixin/MixinFluidReactionAdapter.java", "a guest's neighbour-change replay of LiquidBlock"),
 			guest("KernelItemDamage", "mixin/FabricItemDamageMixinAdapter.java", "a Fabric damage wrap at NeoForge's hurtAndBreak overload"),
 			guest("KernelFabricTagViews", "mixin/NativeTagSourceFacadeInjector.java", "the tag facade a guest's predicate reads"),
 			guest("KernelTagFacadeSources", "mixin/NativeTagSourceFacadeInjector.java", "the tag facade a guest's predicate reads"),

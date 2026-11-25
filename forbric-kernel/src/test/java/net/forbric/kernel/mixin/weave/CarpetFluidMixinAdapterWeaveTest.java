@@ -26,9 +26,13 @@ import net.forbric.kernel.mixin.MixinFluidReactionAdapter;
  * asks NeoForge's interaction registry instead.
  *
  * <p>The probe places lava under blue ice, changes a neighbour of lava under blue ice, places lava in the open, and
- * changes a neighbour of lava under blue ice in a cell the registry handles. Restored, the rule runs on placement as
- * compiled and on a neighbour change where the registry answers "not handled": the first two cells turn to blackstone and
- * fizz instead of ticking, the open cell ticks, and the registry's cell is left to the registry. With
+ * changes a neighbour of lava under blue ice in a cell the registry handles (an interaction only NeoForge's registry has,
+ * such as a NeoForge mod's). Restored, the rule runs on placement as compiled and on a neighbour change from vanilla's
+ * method, asked again ahead of the registry (the replay): the first two cells turn to blackstone and fizz instead of
+ * ticking, the open cell ticks, and in the registry's cell the rule runs first too, as it does on placement, where this
+ * base never asks the registry; the registry is asked only where vanilla's method lets the fluid spread. With
+ * {@code -Dforbric.fluidReactionNeighbourChange.replay=off} a copy of the rule runs where the registry answers "not
+ * handled" instead, and the registry's cell is left to the registry. With
  * {@code -Dforbric.fluidReactionNeighbourChange=off} the rule runs on placement alone: the changed cell stays lava and ticks.
  */
 class CarpetFluidMixinAdapterWeaveTest {
@@ -38,13 +42,15 @@ class CarpetFluidMixinAdapterWeaveTest {
 	private static final String LIQUID = "net/minecraft/world/level/block/LiquidBlock";
 	private static final String CONVERTED = WeaveHarnessMain.DONE + " placed=blackstone changed=blackstone open=air handled=air"
 			+ " events=[fizz@0,64,0, fizz@10,64,0, tick@20,64,0]";
+	private static final String REPLAYED = WeaveHarnessMain.DONE + " placed=blackstone changed=blackstone open=air handled=blackstone"
+			+ " events=[fizz@0,64,0, fizz@10,64,0, tick@20,64,0, fizz@30,64,0]";
 	private static final String PLACEMENT_ONLY = WeaveHarnessMain.DONE + " placed=blackstone changed=air open=air handled=air"
 			+ " events=[fizz@0,64,0, tick@10,64,0, tick@20,64,0]";
 	private static final String RESTORED = "[Forbric/Mixin] fluid reaction callbacks now follow the native interaction sites";
 
 	@TempDir static Path work;
 	private static Path fixture;
-	private static WeaveHarness.Result restored, off;
+	private static WeaveHarness.Result restored, arms, off;
 
 	@BeforeAll static void weaveBothWays() throws Exception {
 		List<Path> sources;
@@ -52,47 +58,69 @@ class CarpetFluidMixinAdapterWeaveTest {
 			sources = walk.filter(p -> p.toString().endsWith(".java")).sorted().toList();
 		}
 		assertEquals(15, sources.size(), "the fixture's sources changed; update this test with it: " + sources);
-		fixture = WeaveHarness.fixture(work, "carpetfluid", sources, Map.of(CONFIG, SOURCES.resolve(CONFIG)));
+		// The replay calls the kernel's game-side KernelFluidReplay, which ForbricClassLoader must define from a jar it owns;
+		// a fresh clone has no compiled runtime source set, so the production source is compiled in here.
+		List<Path> withRuntime = new java.util.ArrayList<>(sources);
+		withRuntime.add(Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelFluidReplay.java"));
+		fixture = WeaveHarness.fixture(work, "carpetfluid", withRuntime, Map.of(CONFIG, SOURCES.resolve(CONFIG)));
 		restored = run("restored", Map.of());
+		arms = run("replay-off", Map.of(MixinFluidReactionAdapter.REPLAY_PROPERTY, "off"));
 		off = run("neighbour-off", Map.of(MixinFluidReactionAdapter.NEIGHBOUR_PROPERTY, "off"));
 	}
 
-	@Test void lavaUnderBlueIceTurnsToBlackstoneOnANeighbourChangeWhereTheRegistryLeavesIt() throws Exception {
-		assertTrue(restored.printed(CONVERTED), restored.describe());
+	@Test void lavaUnderBlueIceTurnsToBlackstoneOnANeighbourChangeAsOnPlacement() throws Exception {
+		assertTrue(restored.printed(REPLAYED), restored.describe());
 		assertTrue(restored.printed(RESTORED), restored.describe());
 		assertEquals(List.of(), unsettled(restored), restored.findings() + "\n" + restored.describe());
 		// The neighbour change's registry question is wrapped; placement keeps the hook where vanilla's method binds it.
-		assertEquals(List.of("neighborChanged"), wrapped(restored), restored.describe());
+		assertEquals(List.of("neighborChanged"), wrapped(restored, "forbric$neighbourFluidReplay"), restored.describe());
+		assertEquals(List.of(), wrapped(restored, "forbric$neighbourFluidReaction"), restored.describe());
 		assertTrue(hooked(restored, "shouldSpreadLiquid"), restored.describe());
 		WeaveHarness.assertWovenAndVerified(restored, LIQUID, fixture);
+	}
+
+	/** The per-handler TAIL wrap (the replay off): the rule runs where the registry answers "not handled". */
+	@Test void withoutTheReplayTheRuleRunsWhereTheRegistryLeavesTheCell() throws Exception {
+		assertTrue(arms.printed(CONVERTED), arms.describe());
+		assertTrue(arms.printed(RESTORED), arms.describe());
+		assertEquals(List.of(), unsettled(arms), arms.findings() + "\n" + arms.describe());
+		assertEquals(List.of("neighborChanged"), wrapped(arms, "forbric$neighbourFluidReaction"), arms.describe());
+		assertTrue(hooked(arms, "shouldSpreadLiquid"), arms.describe());
+		WeaveHarness.assertWovenAndVerified(arms, LIQUID, fixture);
 	}
 
 	@Test void switchedOffTheRuleRunsOnPlacementAloneAndTheChangedCellTicks() throws Exception {
 		assertTrue(off.printed(PLACEMENT_ONLY), off.describe());
 		assertFalse(off.printed(RESTORED), off.describe());
 		assertEquals(List.of(), unsettled(off), off.findings() + "\n" + off.describe());
-		assertEquals(List.of(), wrapped(off), off.describe());
+		assertEquals(List.of(), wrapped(off, "forbric$neighbourFluid"), off.describe());
 		assertTrue(hooked(off, "shouldSpreadLiquid"), off.describe());
 		WeaveHarness.assertWovenAndVerified(off, LIQUID, fixture);
 	}
 
 	/** The switch is the runs' only difference, so each run's predicate must reject the other. */
 	@Test void theControlFlipsEveryFluidAssertion() throws Exception {
-		assertTrue(convertedHolds(restored) && !convertedHolds(off), "the restored predicate does not separate the runs");
-		assertTrue(placementOnlyHolds(off) && !placementOnlyHolds(restored), "the control predicate does not separate the runs");
+		assertTrue(replayedHolds(restored) && !replayedHolds(arms) && !replayedHolds(off), "the restored predicate does not separate the runs");
+		assertTrue(convertedHolds(arms) && !convertedHolds(restored) && !convertedHolds(off), "the replay-off predicate does not separate the runs");
+		assertTrue(placementOnlyHolds(off) && !placementOnlyHolds(restored) && !placementOnlyHolds(arms),
+				"the control predicate does not separate the runs");
+	}
+
+	private static boolean replayedHolds(WeaveHarness.Result run) throws Exception {
+		return run.printed(REPLAYED) && run.printed(RESTORED) && wrapped(run, "forbric$neighbourFluidReplay").equals(List.of("neighborChanged"));
 	}
 
 	private static boolean convertedHolds(WeaveHarness.Result run) throws Exception {
-		return run.printed(CONVERTED) && run.printed(RESTORED) && wrapped(run).equals(List.of("neighborChanged"));
+		return run.printed(CONVERTED) && run.printed(RESTORED) && wrapped(run, "forbric$neighbourFluidReaction").equals(List.of("neighborChanged"));
 	}
 
 	private static boolean placementOnlyHolds(WeaveHarness.Result run) throws Exception {
-		return run.printed(PLACEMENT_ONLY) && !run.printed(RESTORED) && wrapped(run).isEmpty();
+		return run.printed(PLACEMENT_ONLY) && !run.printed(RESTORED) && wrapped(run, "forbric$neighbourFluid").isEmpty();
 	}
 
-	/** The woven methods that no longer ask the registry themselves but hand the question to the merged Carpet wrap. */
-	private static List<String> wrapped(WeaveHarness.Result run) throws Exception {
-		return woven(run).methods.stream().filter(m -> calls(m, "forbric$neighbourFluidReaction")).map(m -> m.name).sorted().toList();
+	/** The woven methods that no longer ask the registry themselves but hand the question to the merged wrap {@code wrap}. */
+	private static List<String> wrapped(WeaveHarness.Result run, String wrap) throws Exception {
+		return woven(run).methods.stream().filter(m -> calls(m, wrap)).map(m -> m.name).sorted().toList();
 	}
 
 	private static boolean hooked(WeaveHarness.Result run, String method) throws Exception {
