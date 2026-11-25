@@ -63,7 +63,11 @@ import net.forbric.kernel.util.Caught;
  * where the native game runs it once;</li>
  * <li>a counterpart the point cannot bind where it stands (a {@code @ModifyVariable} whose local the current body's
  * variable table does not yet cover there) is replaced by the one occurrence the point does bind that every path from the
- * counterpart reaches first.</li>
+ * counterpart reaches first;</li>
+ * <li>a point with no occurrence left at all, because the carrier computes the value earlier in a static hook of its own and
+ * reads the hook's result back where the native body computes it (NeoForge's phantom spawn-group size), selects that read —
+ * only for an {@code @Inject} that reads nothing but its target's arguments, and only under the native conditions
+ * ({@link NativeHoistedReads}); {@code -Dforbric.nativeOccurrences.hoisted=off} selects nothing there again.</li>
  * </ul>
  * Anything not proved this way — no native body, no counterpart, an unaligned stretch, a point that throws over the native
  * body — leaves the point exactly as Mixin would have applied it. The trigger is the bytecode only: what the point selects
@@ -163,6 +167,8 @@ public final class NativeOccurrencePoint extends InjectionPoint {
 		if (wanted.isEmpty()) return written;
 		Map<AbstractInsnNode, AbstractInsnNode> aligned = CodeAlignment.align(nativeClass.name, nativeMethod, target.classNode.name, target.method);
 		if (aligned == null) return written;
+		// Not one occurrence left: the carrier may compute the value earlier, in a hook of its own, and only read it back here.
+		if (merged.isEmpty() && NativeOccurrences.hoistedReads()) return hoisted(nativeClass.name, nativeMethod, target, wanted, aligned, native_.size(), written);
 		Flow flow = new Flow(target.method);
 		// A point may select a node that is not an instruction (a store point selects the label after the store, and Mixin
 		// inserts right after the store): what runs is the step of the instruction before it, in either body. The flow is asked
@@ -234,6 +240,53 @@ public final class NativeOccurrencePoint extends InjectionPoint {
 					byConsumer > 0 ? "; " + byConsumer + " paired by the consumer of its value, which the carrier hands another operand" : "");
 		}
 		return chosen;
+	}
+
+	/**
+	 * The point selects nothing in the current body: each native occurrence's counterpart is the read of the value the carrier
+	 * computed earlier in a hook of its own, when {@link NativeHoistedReads} proves it for this injector; else as written.
+	 */
+	private List<AbstractInsnNode> hoisted(String nativeOwner, MethodNode nativeMethod, Target target, List<AbstractInsnNode> wanted,
+			Map<AbstractInsnNode, AbstractInsnNode> aligned, int nativeCount, List<AbstractInsnNode> written) {
+		List<NativeHoistedReads.Read> reads = NativeHoistedReads.of(context.getAnnotationNode(), context.getMethod(), nativeOwner, nativeMethod,
+				target.classNode.name, target.method, wanted, aligned, NativeOccurrencePoint::jarClass);
+		if (reads == null) {
+			dump(nativeOwner, nativeMethod, target.classNode.name, target.method, aligned, wanted, List.of(), List.of());
+			ForbricLog.debug("[Forbric/Mixin] %s: %s point in %s.%s: no occurrence left and no read of a hoisted value stands in (%s) — as written",
+					owner(), point, target.classNode.name, target.method.name, NativeHoistedReads.DECLINED.get());
+			return written;
+		}
+		List<AbstractInsnNode> chosen = new ArrayList<>();
+		List<String> hooks = new ArrayList<>(), getters = new ArrayList<>();
+		for (NativeHoistedReads.Read read : reads) {
+			chosen.add(read.getter());
+			String hook = read.hook().owner.replace('/', '.') + "." + read.hook().name;
+			if (!hooks.contains(hook)) hooks.add(hook);
+			if (read.getter() instanceof org.objectweb.asm.tree.MethodInsnNode getter && !getters.contains(getter.name)) getters.add(getter.name);
+		}
+		String key = owner() + "|" + target.classNode.name + "." + target.method.name + target.method.desc + "|" + point + "|" + ordinal;
+		if (LOGGED.putIfAbsent(key, Boolean.TRUE) == null) {
+			dump(nativeOwner, nativeMethod, target.classNode.name, target.method, aligned, wanted, List.of(), chosen);
+			ForbricLog.info("[Forbric/Mixin] %s: %s point in %s.%s has no occurrence left — the carrier computes that value earlier, in %s, "
+					+ "and reads it back where the native body computes it (%s); the injector, which reads nothing but its target's arguments, "
+					+ "runs at that read: %d of the native body's %d occurrence(s)%s", owner(), point, target.classNode.name.replace('/', '.'),
+					target.method.name, String.join(", ", hooks), String.join(", ", getters), chosen.size(), nativeCount,
+					ordinal >= 0 ? " (ordinal " + ordinal + " counted natively)" : "");
+		}
+		return chosen;
+	}
+
+	/** A class as its jar has it, read through Mixin's service (the game's loader); null when it cannot be read. */
+	private static ClassNode jarClass(String internalName) {
+		try (java.io.InputStream in = org.spongepowered.asm.service.MixinService.getService().getResourceAsStream(internalName + ".class")) {
+			if (in == null) return null;
+			ClassNode node = new ClassNode();
+			new org.objectweb.asm.ClassReader(in.readAllBytes()).accept(node, 0);
+			return node;
+		} catch (java.io.IOException | RuntimeException unreadable) {
+			Caught.warn(unreadable, "[Forbric/Mixin] could not read %s as its jar has it; no read of a hoisted value is chosen from it", internalName);
+			return null;
+		}
 	}
 
 	/**
@@ -406,7 +459,7 @@ public final class NativeOccurrencePoint extends InjectionPoint {
 	}
 
 	/** A copy of {@code method}'s code with labels of its own (ASM's own copy would share them with the original list). */
-	private static MethodNode copy(MethodNode method) {
+	static MethodNode copy(MethodNode method) {
 		MethodNode copy = new MethodNode(method.access, method.name, method.desc, method.signature,
 				method.exceptions == null ? null : method.exceptions.toArray(String[]::new));
 		Map<LabelNode, LabelNode> labels = new IdentityHashMap<>();

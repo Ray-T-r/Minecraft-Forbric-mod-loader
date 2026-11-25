@@ -33,6 +33,12 @@ import net.forbric.kernel.util.ForbricSwitches;
  */
 public final class NativeOccurrences {
 	public static final String PROPERTY = "forbric.nativeOccurrences";
+	/**
+	 * {@code -Dforbric.nativeOccurrences.hoisted=off}: a point none of whose native occurrences is left in the current body,
+	 * because the carrier computes that value earlier in a hook of its own and reads it back where the native body computed
+	 * it, selects nothing again ({@link NativeHoistedReads}).
+	 */
+	public static final String HOISTED_PROPERTY = "forbric.nativeOccurrences.hoisted";
 
 	private static final Set<String> POINTS = Set.of("INVOKE", "INVOKE_ASSIGN", "INVOKE_STRING", "FIELD", "NEW", "CONSTANT", "JUMP",
 			"LOAD", "STORE", "MIXINEXTRAS:EXPRESSION");
@@ -43,6 +49,10 @@ public final class NativeOccurrences {
 
 	public static boolean enabled() {
 		return !"off".equalsIgnoreCase(ForbricSwitches.get(PROPERTY, "on"));
+	}
+
+	static boolean hoistedReads() {
+		return !"off".equalsIgnoreCase(ForbricSwitches.get(HOISTED_PROPERTY, "on"));
 	}
 
 	/**

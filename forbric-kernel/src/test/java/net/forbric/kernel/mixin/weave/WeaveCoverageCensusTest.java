@@ -100,7 +100,8 @@ class WeaveCoverageCensusTest {
 			Map.entry("MixinTwinRebind", Switch.own("forbric.mixinTwinRebind")), // MixinTwinRebindWeaveTest
 			Map.entry("ThinnedCallOrdinals", Switch.own("forbric.thinnedCallOrdinals")), // ThinnedCallOrdinalsWeaveTest
 			Map.entry("AddedCallOccurrences", Switch.own("forbric.addedCallOccurrences")), // AddedCallOccurrencesWeaveTest
-			Map.entry("NativeOccurrences", Switch.own("forbric.nativeOccurrences")), // NativeOccurrencePointWeaveTest
+			// The hoisted value's read: NativeOccurrencePointHoistedWeaveTest.
+			Map.entry("NativeOccurrences", Switch.own("forbric.nativeOccurrences", "forbric.nativeOccurrences.hoisted")), // NativeOccurrencePointWeaveTest
 			Map.entry("MixinCapturedLocals", Switch.own("forbric.capturedLocals")), // MixinCapturedLocalsWeaveTest
 			Map.entry("MixinExpressionThunks", Switch.own("forbric.expressionThunks")), // MixinExpressionThunksWeaveTest
 			Map.entry("MixinRenamedBodyEdges", Switch.own("forbric.renamedBodyEdges")), // MixinRenamedBodyEdgesWeaveTest
