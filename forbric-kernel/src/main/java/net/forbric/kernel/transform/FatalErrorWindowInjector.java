@@ -18,8 +18,8 @@ import net.forbric.kernel.util.ForbricLog;
  * "Initialization" handler (before {@code new Minecraft}) and {@code ClientModLoader.finish} (inside
  * {@code Minecraft.<init>}); under the kernel {@code finish} is neutered and {@code KernelNeoClientStop} reports a later
  * phase's stop the way its handler does, from inside {@code Minecraft.<init>}. The hook
- * gives NeoForge the early window its report draws the error screen on ({@code NeoFatalErrorWindow}, which leaves a report
- * made from inside the game to NeoForge's fallback); the carrier's body then runs unchanged.
+ * gives NeoForge the window its report draws the error screen on ({@code NeoFatalErrorWindow}: its early window before the
+ * game exists, the game's own window for a report made from inside the game); the carrier's body then runs unchanged.
  *
  * <p>The METHOD is rewritten, not a call site, so every caller is covered. No argument is read, no branch moves: one
  * {@code invokestatic ()V} at the head.

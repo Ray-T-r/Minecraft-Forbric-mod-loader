@@ -34,11 +34,12 @@
 # box among the client's children, the client's main thread in NeoForge's ErrorDisplay.fatal, on macOS with Quartz the
 # client's own window under NeoForge's title on screen, no config/fml.toml written); a check that cannot run says so on a
 # SKIP line. A stop reported from inside Minecraft.<init> (common, clientnetwork: KernelNeoClientStop at
-# ClientModLoader.finish) has the game's own window open: natively NeoForge takes that window over and draws the same
-# screen on it; the kernel opens no second window there (NeoFatalErrorWindow's IN_GAME, lane DLG review B1) and NeoForge
-# takes its message-box fallback, which these phases assert (the kernel's IN_GAME line, no early window opened). Drawing
-# the screen on the game's own window, as natively, is an open item. The fabric phase's Main handler ("Initializing game")
-# reports no NeoForge fatal error, so no FatalError line may appear there.
+# ClientModLoader.finish) has the game's own window open: natively that window is FML's early window taken over, and
+# NeoForge draws the same screen on it. The kernel opens no second window there (lane DLG review B1); it gives NeoForge a
+# provider whose window is the game's (NeoFatalErrorWindow's GAME_WINDOW), and these phases assert the report drew there:
+# the kernel's line, no early window opened, no message-box child, the client's main thread in ErrorDisplay.fatal, on
+# macOS with Quartz exactly one on-screen client window, no config/fml.toml. The fabric phase's Main handler ("Initializing
+# game") reports no NeoForge fatal error, so no FatalError line may appear there.
 #
 # RED control (D34): the kernel at 2c231c9c (before K3c) contained the registration throw, and the kernel at 421c53cc
 # (before STOP) contained construct, common and fabric and named nobody for try. The kernel at 40a71d1a (lane STOP before
@@ -48,7 +49,9 @@
 # setup keeps FML's in-memory config in place (41/2). The main-thread check (ErrorDisplay.fatal) and the rest of the
 # early-window checks are red with -Dforbric.fatalErrorWindow=off in FORBRIC_JVM (NeoForge's fallback); the control's "no
 # fatal-error window was opened" is red on a kernel that opens the window at every boot. The in-game checks of common and
-# clientnetwork are red on a kernel whose NeoFatalErrorWindow never answers IN_GAME (merger wave 2d).
+# clientnetwork are red on a kernel whose NeoFatalErrorWindow never answers IN_GAME (merger wave 2d: a second window), and
+# on the kernel at 2838fc16, which left those reports to NeoForge's message-box fallback (no game-window line, an osascript
+# child, the main thread not in ErrorDisplay.fatal).
 # GATE-PARALLEL: rundirs=client-registerstop mem=3000
 set -uo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/lib.sh"
@@ -208,22 +211,7 @@ early_window_report() { # early_window_report <log> <mode> — the report drew N
   # The checks below look at the running client, so they run only when it sat in the report ("held"); each one that cannot
   # run says so on a SKIP line (not counted as PASS or FAIL), so a run that skipped them is not mistaken for a full one.
   if [ "$(cat "$log.exit" 2>/dev/null)" = held ]; then
-    # tinyfd's message box is a child process: osascript on macOS, zenity/kdialog/... elsewhere. Swing's has none, so it
-    # is the jstack check below that tells it apart.
-    if grep -aqE "osascript|zenity|kdialog|qarma|matedialog|yad|Xdialog" "$log.children" 2>/dev/null; then
-      echo "[kernel] FAIL $mode: NeoForge's message-box fallback is up ($(tr '\n' ' ' < "$log.children")), not its error screen"; FAIL=1
-    else
-      echo "[kernel] PASS $mode: no message-box fallback among the client's children"
-    fi
-    if grep -aq '^"main"' "$log.jstack" 2>/dev/null; then
-      if awk '/^"main"/{on=1} on&&/^$/{exit} on' "$log.jstack" | grep -aq "net\.neoforged\.fml\.earlydisplay\.error\.ErrorDisplay\.fatal"; then
-        echo "[kernel] PASS $mode: the client's main thread is in NeoForge's error screen (ErrorDisplay.fatal)"
-      else
-        echo "[kernel] FAIL $mode: the client's main thread is not in NeoForge's error screen (no ErrorDisplay.fatal on it; $log.jstack)"; FAIL=1
-      fi
-    else
-      echo "[kernel] FAIL $mode: no thread dump of the held client ($log.jstack)"; FAIL=1
-    fi
+    error_screen_up "$log" "$mode" main
     if python3 -c 'import Quartz' 2>/dev/null; then
       if grep -aqx "Minecraft: NeoForge Loading..." "$log.windows" 2>/dev/null; then
         echo "[kernel] PASS $mode: the client's own window, under NeoForge's early-window title, is on screen"
@@ -236,20 +224,62 @@ early_window_report() { # early_window_report <log> <mode> — the report drew N
   else
     echo "[kernel] SKIP $mode: the running-client checks (message-box child, main thread in ErrorDisplay.fatal, on-screen window) — the client did not sit in the report (exit: $(cat "$log.exit" 2>/dev/null))"
   fi
-  # The window's own setup writes its size into FML's config, which would save the kernel's in-memory one
-  # (earlyWindowControl=false) to config/fml.toml, where a native NeoForge launch of this folder would read it.
-  if [ -e "$CLI/config/fml.toml" ]; then
-    echo "[kernel] FAIL $mode: config/fml.toml was written (the kernel's in-memory FML config leaked to disk)"; FAIL=1
+  no_fml_toml "$mode"
+}
+
+error_screen_up() { # error_screen_up <log> <mode> <thread> — the held client shows NeoForge's error screen, not a fallback box
+  # <thread> is the client's main thread by name: "main" before Minecraft is constructed, "Render thread" once the game
+  # has named it (client Main does, before new Minecraft).
+  local log="$1" mode="$2" thread="$3"
+  # tinyfd's message box is a child process: osascript on macOS, zenity/kdialog/... elsewhere. Swing's has none, so it
+  # is the jstack check below that tells it apart.
+  if grep -aqE "osascript|zenity|kdialog|qarma|matedialog|yad|Xdialog" "$log.children" 2>/dev/null; then
+    echo "[kernel] FAIL $mode: NeoForge's message-box fallback is up ($(tr '\n' ' ' < "$log.children")), not its error screen"; FAIL=1
   else
-    echo "[kernel] PASS $mode: no config/fml.toml was written"
+    echo "[kernel] PASS $mode: no message-box fallback among the client's children"
+  fi
+  if grep -aq "^\"$thread\"" "$log.jstack" 2>/dev/null; then
+    if awk -v t="\"$thread\"" 'index($0, t) == 1 {on=1} on&&/^$/{exit} on' "$log.jstack" | grep -aq "net\.neoforged\.fml\.earlydisplay\.error\.ErrorDisplay\.fatal"; then
+      echo "[kernel] PASS $mode: the client's main thread (\"$thread\") is in NeoForge's error screen (ErrorDisplay.fatal)"
+    else
+      echo "[kernel] FAIL $mode: the client's main thread (\"$thread\") is not in NeoForge's error screen (no ErrorDisplay.fatal on it; $log.jstack)"; FAIL=1
+    fi
+  else
+    echo "[kernel] FAIL $mode: no thread \"$thread\" in the dump of the held client ($log.jstack)"; FAIL=1
   fi
 }
 
-in_game_report() { # in_game_report <log> <mode> — a report made inside Minecraft.<init> opens no second window
-  local log="$1" mode="$2"
-  check "$mode: the kernel saw the report come from inside the game and opened no second window" \
-    "\[Forbric/FatalError\] the error is reported from inside the game, which has its own window" "$log"
+no_fml_toml() { # no_fml_toml <mode>
+  # The early window's own setup writes its size into FML's config, which would save the kernel's in-memory one
+  # (earlyWindowControl=false) to config/fml.toml, where a native NeoForge launch of this folder would read it.
+  if [ -e "$CLI/config/fml.toml" ]; then
+    echo "[kernel] FAIL $1: config/fml.toml was written (the kernel's in-memory FML config leaked to disk)"; FAIL=1
+  else
+    echo "[kernel] PASS $1: no config/fml.toml was written"
+  fi
+}
+
+in_game_report() { # in_game_report <log> <mode> — a report made inside Minecraft.<init> draws on the game's own window
+  local log="$1" mode="$2" windows
+  check "$mode: the kernel gave NeoForge's report the game's own window, as natively" \
+    "\[Forbric/FatalError\] the error is reported from inside the game — NeoForge's error screen goes on the game's own window" "$log"
   check_absent "$mode: no early window was opened beside the game's" "\[Forbric/FatalError\] opened" "$log"
+  if [ "$(cat "$log.exit" 2>/dev/null)" = held ]; then
+    error_screen_up "$log" "$mode" "Render thread"
+    if python3 -c 'import Quartz' 2>/dev/null; then
+      windows=$(grep -ac . "$log.windows" 2>/dev/null)
+      if [ "${windows:-0}" -eq 1 ]; then
+        echo "[kernel] PASS $mode: one on-screen client window, the game's ($(cat "$log.windows"))"
+      else
+        echo "[kernel] FAIL $mode: expected the game's window alone on screen, saw ${windows:-0}: $(tr '\n' '|' < "$log.windows" 2>/dev/null)"; FAIL=1
+      fi
+    else
+      echo "[kernel] SKIP $mode: the on-screen window check (this host's python3 has no Quartz)"
+    fi
+  else
+    echo "[kernel] SKIP $mode: the running-client checks (message-box child, main thread in ErrorDisplay.fatal, on-screen window) — the client did not sit in the report (exit: $(cat "$log.exit" 2>/dev/null))"
+  fi
+  no_fml_toml "$mode"
 }
 
 client_stop() { # client_stop <log> <mode> — a stop in NeoForge's registry phase (begin path)
