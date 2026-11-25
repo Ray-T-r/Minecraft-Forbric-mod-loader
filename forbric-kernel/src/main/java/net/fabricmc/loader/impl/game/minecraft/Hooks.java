@@ -49,8 +49,8 @@ import net.forbric.kernel.util.ForbricLog;
  *       {@code onClientEntrypoints} window runs from inside it.</li>
  * </ul>
  *
- * <p>Only what mods are observed to anchor on is declared (the same rule as {@code FabricLauncher}); the rest of
- * Fabric's {@code Hooks} is Fabric's own plumbing. {@code -Dforbric.fabricHooks=off} stops the calls being emitted.
+ * <p>Only what mods are observed to anchor on is declared; the rest of Fabric's {@code Hooks} is Fabric's own
+ * plumbing. {@code -Dforbric.fabricHooks=off} stops the calls being emitted.
  */
 public final class Hooks {
 	private static final AtomicBoolean SERVER_REACHED = new AtomicBoolean();

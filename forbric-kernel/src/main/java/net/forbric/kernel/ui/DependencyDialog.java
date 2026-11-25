@@ -329,6 +329,38 @@ public final class DependencyDialog {
 		return answer;
 	}
 
+	/**
+	 * A Fabric mod's status window ({@code FabricGuiEntry.open}), in the same forked child: shown, and waited for, as
+	 * Fabric Loader's window is. Nothing is asked: whatever the child answers, even a child that could not start, the
+	 * launch goes on as it does when Fabric Loader's window is closed. Ask {@link #noWindow} first; this only honours
+	 * the dry run.
+	 *
+	 * @param last whether the game ends right after it ({@code displayError} with {@code exitAfter}): the one button
+	 *             then says quit, not launch
+	 */
+	public static void showStatus(net.fabricmc.loader.impl.gui.FabricStatusTree tree, boolean last) throws Exception {
+		boolean dryRun = DRY_RUN.equalsIgnoreCase(System.getProperty(SWITCH, "on"));
+		int answer = askStatus(tree, last, dryRun ? List.of("-Djava.awt.headless=true") : List.of());
+		if (dryRun) {
+			ForbricLog.info("[Forbric/Deps] -D%s=dryRun — forked a mod's status window with no display; it answered "
+					+ "%d without drawing anything", SWITCH, answer);
+		}
+	}
+
+	/** Runs the child and returns its exit code as it is, which {@link #showStatus} then disregards. */
+	static int askStatus(net.fabricmc.loader.impl.gui.FabricStatusTree tree, boolean last, List<String> extraJvmArgs)
+			throws Exception {
+		Path report = Files.createTempFile("forbric-status", ".bin");
+		try {
+			try (java.io.DataOutputStream out = new java.io.DataOutputStream(Files.newOutputStream(report))) {
+				tree.writeTo(out);
+			}
+			return fork(report, extraJvmArgs, last ? Kind.STATUS_FINAL : Kind.STATUS);
+		} finally {
+			Files.deleteIfExists(report);
+		}
+	}
+
 	static int askIsolation(DependencyReport.Isolation isolation, List<String> extraJvmArgs) throws Exception {
 		Path report = Files.createTempFile("forbric-isolation", ".tsv");
 		try {
@@ -386,14 +418,18 @@ public final class DependencyDialog {
 		}
 	}
 
-	/** Which of the child's three windows, and so which contract its exit code is read under. */
+	/** Which of the child's windows, and so which contract its exit code is read under. */
 	private enum Kind {
 		/** Fail-open: anything but quit launches. */
 		NOTICE(null),
 		/** Fail-closed: only an explicit continue approves. */
 		CONFIRMATION("--compatibility"),
 		/** Fail-open: anything but the two explicit buttons starts with every mod. */
-		ISOLATION("--isolation");
+		ISOLATION("--isolation"),
+		/** A mod's status window: nothing is asked, the launch goes on once it is closed. */
+		STATUS(DependencyDialogMain.STATUS_FLAG),
+		/** A mod's status window the game ends after ({@code displayError} with {@code exitAfter}). */
+		STATUS_FINAL(DependencyDialogMain.STATUS_FINAL_FLAG);
 
 		final String flag;
 
@@ -458,6 +494,7 @@ public final class DependencyDialog {
 						case CONFIRMATION -> "nobody answered it, so nothing is approved and the game asks instead";
 						case ISOLATION -> "starting with every mod";
 						case NOTICE -> "launching anyway";
+						case STATUS, STATUS_FINAL -> "going on as when it is closed";
 					});
 			return kind == Kind.CONFIRMATION ? DependencyDialogMain.UNSHOWN : DependencyDialogMain.CONTINUE;
 		}
@@ -466,7 +503,7 @@ public final class DependencyDialog {
 			case CONFIRMATION -> confirmationAnswer(exit);
 			case ISOLATION -> exit == DependencyDialogMain.WITHOUT || exit == DependencyDialogMain.QUIT
 					? exit : DependencyDialogMain.CONTINUE;
-			case NOTICE -> exit;
+			case NOTICE, STATUS, STATUS_FINAL -> exit;
 		};
 	}
 
