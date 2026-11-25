@@ -28,6 +28,8 @@ public final class LootSourceCallbacks implements Opcodes {
     private static final String VALUE_DESC="(Ljava/lang/Object;L"+ID+";L"+OPS+";)Ljava/lang/Object;";
     private static final String ALL_DESC="(L"+DATA+";L"+RESOURCES+";L"+OPS+";L"+CIR+";)V";
     private static volatile Plan offered;
+    /** The first group recognised, claimed or not: where its source table is, for the fallback that runs when the group does not. */
+    private static volatile Plan planned;
     private static volatile ClassLoader gameLoader;
     private LootSourceCallbacks() {}
 
@@ -36,13 +38,19 @@ public final class LootSourceCallbacks implements Opcodes {
      *
      * @param whole    whether the source is the callback group and nothing else — then the whole mixin is superseded; else only
      *                 its four role injectors ({@code stripped}, as name + descriptor) are taken out of it and the rest applies
+     * @param sourceTable the thread-local table the value callback reads each table's source from and the completion clears;
+     *                 null when the group reads its source any other way
      */
     public record Plan(String sourceName,String targetName,String helperName,byte[] helperBytes,Map<String,String> helperMethods, NativeInputs nativeInputs,
-                       boolean whole,Set<String> stripped) {
+                       boolean whole,Set<String> stripped,SourceTable sourceTable) {
         public Plan{stripped=Set.copyOf(stripped);}
+        public Plan(String sourceName,String targetName,String helperName,byte[] helperBytes,Map<String,String> helperMethods,NativeInputs nativeInputs,boolean whole,Set<String> stripped){
+            this(sourceName,targetName,helperName,helperBytes,helperMethods,nativeInputs,whole,stripped,null);}
         public Plan(String sourceName,String targetName,String helperName,byte[] helperBytes,Map<String,String> helperMethods,NativeInputs nativeInputs){
             this(sourceName,targetName,helperName,helperBytes,helperMethods,nativeInputs,true,Set.of());}
     }
+    /** A static {@code ThreadLocal} field: its declaring class (internal name) and its name. */
+    public record SourceTable(String owner,String name) {}
     /**
      * The four callbacks' hosts, as each injector names them: its {@code method} selectors and whether its handler is
      * static, which is what Mixin binds against a class. The producer and its cleanup share one host, and so do the
@@ -60,12 +68,14 @@ public final class LootSourceCallbacks implements Opcodes {
     public record Callbacks(MethodHandle afterLoad,MethodHandle allLoaded) {}
 
     public static synchronized void bind(ClassLoader loader){gameLoader=loader;reset();}
-    public static synchronized void reset(){offered=null;LootSourceContracts.reset();}
+    public static synchronized void reset(){offered=null;planned=null;LootSourceContracts.reset();}
 
     /** Called while reading a suppressed class; unrelated or incomplete source groups are ignored. */
     public static boolean offer(ClassLoader loader,ClassNode source,Function<String,byte[]> reader){
         if(!LootTableEventDispatch.enabled()||!(loader instanceof ForbricClassLoader actual))return false;
         Plan plan=plan(source);
+        // Remembered before, and whatever, the proof decides: the fallback reads the group's source table when the group does not run.
+        if(plan!=null)synchronized(LootSourceCallbacks.class){if(planned==null)planned=plan;}
         if(plan==null||!LootSourceContracts.offer(plan,reader,loader))return false;
         synchronized(LootSourceCallbacks.class){
             if(offered!=null&&!offered.sourceName.equals(plan.sourceName))return false;
@@ -95,6 +105,23 @@ public final class LootSourceCallbacks implements Opcodes {
     public static boolean proved(String sourceName){Plan p=offered;return p!=null&&p.sourceName.equals(sourceName)&&LootSourceContracts.proved(gameLoader);}
     /** Whether the proof for {@code sourceName} can no longer complete in the game loader (see LootSourceContracts.disproved). */
     public static boolean disproved(String sourceName){Plan p=offered;return p!=null&&p.sourceName.equals(sourceName)&&LootSourceContracts.disproved(gameLoader);}
+    /** The observing callbacks of other mixins the proof of {@code sourceName} stands beside; see LootSourceContracts.observersBeside. */
+    public static List<String> observersBeside(String sourceName){Plan p=offered;return p!=null&&p.sourceName.equals(sourceName)&&LootSourceContracts.proved(gameLoader)?LootSourceContracts.observersBeside():List.of();}
+    /**
+     * The thread-local table, in {@code loader}, that the recognised group's value callback reads each loot table's source
+     * from — what the public-API fallback reads when the group itself does not run, so a table keeps the source the mod's own
+     * scan recorded for it. Null when no group was recognised, it reads its source another way, or the field cannot be read.
+     */
+    public static ThreadLocal<?> sourceTable(ClassLoader loader){
+        Plan p=offered!=null?offered:planned;SourceTable table=p==null?null:p.sourceTable;
+        if(table==null||loader==null||loader!=gameLoader)return null;
+        try{
+            java.lang.reflect.Field field=Class.forName(table.owner().replace('/','.'),true,loader).getDeclaredField(table.name());
+            if(!java.lang.reflect.Modifier.isStatic(field.getModifiers())||!ThreadLocal.class.isAssignableFrom(field.getType()))return null;
+            field.setAccessible(true);return (ThreadLocal<?>)field.get(null);
+        }catch(ReflectiveOperationException|RuntimeException|LinkageError unreadable){
+            Caught.warn(unreadable,"[Forbric/LootBridge] could not read %s.%s, the table %s reads each loot table's source from",table.owner().replace('/','.'),table.name(),p.sourceName);return null;}
+    }
     public static void observeDefinition(String name,byte[] bytes){LootSourceContracts.observeDefinition(name,bytes);}
     public static void observeDefinition(ClassLoader loader,String name,byte[] bytes){LootSourceContracts.observeDefinition(loader,name,bytes);}
     public static Callbacks callbacks(ClassLoader loader){
@@ -180,9 +207,27 @@ public final class LootSourceCallbacks implements Opcodes {
         ClassWriter writer=new ClassWriter(ClassWriter.COMPUTE_MAXS);mapped.accept(writer);byte[] bytes=writer.toByteArray();
         Map<String,String> methods=new LinkedHashMap<>();for(MethodNode m:mapped.methods)methods.put(m.name+m.desc,m.access+":"+MixinInstructionFingerprint.hash(m));
         methods.put("<shape>",shape(mapped));
-        return new Plan(input.name.replace('/','.'),target.replace('/','.'),helper,bytes,Map.copyOf(methods),inputs,whole,stripped);
+        return new Plan(input.name.replace('/','.'),target.replace('/','.'),helper,bytes,Map.copyOf(methods),inputs,whole,stripped,sourceTable(input,value,all));
     }
 
+    /**
+     * The table the value callback reads the source from, by data flow: the one static {@code ThreadLocal} it reads, whose
+     * {@code get()} is used only as the map asked {@code get}/{@code getOrDefault} for the callback's id parameter, and which
+     * the completion clears with {@code remove()}. Null for any other way of reading it.
+     */
+    private static SourceTable sourceTable(ClassNode n,MethodNode value,MethodNode all){
+        FieldInsnNode read=null;
+        for(AbstractInsnNode i:value.instructions)if(i instanceof FieldInsnNode f&&f.getOpcode()==GETSTATIC&&f.desc.equals("Ljava/lang/ThreadLocal;")){if(read!=null)return null;read=f;}
+        HandlerFlow flow=read==null?null:HandlerFlow.of(n.name,value);if(flow==null||flow.directUses(read)!=1)return null;FieldInsnNode table=read;
+        MethodInsnNode get=one(flow.calls(c->c.owner.equals("java/lang/ThreadLocal")&&c.name.equals("get")&&c.desc.equals("()Ljava/lang/Object;")&&HandlerFlow.only(flow.argument(c,0))==table));
+        if(get==null)return null;
+        List<MethodInsnNode> lookups=flow.calls(c->c.owner.equals("java/util/Map")&&(c.name.equals("getOrDefault")&&c.desc.equals("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")||c.name.equals("get")&&c.desc.equals("(Ljava/lang/Object;)Ljava/lang/Object;"))&&flow.argument(c,0).contains(get));
+        if(lookups.isEmpty()||flow.uses(get).size()!=lookups.size())return null;
+        for(MethodInsnNode lookup:lookups)if(HandlerFlow.only(flow.argument(lookup,0))!=get||!HandlerFlow.onlyParameter(flow.argument(lookup,1),1))return null;
+        HandlerFlow completion=HandlerFlow.of(n.name,all);
+        if(completion==null||completion.calls(c->c.owner.equals("java/lang/ThreadLocal")&&c.name.equals("remove")&&c.desc.equals("()V")&&HandlerFlow.only(completion.argument(c,0))instanceof FieldInsnNode f&&f.getOpcode()==GETSTATIC&&f.owner.equals(table.owner)&&f.name.equals(table.name)&&f.desc.equals(table.desc)).isEmpty())return null;
+        return new SourceTable(table.owner,table.name);
+    }
     static String shape(ClassNode node){return node.name+"|"+node.superName+"|"+node.access+"|"+node.interfaces+"|"+node.fields.stream().map(f->f.name+f.desc+":"+f.access+":"+f.value).sorted().toList();}
     private static MethodNode afterWrapper(String owner,MethodNode source){
         MethodNode m=new MethodNode(ACC_PUBLIC|ACC_STATIC,"afterLoad","(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",null,null);

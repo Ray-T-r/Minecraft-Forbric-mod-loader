@@ -55,9 +55,9 @@ public final class LootTableEventDispatch {
 	 * @param build    {@code (builder) -> table}
 	 * @param dataPack {@code LootTableSource.DATA_PACK}
 	 * @param replaced {@code LootTableSource.REPLACED}
-	 * @param sources  a thread-local {@code Map<Identifier, LootTableSource>} of the sources recorded for this reload; the
-	 *                 public-API fallback has none to read (it is the original callback group's), so every table is
-	 *                 offered as {@code DATA_PACK} there
+	 * @param sources  the thread-local {@code Map<Identifier, LootTableSource>} of the sources recorded for this reload: the
+	 *                 table the original callback group reads, found in it by {@link LootSourceCallbacks#sourceTable}; a
+	 *                 table it has no entry for is offered as {@code DATA_PACK}, as the group offers it
 	 */
 	record Handles(MethodHandle replace, MethodHandle modify, MethodHandle loaded, MethodHandle copyOf,
 			MethodHandle build, Object dataPack, Object replaced, ThreadLocal<?> sources, MethodHandle bindHolders) {
@@ -77,6 +77,8 @@ public final class LootTableEventDispatch {
 	private static final AtomicInteger OFFERED = new AtomicInteger();
 	private static final AtomicInteger REPLACE_TOOK = new AtomicInteger();
 	private static final AtomicInteger MODIFY_FIRED = new AtomicInteger();
+	/** How many tables the fallback offered under each source, for its summary line. */
+	private static final Map<String, AtomicInteger> SOURCES_OFFERED = new java.util.concurrent.ConcurrentHashMap<>();
 
 	private LootTableEventDispatch() {
 	}
@@ -96,6 +98,7 @@ public final class LootTableEventDispatch {
 			OFFERED.set(0);
 			REPLACE_TOOK.set(0);
 			MODIFY_FIRED.set(0);
+			SOURCES_OFFERED.clear();
 		}
 	}
 
@@ -109,6 +112,7 @@ public final class LootTableEventDispatch {
 			OFFERED.set(0);
 			REPLACE_TOOK.set(0);
 			MODIFY_FIRED.set(0);
+			SOURCES_OFFERED.clear();
 		}
 	}
 
@@ -122,6 +126,7 @@ public final class LootTableEventDispatch {
 			OFFERED.set(0);
 			REPLACE_TOOK.set(0);
 			MODIFY_FIRED.set(0);
+			SOURCES_OFFERED.clear();
 		}
 	}
 
@@ -146,6 +151,7 @@ public final class LootTableEventDispatch {
 				Object recorded = m.get(id);
 				if (recorded != null) source = recorded;
 			}
+			SOURCES_OFFERED.computeIfAbsent(String.valueOf(source), k -> new AtomicInteger()).incrementAndGet();
 			Object current = table;
 			Object swapped = h.replace().invoke(key, current, source, provider);
 			if (swapped != null) {
@@ -184,11 +190,14 @@ public final class LootTableEventDispatch {
 		} catch (Throwable t) {
 			throw propagate(t);
 		}
+		Map<String, Integer> bySource = new java.util.TreeMap<>();
+		SOURCES_OFFERED.forEach((source, count) -> bySource.put(source, count.getAndSet(0)));
+		bySource.values().removeIf(count -> count == 0);
 		ForbricLog.info("[Forbric/LootBridge] offered %d loot table(s) to fabric-loot-api-v3: REPLACE took %d, MODIFY "
-				+ "fired %d, ALL_LOADED fired with %d entries — ReloadableServerRegistriesMixin's modifyLootTable cannot "
-				+ "bind on NeoForge's base (NeoForge swapped the lambda's parameters and split its one map into two), so "
-				+ "the kernel fires the events from NeoForge's own LootTableLoadEvent seam", OFFERED.getAndSet(0),
-				REPLACE_TOOK.getAndSet(0), MODIFY_FIRED.getAndSet(0), sizeOf(registry));
+				+ "fired %d, ALL_LOADED fired with %d entries, tables by source %s — ReloadableServerRegistriesMixin's "
+				+ "modifyLootTable cannot bind on NeoForge's base (NeoForge swapped the lambda's parameters and split its one "
+				+ "map into two), so the kernel fires the events from NeoForge's own LootTableLoadEvent seam",
+				OFFERED.getAndSet(0), REPLACE_TOOK.getAndSet(0), MODIFY_FIRED.getAndSet(0), sizeOf(registry), bySource);
 	}
 	@SuppressWarnings("unchecked") private static <T extends Throwable> RuntimeException propagate(Throwable failure)throws T{throw (T)failure;}
 	private static void bindHolders(MethodHandle elements,MethodHandle value,MethodHandle set,Object registry)throws Throwable{
@@ -253,6 +262,13 @@ public final class LootTableEventDispatch {
 			MethodHandle binding=set==null?MethodHandles.dropArguments(MethodHandles.empty(MethodType.methodType(void.class)),0,Object.class)
 					:MethodHandles.insertArguments(MethodHandles.lookup().findStatic(LootTableEventDispatch.class,"bindHolders",MethodType.methodType(void.class,MethodHandle.class,MethodHandle.class,MethodHandle.class,Object.class)),0,elements,value,set);
 
+			// The source of each table is what the original group's own scan recorded, in the table the group reads.
+			ThreadLocal<?> sources = LootSourceCallbacks.sourceTable(loader);
+			if (sources == null) {
+				ForbricLog.warn("[Forbric/LootBridge] the table fabric-loot-api-v3 records each loot table's source in could not be "
+						+ "found, so its listeners are offered every loot table as DATA_PACK");
+				sources = new ThreadLocal<>();
+			}
 			Handles resolved = new Handles(
 					onCurrentInvoker(replace, invoker, events.getField("REPLACE").get(null), 4, Object.class),
 					onCurrentInvoker(modify, invoker, events.getField("MODIFY").get(null), 4, void.class),
@@ -261,7 +277,7 @@ public final class LootTableEventDispatch {
 					build.asType(MethodType.genericMethodType(1)),
 					source.getField("DATA_PACK").get(null),
 					source.getField("REPLACED").get(null),
-					new ThreadLocal<>(),binding);
+					sources,binding);
 			handles = resolved;
 			state = State.PRESENT;
 			return true;

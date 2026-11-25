@@ -21,12 +21,17 @@ public final class LootSourceContracts implements Opcodes {
     private static volatile Contract contract;
     private static final ClassLoader UNSCOPED_TEST_LOADER=new ClassLoader(null){};
     private static final java.lang.ref.ReferenceQueue<ClassLoader> collected=new java.lang.ref.ReferenceQueue<>();
-    private static final Map<LoaderIdentity,Map<String,Map<String,String>>> observed=new java.util.concurrent.ConcurrentHashMap<>();
+    /**
+     * A class as its loader defined it: each method's fingerprint, and the observing callbacks of other mixins each one holds,
+     * which its fingerprint leaves out ({@link MixinInstructionFingerprint#hashIgnoringObservers}).
+     */
+    private record Definition(Map<String,String> methods,Map<String,List<String>> observers){}
+    private static final Map<LoaderIdentity,Map<String,Definition>> observed=new java.util.concurrent.ConcurrentHashMap<>();
     private static final class LoaderIdentity extends java.lang.ref.WeakReference<ClassLoader>{
         private final int hash;LoaderIdentity(ClassLoader loader,boolean retained){super(loader,retained?collected:null);hash=System.identityHashCode(loader);}
         @Override public int hashCode(){return hash;}@Override public boolean equals(Object other){return this==other||(other instanceof LoaderIdentity key&&get()!=null&&get()==key.get());}
     }
-    private static Map<String,Map<String,String>> ledger(ClassLoader loader,boolean create){for(java.lang.ref.Reference<? extends ClassLoader> gone;(gone=collected.poll())!=null;)observed.remove(gone);ClassLoader actual=loader==null?UNSCOPED_TEST_LOADER:loader;LoaderIdentity key=new LoaderIdentity(actual,false);Map<String,Map<String,String>> values=observed.get(key);if(values==null&&create){Map<String,Map<String,String>> fresh=new java.util.concurrent.ConcurrentHashMap<>();Map<String,Map<String,String>> raced=observed.putIfAbsent(new LoaderIdentity(actual,true),fresh);values=raced==null?fresh:raced;}return values;}
+    private static Map<String,Definition> ledger(ClassLoader loader,boolean create){for(java.lang.ref.Reference<? extends ClassLoader> gone;(gone=collected.poll())!=null;)observed.remove(gone);ClassLoader actual=loader==null?UNSCOPED_TEST_LOADER:loader;LoaderIdentity key=new LoaderIdentity(actual,false);Map<String,Definition> values=observed.get(key);if(values==null&&create){Map<String,Definition> fresh=new java.util.concurrent.ConcurrentHashMap<>();Map<String,Definition> raced=observed.putIfAbsent(new LoaderIdentity(actual,true),fresh);values=raced==null?fresh:raced;}return values;}
 
     private LootSourceContracts(){}
     public static void reset(){contract=null;observed.clear();}
@@ -43,29 +48,58 @@ public final class LootSourceContracts implements Opcodes {
             ClassNode host=read(reader.apply(plan.targetName().replace('.','/')+".class"));ClassNode bridge=read(reader.apply(BRIDGE+".class"));
             Set<MethodNode> roots=hostRoots(nativeNode,host,plan.nativeInputs());Map<String,ClassNode> domain=LootRegistryDomain.prove(reader);if(roots==null||!typedBridge(bridge)||domain==null)return false;
             Set<MethodNode> closure=closure(host,roots);if(closure==null)return false;
-            Map<String,Map<String,String>> domainHashes=new LinkedHashMap<>();domain.forEach((owner,node)->domainHashes.put(owner,fingerprints(node)));Contract candidate=new Contract(loader,plan,fingerprints(closure),fingerprints(bridge),Map.copyOf(domainHashes));
+            Map<String,Map<String,String>> domainHashes=new LinkedHashMap<>();domain.forEach((owner,node)->domainHashes.put(owner,definition(node,node.methods,true).methods()));Contract candidate=new Contract(loader,plan,definition(host,closure,true).methods(),definition(bridge,bridge.methods,false).methods(),Map.copyOf(domainHashes));
             Contract previous=contract;if(previous!=null&&(!previous.plan.sourceName().equals(plan.sourceName())||previous.loader!=loader))return false;
             contract=candidate;return true;
         }catch(RuntimeException unreadable){Caught.warn(unreadable,"[Forbric/Mixin] could not prove the loot source contract of %s; the loot callback group stays unclaimed",plan.sourceName());return false;}
     }
     public static boolean isWitness(String name){Contract c=contract;if(c==null||name==null)return false;String internal=name.replace('.','/');return internal.equals(c.plan.targetName().replace('.','/'))||internal.equals(BRIDGE)||internal.equals(c.plan.helperName())||c.domain.containsKey(internal);}
     public static void observeDefinition(String name,byte[] bytes){observeDefinition(UNSCOPED_TEST_LOADER,name,bytes);}
+    /**
+     * Records {@code name}'s final definition when it is a witness. The host and the registry domain are game classes other
+     * mods' mixins also weave: an observing callback one of them adds (an {@code @Inject} that cannot cancel) changes no
+     * control flow, local or value the proof relies on, so it is left out of their fingerprints and only remembered. The
+     * bridge and the generated helper are the kernel's own classes and must match exactly.
+     */
     public static void observeDefinition(ClassLoader definingLoader,String name,byte[] bytes){if(bytes==null)return;String internal=name.replace('.','/');if(!internal.equals(BRIDGE)&&!internal.equals(LootRegistryDomain.DATA)&&!internal.equals(LootRegistryDomain.KEYS)&&!isWitness(name))return;
-        try{ledger(definingLoader,true).put(internal,fingerprints(read(bytes)));}catch(RuntimeException unreadable){Caught.warn(unreadable,"[Forbric/Mixin] could not fingerprint %s as it was defined; it is no longer a proved loot witness",internal);ledger(definingLoader,true).remove(internal);}
+        Contract c=contract;boolean exact=internal.equals(BRIDGE)||c!=null&&internal.equals(c.plan.helperName());
+        try{ClassNode node=read(bytes);ledger(definingLoader,true).put(internal,definition(node,node.methods,!exact));}catch(RuntimeException unreadable){Caught.warn(unreadable,"[Forbric/Mixin] could not fingerprint %s as it was defined; it is no longer a proved loot witness",internal);ledger(definingLoader,true).remove(internal);}
+    }
+    /**
+     * The observing callbacks of other mixins the proof stands beside, as {@code <mixin>#<handler> at <class>.<method>}: those
+     * in the proved loader's definitions of the methods the proof compares. Empty when there are none or nothing is proved.
+     */
+    public static List<String> observersBeside(){
+        Contract c=contract;if(c==null||!proved(c.loader))return List.of();Map<String,Definition> definitions=ledger(c.loader,false);if(definitions==null)return List.of();
+        Map<String,Map<String,String>> compared=new LinkedHashMap<>();compared.put(c.plan.targetName().replace('.','/'),c.host);compared.putAll(c.domain);
+        List<String> out=new ArrayList<>();
+        compared.forEach((owner,methods)->{Definition d=definitions.get(owner);if(d!=null)for(String method:methods.keySet())for(String observer:d.observers().getOrDefault(method,List.of()))out.add(observer+" at "+owner.replace('/','.')+"."+method.substring(0,method.indexOf('(')));});
+        return List.copyOf(out);
     }
     /**
      * Whether this loader already defined a witness that can never match, or the dispatch the proof needs is off: the
      * proof cannot complete here any more. A witness not yet defined is not evidence either way.
      */
-    public static boolean disproved(ClassLoader loader){Contract c=contract;if(c==null||c.loader!=loader)return false;if(!LootTableEventDispatch.enabled())return true;Map<String,Map<String,String>> definitions=ledger(loader,false);if(definitions==null)return false;
+    public static boolean disproved(ClassLoader loader){Contract c=contract;if(c==null||c.loader!=loader)return false;if(!LootTableEventDispatch.enabled())return true;Map<String,Definition> definitions=ledger(loader,false);if(definitions==null)return false;
         Map<String,Map<String,String>> expected=new LinkedHashMap<>(c.domain);expected.put(BRIDGE,c.bridge);expected.put(c.plan.targetName().replace('.','/'),c.host);expected.put(c.plan.helperName(),c.plan.helperMethods());
         for(var e:expected.entrySet())if(definitions.containsKey(e.getKey())&&!matches(loader,e.getKey(),e.getValue()))return true;return false;}
     public static boolean helperProved(){Contract c=contract;return c!=null&&matches(c.loader,c.plan.helperName(),c.plan.helperMethods());}
     public static boolean proved(){Contract c=contract;return c!=null&&proved(c.loader);}
     public static boolean proved(ClassLoader loader){Contract c=contract;return c!=null&&c.loader==loader&&LootTableEventDispatch.enabled()&&helperProved()&&matches(loader,BRIDGE,c.bridge)&&matches(loader,c.plan.targetName().replace('.','/'),c.host)&&c.domain.entrySet().stream().allMatch(e->matches(loader,e.getKey(),e.getValue()));}
-    private static boolean matches(ClassLoader loader,String owner,Map<String,String> expected){Map<String,Map<String,String>> definitions=ledger(loader,false);Map<String,String> actual=definitions==null?null:definitions.get(owner);if((owner.equals(BRIDGE)||(contract!=null&&(owner.equals(contract.plan.helperName()))))&&actual!=null&&!actual.keySet().equals(expected.keySet()))return false;return actual!=null&&expected.entrySet().stream().allMatch(e->Objects.equals(actual.get(e.getKey()),e.getValue()));}
-    private static Map<String,String> fingerprints(ClassNode node){Map<String,String> out=new LinkedHashMap<>(fingerprints(node.methods));out.put("<shape>",LootSourceCallbacks.shape(node));return Map.copyOf(out);}
-    private static Map<String,String> fingerprints(Collection<MethodNode> methods){Map<String,String> out=new LinkedHashMap<>();for(MethodNode m:methods)out.put(m.name+m.desc,m.access+":"+MixinInstructionFingerprint.hash(m));return Map.copyOf(out);}
+    private static boolean matches(ClassLoader loader,String owner,Map<String,String> expected){Map<String,Definition> definitions=ledger(loader,false);Definition defined=definitions==null?null:definitions.get(owner);Map<String,String> actual=defined==null?null:defined.methods();if((owner.equals(BRIDGE)||(contract!=null&&(owner.equals(contract.plan.helperName()))))&&actual!=null&&!actual.keySet().equals(expected.keySet()))return false;return actual!=null&&expected.entrySet().stream().allMatch(e->Objects.equals(actual.get(e.getKey()),e.getValue()));}
+    /**
+     * {@code methods} of {@code node} fingerprinted, the class's shape included when they are all of its methods; with
+     * {@code observers}, each method's observing callbacks from other mixins are left out of its fingerprint and recorded.
+     */
+    private static Definition definition(ClassNode node,Collection<MethodNode> methods,boolean observers){
+        Map<String,String> out=new LinkedHashMap<>();Map<String,List<String>> seen=new LinkedHashMap<>();
+        for(MethodNode m:methods){
+            MixinInstructionFingerprint.Observed fingerprint=observers?MixinInstructionFingerprint.hashIgnoringObservers(node,m):new MixinInstructionFingerprint.Observed(MixinInstructionFingerprint.hash(m),List.of());
+            out.put(m.name+m.desc,m.access+":"+fingerprint.hash());if(!fingerprint.observers().isEmpty())seen.put(m.name+m.desc,fingerprint.observers());
+        }
+        if(methods==node.methods)out.put("<shape>",LootSourceCallbacks.shape(node));
+        return new Definition(Map.copyOf(out),Map.copyOf(seen));
+    }
     private static ClassNode read(byte[] bytes){if(bytes==null)throw new IllegalArgumentException("missing class");ClassNode n=new ClassNode();new ClassReader(bytes).accept(n,ClassReader.EXPAND_FRAMES);return n;}
     private static Set<MethodNode> hostRoots(ClassNode original,ClassNode current,LootSourceCallbacks.NativeInputs inputs){
         if(original==null||current==null||!original.name.equals(current.name))return null;

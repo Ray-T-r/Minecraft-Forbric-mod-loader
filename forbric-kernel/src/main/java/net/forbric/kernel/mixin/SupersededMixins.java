@@ -366,6 +366,9 @@ public final class SupersededMixins {
 		String words = replacementFor(mixinClass);
 		if (words == null) return;
 		String proof = words + "; seen in the defined " + replacements().get(mixinClass).witnessClass();
+		// Another mod's observing callbacks in what the proof compares were left out of it: named here, for the audit.
+		List<String> beside = net.forbric.kernel.boot.LootSourceCallbacks.observersBeside(mixinClass);
+		if (!beside.isEmpty()) proof += "; proved beside " + beside.size() + " observing callback(s) from other mixins: " + String.join(", ", beside);
 		MixinCompatibility.resolve(config, mixinClass, proof);
 		// The replacement does the WHOLE mixin's job, so each of its injectors' own "no attachment" verdicts is
 		// resolved with it. Left standing, one of them stopped a strict dedicated server on the popular pack while
