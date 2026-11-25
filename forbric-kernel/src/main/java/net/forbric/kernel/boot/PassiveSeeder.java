@@ -82,6 +82,19 @@ public final class PassiveSeeder {
 	private static final boolean PRODUCTION = true;
 
 	/**
+	 * Lets through what no seed may carry on from: an {@code Error} that is not a {@code LinkageError}.
+	 *
+	 * <p>The seeds are best-effort about the carrier: a class that is not there or does not link is an answer, and the
+	 * game runs without what it would have seeded. A stack overflow or a Mixin error out of the weaver that a class load
+	 * went through is no answer. It leaves Mixin unable to weave any class with mixins pending (Mixin releases its
+	 * re-entrance guard only for an exception), so a boot that carries on from it dies a little later on Mixin's
+	 * re-entrance error, which names none of it -- while the one line that did was a warning about seeding.
+	 */
+	private static void rethrowFatal(Throwable thrown) {
+		if (thrown instanceof Error error && !(thrown instanceof LinkageError)) throw error;
+	}
+
+	/**
 	 * Seeds every genuine-loader identity the base needs before the game entry runs. Best-effort per family.
 	 *
 	 * <p>{@code side} selects the seeded {@code Dist}. It is load-bearing: with the wrong dist, NeoForge's client
@@ -116,6 +129,7 @@ public final class PassiveSeeder {
 		} catch (ClassNotFoundException absent) {
 			Caught.expected(absent);
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not init FMLPaths");
 		}
 	}
@@ -149,6 +163,7 @@ public final class PassiveSeeder {
 		} catch (ClassNotFoundException absent) {
 			Caught.expected(absent);
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not seed empty ModList");
 		}
 	}
@@ -209,6 +224,7 @@ public final class PassiveSeeder {
 		} catch (ClassNotFoundException absent) {
 			Caught.expected(absent);
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not seed NeoForge FMLLoader identity");
 		}
 	}
@@ -244,6 +260,7 @@ public final class PassiveSeeder {
 			field.set(loaderInstance, empty);
 			ForbricLog.debug("[Forbric/Seed] seeded empty NeoForge LoadingModList (zero mods)");
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not seed empty LoadingModList");
 		}
 	}
@@ -377,6 +394,7 @@ public final class PassiveSeeder {
 					+ "another mod's jar. [%s]", presence.size(), forgeFamily, presence.size() - forgeFamily,
 					nested.size(), ids);
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not seed a populated NeoForge LoadingModList — falling back to the "
 					+ "empty list; mods that look themselves up through it will not find themselves");
 			seedEmptyLoadingModList(gameLoader, fmlLoader, loaderInstance);
@@ -902,12 +920,14 @@ public final class PassiveSeeder {
 				// no ModFileDiscoveryAttributes.DEFAULT on this carrier — leaving it null
 				Caught.expected(optional);
 			} catch (Throwable unsettable) {
+				rethrowFatal(unsettable);
 				Caught.warn(unsettable, "[Forbric/Seed] could not set ModFileDiscoveryAttributes.DEFAULT on the "
 						+ "synthetic ModFile for '%s' — leaving it null", id);
 			}
 			seedScanResult(modFileCls, modFile, gameLoader, jar, indexed);
 			return modFile;
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not build a synthetic ModFile for '%s' — the ModFileInfo's "
 					+ "file stays null, and a mod that walks FMLLoader.getLoadingModList().getModFiles() calling "
 					+ "getFile() on each entry will NPE on this one", id);
@@ -945,6 +965,7 @@ public final class PassiveSeeder {
 		try {
 			setInstanceField(modFileCls, "futureScanResult", modFile, seededScan(gameLoader, jar, indexed));
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not give the seeded NeoForge ModFile for %s a scan result — "
 					+ "its getScanResult() throws \"Scanning of this mod file has not started yet.\", which kills "
 					+ "any mod that walks the LoadingModList's scan data from its constructor (RollingGate)",
@@ -1146,6 +1167,7 @@ public final class PassiveSeeder {
 		} catch (ClassNotFoundException absent) {
 			Caught.expected(absent);
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not register NeoForge baseline registries");
 		}
 	}
@@ -1202,6 +1224,7 @@ public final class PassiveSeeder {
 			Caught.expected(absent);
 			return false;
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not apply NeoForge registry modifications — falling back to the "
 					+ "sync-flags-only path; synced data attachments will not work");
 			return false;
@@ -1285,6 +1308,7 @@ public final class PassiveSeeder {
 			// No NeoForge carrier: no config to answer for.
 			Caught.expected(absent);
 		} catch (Throwable t) {
+			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not make NeoForge's FMLConfig say there is no early window — a "
 					+ "GraphicsBootstrapper reading earlyWindowControl plans for FML's early window, which never opens");
 		}

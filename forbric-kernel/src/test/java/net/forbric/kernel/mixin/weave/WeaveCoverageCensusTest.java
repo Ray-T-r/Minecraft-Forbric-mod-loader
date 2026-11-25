@@ -295,8 +295,10 @@ class WeaveCoverageCensusTest {
 		for (MethodNode method : bootstrap.methods) {
 			if (!method.name.startsWith("lambda$init$") || !method.desc.endsWith("Ljava/lang/String;[B)[B")) continue;
 			for (AbstractInsnNode insn : method.instructions) {
+				// The weaver itself is no stage: MixinWeaverSlot picks it, MixinWeaveFailures makes the one call into it.
 				if (insn instanceof MethodInsnNode call && (call.owner.startsWith("net/forbric/kernel/transform/")
-						|| call.owner.startsWith("net/forbric/kernel/mixin/")) && !call.owner.endsWith("/MixinWeaverSlot")) {
+						|| call.owner.startsWith("net/forbric/kernel/mixin/")) && !call.owner.endsWith("/MixinWeaverSlot")
+						&& !call.owner.endsWith("/MixinWeaveFailures")) {
 					stages.add(call.owner.substring(call.owner.lastIndexOf('/') + 1));
 				}
 			}
