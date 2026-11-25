@@ -53,6 +53,7 @@ public final class KernelLifecycle {
 	private static volatile ClassLoader gameLoader;
 	private static volatile List<Path> modJars = List.of();
 	private static volatile List<Path> runtimeJars = List.of();
+	private static volatile List<Path> gameJars = List.of();
 
 	// The NeoForge baseline mod's bus + container, captured during registration so the client step can construct
 	// ClientNeoForgeMod on the same bus and route the game's mod-bus events to it.
@@ -86,6 +87,14 @@ public final class KernelLifecycle {
 	/** The ecosystem runtime jar (neoforge). It is that ecosystem's OWN mod file — FML scans it too. */
 	public static void setRuntimeJars(List<Path> jars) {
 		runtimeJars = jars == null ? List.of() : jars;
+	}
+
+	/**
+	 * The game jars ({@code --gameJar}): NeoForge's patched game, whose own {@code neoforge.mods.toml} describes the
+	 * {@code minecraft} mod ({@link CarrierOwnMod#minecraft}).
+	 */
+	public static void setGameJars(List<Path> jars) {
+		gameJars = jars == null ? List.of() : List.copyOf(jars);
 	}
 
 	/**
@@ -181,8 +190,10 @@ public final class KernelLifecycle {
 		// Minecraft.<init> for reload listeners, entity renderers, sprite sources, client extensions — has NeoForge's
 		// built-in client handlers to reach.
 		if (side.isClient()) registerNeoForgeClientContent(cl);
-		// Step 2b2 (BOTH sides): put the baseline container into ModList, so ModLoader.postEvent — NeoForge's only
-		// fan-out for the mod-bus events it posts ITSELF — reaches NeoForge's own listeners, not just the mods'.
+		// Step 2b2 (BOTH sides): the baseline container is in ModList, so ModLoader.postEvent — NeoForge's only
+		// fan-out for the mod-bus events it posts ITSELF — reaches NeoForge's own listeners, not just the mods'. It has
+		// been there since before construction (KernelModLoader.publishCarriers); this lays the list out once more
+		// through the same writer and says how many containers the fan-out covers.
 		// This ran as part of step 2b, i.e. client-only, on the reasoning that only the client posts mod-bus events
 		// from game code. The dedicated server posts one too, and it is the one that matters most over a socket:
 		// NetworkRegistry.setup() posts RegisterPayloadHandlersEvent, whose NeoForge-internal listener
@@ -645,6 +656,11 @@ public final class KernelLifecycle {
 					CarrierOwnMod.neoForge(runtimeJars));
 			baselineBus = bus;
 			baselineContainer = container;
+			// NeoForge's own container, and the game's ("minecraft", in the index only), are in ModList from here on: before
+			// NeoForgeMod and before any mod is constructed, where native NeoForge has every container it built
+			// (setLoadedMods, then constructMods). They used to join only at step 2b2, after every constructor had run, so
+			// a constructor asking ModList for either got nothing: REI's, reading the game version, threw and was withdrawn.
+			KernelModLoader.publishCarriers(cl, container, minecraftContainerOrNull(cl));
 			Class<?> neoForgeMod = Class.forName("net.neoforged.neoforge.common.NeoForgeMod", false, cl);
 			Class<?> iEventBus = Class.forName("net.neoforged.bus.api.IEventBus", false, cl);
 			Class<?> modContainer = Class.forName(ForeignType.MOD_CONTAINER.binary(Ecosystem.NEOFORGE), false, cl);
@@ -1169,24 +1185,18 @@ public final class KernelLifecycle {
 	}
 
 	/**
-	 * Makes the NeoForge {@code ModList} deliver mod-bus events to the baseline AND to every mod the kernel loaded.
+	 * Makes the NeoForge {@code ModList} deliver mod-bus events to the baseline AND to every mod the kernel loaded, by laying
+	 * it out through {@link KernelModLoader#layOutModList}, the one writer of it.
 	 *
 	 * <p>{@code ModList.sortedContainers} is read by two things that both matter: {@code forEachModInOrder}, which is
 	 * how {@code ModLoader.postEvent} fans a mod-bus event out to containers, and {@code getSortedMods()}, which is
-	 * what {@code ModListScreen} lists. This method used to set that field (and {@code mods}) to a ONE-element list
-	 * holding only the baseline container — which silently undid {@link KernelModLoader#publishNeoModList}, since the
-	 * client step runs right after mod construction.
-	 *
-	 * <p>Both reported symptoms came from that single line. Every game-posted mod-bus event reached only NeoForge's
-	 * baseline bus, so a mod's own listeners never fired: AppleSkin registers ALL of its client features with
-	 * {@code IEventBus.addListener} on its mod bus ({@code RegisterGuiLayersEvent} for the four HUD overlays,
-	 * {@code RegisterClientTooltipComponentFactoriesEvent} for the food tooltip, {@code RegisterPayloadHandlersEvent}
-	 * for its sync packets) and got none of them. And the Mods screen listed only the baseline, because it reads the
-	 * same field.
-	 *
-	 * <p>So the list is UNIONed instead of replaced: baseline first (genuine NeoForge also orders it first), then
-	 * whatever {@code publishNeoModList} installed. {@code indexedMods} is rebuilt to match so
-	 * {@code getModContainerById}/{@code isLoaded} answer for the baseline too.
+	 * what {@code ModListScreen} lists. This method used to write that field itself, first as a ONE-element list holding
+	 * only the baseline container — which silently undid the publish of the mods, so AppleSkin's mod-bus listeners
+	 * ({@code RegisterGuiLayersEvent}, {@code RegisterClientTooltipComponentFactoriesEvent},
+	 * {@code RegisterPayloadHandlersEvent}) never fired and the Mods screen listed only the baseline — then as a union of
+	 * the baseline and what the publish had installed, rebuilding {@code indexedMods} and {@code fileById} to match. That
+	 * made two writers with two layouts, and the baseline joined only after every constructor had run. Now the baseline is
+	 * laid out before construction ({@link KernelModLoader#publishCarriers}) and this writes the same layout again.
 	 *
 	 * <p>Runs on the dedicated server as well, and did not always: it lived inside the client-only step, so every
 	 * server's ModList held the mods and not NeoForge. The server posts fewer mod-bus events from game code than the
@@ -1196,68 +1206,9 @@ public final class KernelLifecycle {
 	 * payload it sends (gate-m12).
 	 */
 	private static void publishModBusDelivery(ClassLoader cl) throws Exception {
-		Class<?> modListCls = Class.forName(ForeignType.MOD_LIST.binary(Ecosystem.NEOFORGE), false, cl);
-		Object modList = modListCls.getMethod("get").invoke(null);
-
-		Field modsField = modListCls.getDeclaredField("mods");
-		modsField.setAccessible(true);
-		Object current = modsField.get(modList);
-
-		List<Object> containers = new ArrayList<>();
-		containers.add(baselineContainer);
-		if (current instanceof List<?> existing) {
-			for (Object c : existing) {
-				if (c != null && c != baselineContainer) containers.add(c);
-			}
-		}
-
-		for (String field : new String[] {"sortedContainers", "mods"}) {
-			Field f = modListCls.getDeclaredField(field);
-			f.setAccessible(true);
-			f.set(modList, List.copyOf(containers));
-		}
-
-		try {
-			Method getModId = modContainerClass(cl).getMethod("getModId");
-			java.util.Map<String, Object> indexed = new java.util.HashMap<>();
-			for (Object c : containers) {
-				indexed.put((String) getModId.invoke(c), c);
-			}
-			// "minecraft" goes into the by-id index and NOWHERE else. ModLoadingContext.getActiveContainer()
-			// falls back to getModContainerById("minecraft").orElseThrow() when no container is active, and the
-			// throw it reaches says "Where is minecraft???!" — so a mod registering an extension point outside a
-			// window the kernel wraps got an exception out of NeoForge rather than a container. The container's
-			// own getEventBus() returns null by design, which is why it must not join the list the mod-bus
-			// fan-out walks.
-			indexed.computeIfAbsent("minecraft", id -> minecraftContainerOrNull(cl));
-			indexed.values().removeIf(java.util.Objects::isNull);
-
-			Field f = modListCls.getDeclaredField("indexedMods");
-			f.setAccessible(true);
-			f.set(modList, indexed);
-		} catch (Throwable t) {
-			Caught.warn(t, "[Forbric/Lifecycle] could not rebuild ModList.indexedMods — getModContainerById answers "
-					+ "from the previous index");
-		}
-
-		// NeoForge's title-screen version-check overlay (NeoForgeVersionCheck.getStatus →
-		// ModList.getModFileById("neoforge").getMods().get(0)) reads the `fileById` map, which our routing does not
-		// otherwise touch. It used to be seeded here with the BASELINE'S entry alone, which rendered the main menu
-		// and left getModFileById(anyOtherMod) answering null — an NPE inside any mod that resolves its own file by
-		// id. The whole container list goes in now, baseline included, through the same helper the publish pass
-		// uses, so the two passes cannot disagree about what the map holds.
-		try {
-			KernelModLoader.publishFileById(cl, modListCls, modList, containers);
-		} catch (Throwable t) {
-			Caught.warn(t, "[Forbric/Lifecycle] could not seed ModList.fileById (title version-check may NPE)");
-		}
+		int containers = KernelModLoader.layOutModList(cl);
 		ForbricLog.info("[Forbric/Lifecycle] NeoForge mod-bus delivery covers %d container(s) — baseline + every "
-				+ "loaded mod (ModLoader.postEvent fans out over this list, and the Mods screen lists it)",
-				containers.size());
-		// ModLoader.dispatchParallelEvent walks ModLoader's own modList field, not ModList.get(). The publish pass binds
-		// it when there are NeoForge mods to publish; with none it returns early, and natively the field is set all
-		// the same (gatherAndInitializeMods always runs), so bind it here too.
-		KernelModLoader.bindModLoaderModList(cl);
+				+ "loaded mod (ModLoader.postEvent fans out over this list, and the Mods screen lists it)", containers);
 	}
 
 	/**
@@ -1268,7 +1219,7 @@ public final class KernelLifecycle {
 	 */
 	private static Object minecraftContainerOrNull(ClassLoader cl) {
 		try {
-			return KernelModContainerFactory.minecraftContainer(cl);
+			return KernelModContainerFactory.minecraftContainer(cl, CarrierOwnMod.minecraft(gameJars));
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/Lifecycle] could not publish the 'minecraft' container — a mod outside a "
 					+ "kernel window asking for the active container gets NeoForge's \"Where is minecraft???!\"");

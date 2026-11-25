@@ -32,8 +32,8 @@ import org.objectweb.asm.tree.MethodNode;
  * <ul>
  *   <li>the per-registry {@code ModLoader.postEventWrapContainerInModOrder(event)} goes to
  *       {@code KernelLifecycle.onRegisterEvent}: the same delivery in mod order, priority phase by phase with the mod's
- *       container active, to the containers the kernel loaded (NeoForge's baseline joins {@code ModList} only after the
- *       window); a mod whose listener throws ends the registry's dispatch with NeoForge's {@code ModLoadingException}, and
+ *       container active, to the containers the kernel loaded (NeoForge's baseline first, then the mods in
+ *       {@code ModList}'s order); a mod whose listener throws ends the registry's dispatch with NeoForge's {@code ModLoadingException}, and
  *       NeoForge's own catch, roll-back and the kernel's stop follow, as natively (D82);</li>
  *   <li>where the dispatch loop ends and the tail begins (the target of the {@code getSuppressed().length <= 0} test),
  *       {@code KernelLifecycle.onRegisterEventsDispatched} runs: the Fabric main entrypoints on a dedicated server, with the

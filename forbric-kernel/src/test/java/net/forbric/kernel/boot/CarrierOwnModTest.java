@@ -89,6 +89,34 @@ class CarrierOwnModTest {
 		}
 	}
 
+	/**
+	 * The game's own container ({@code "minecraft"}) is described by the entry the patched game jar's manifest declares
+	 * for it, as genuine NeoForge's {@code MinecraftModContainer} is: "Minecraft" and the game's version, not the id and
+	 * {@code 0.0}.
+	 */
+	@Test
+	void theGamesOwnEntryIsReadFromThePatchedGameJar() throws Exception {
+		Path base = TestFixtures.stagedBase().normalize();
+		TestFixtures.requireFile(Fixture.STAGED, base, "staged base absent");
+		ForgeModEntry manifest;
+		try (ZipFile zip = new ZipFile(base.toFile())) {
+			manifest = ModsTomlParser.parse(zip.getInputStream(zip.getEntry(CarrierOwnMod.NEOFORGE_MANIFEST))).getMods()
+					.stream().filter(m -> m.getModId().equals("minecraft")).findFirst().orElseThrow();
+		}
+		DiscoveredMod own = CarrierOwnMod.minecraft(List.of(tmp.resolve("missing.jar"), base));
+		assertEquals(CarrierOwnMod.MINECRAFT_ID, own.getId());
+		assertEquals("Minecraft", own.getDisplayName());
+		assertEquals(manifest.getVersion(), own.getVersion());
+		assertFalse(own.getVersion().isBlank() || own.getVersion().equals("0.0"), own.getVersion());
+	}
+
+	@Test
+	void withNoGameJarDeclaringItTheGameHasNoEntry() throws Exception {
+		Path other = jar("other.jar", CarrierOwnMod.NEOFORGE_MANIFEST, toml("somethingelse", "Something", "2.0", ""));
+		assertEquals(null, CarrierOwnMod.minecraft(List.of(other)));
+		assertEquals(null, CarrierOwnMod.minecraft(List.of()));
+	}
+
 	private static String toml(String id, String name, String version, String description) {
 		return "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"LGPL\"\n\n[[mods]]\nmodId=\"" + id + "\"\nversion=\""
 				+ version + "\"\ndisplayName=\"" + name + "\"\n"

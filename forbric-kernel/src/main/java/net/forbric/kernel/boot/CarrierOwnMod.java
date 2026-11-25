@@ -30,6 +30,7 @@ import net.forbric.kernel.util.Caught;
  */
 public final class CarrierOwnMod {
 	public static final String NEOFORGE_ID = "neoforge";
+	public static final String MINECRAFT_ID = "minecraft";
 	static final String NEOFORGE_MANIFEST = "META-INF/neoforge.mods.toml";
 
 	private CarrierOwnMod() {
@@ -46,6 +47,16 @@ public final class CarrierOwnMod {
 		return new DiscoveredMod(Ecosystem.NEOFORGE, NEOFORGE_ID,
 				net.forbric.kernel.metadata.forge.EcosystemVersions.provided(NEOFORGE_ID), Ecosystem.NEOFORGE.displayName(),
 				List.of(), List.of(), null, null);
+	}
+
+	/**
+	 * The game's own entry ({@code minecraft}), from the first of {@code gameJars} whose {@code neoforge.mods.toml} declares
+	 * it: NeoForge's patched game jar does ({@code modLoader="minecraft"}, the game's version, "Minecraft"), and genuine
+	 * NeoForge describes its {@code MinecraftModContainer} with it. Null when none does; the container is then described
+	 * from its id alone.
+	 */
+	public static DiscoveredMod minecraft(List<Path> gameJars) {
+		return declared(gameJars, MINECRAFT_ID, Ecosystem.NEOFORGE, NEOFORGE_MANIFEST);
 	}
 
 	/** The entry {@code manifest} in one of {@code runtimeJars} declares for {@code modId}, or null when none does. */

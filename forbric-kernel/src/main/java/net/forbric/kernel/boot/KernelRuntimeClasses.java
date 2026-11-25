@@ -101,7 +101,7 @@ public final class KernelRuntimeClasses {
 				new Call("container", Object.class, String.class, Object.class, Path.class),
 				new Call("container", Object.class, String.class, Object.class, Path.class, Object.class),
 				new Call("modInfo", Object.class, String.class, Path.class),
-				new Call("minecraftContainer", Object.class))));
+				new Call("minecraftContainer", Object.class, Object.class))));
 		// Every parameter is Object (netty is not on the runtime source set's compile path), so the call CAN be
 		// checked: a rename on either side becomes one line at the top of the log instead of an AbstractMethodError
 		// inside the netty pipeline.
@@ -120,6 +120,10 @@ public final class KernelRuntimeClasses {
 		// MinecraftServer.configurePackRepository with its WorldDataConfiguration, a game type no JDK type stands for;
 		// the rule itself is boot-side (KernelDataPacks.migrateCarrierIds).
 		CLASSES.put("net.forbric.kernel.runtime.KernelCarrierPackIds", new Entry(Origin.COMPILED, List.of()));
+		// The "Mod List" section of a crash report, from the kernel's catalogue when NeoForge's own (it lists ModList.modFiles,
+		// which the kernel leaves empty) names no mod. Called only from the end of ModList's supplier, whose String no JDK
+		// type stands for the owner of; see ModListCrashReportInjector.
+		CLASSES.put("net.forbric.kernel.runtime.KernelModListCrashReport", new Entry(Origin.COMPILED, List.of()));
 		// Serving an ecosystem jar's assets/ to the CLIENT resource repository: every Pack, the visible parent
 		// that lets a player's own pack sit above mod textures, the overlay count and the RepositorySource. The
 		// policy stays boot-side in KernelClientPacks. See KernelClientPackSource.

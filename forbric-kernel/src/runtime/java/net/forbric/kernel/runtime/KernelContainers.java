@@ -74,9 +74,16 @@ public final class KernelContainers {
 	 * <p>NeoForge's own {@code MinecraftModContainer} is used rather than a kernel stand-in, and its
 	 * {@code getEventBus()} returns null by design — which is exactly why the caller publishes it into the
 	 * by-id index ONLY, and never into the list the mod-bus fan-out walks.
+	 *
+	 * <p>Described by the entry the game jar's own {@code neoforge.mods.toml} declares for {@code minecraft} (name
+	 * "Minecraft", the game's version), as genuine NeoForge's is: a mod reading the game version as
+	 * {@code getModContainerById("minecraft").get().getModInfo().getVersion()} reads {@code 26.2}, not {@code 0.0}.
+	 *
+	 * @param declared a {@code net.forbric.api.DiscoveredMod}, or null to describe it from its id alone
 	 */
-	public static Object minecraftContainer() {
-		return new MinecraftModContainer(new KernelModInfo("minecraft", null));
+	public static Object minecraftContainer(Object declared) {
+		return new MinecraftModContainer(new KernelModInfo("minecraft", null,
+				declared instanceof DiscoveredMod mod ? mod : null));
 	}
 
 	/**
