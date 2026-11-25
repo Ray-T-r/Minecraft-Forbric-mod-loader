@@ -281,6 +281,111 @@ class GuestMixinPluginGuardTest {
 		return cw.toByteArray();
 	}
 
+	/**
+	 * A mixin a config's plugin adds from {@code getMixins()} that extends a mixin the kernel left out of that mod's
+	 * config is dropped from the plugin's answer: Mixin would reject it ("Super class … was not found in the hierarchy
+	 * of target class"), as an ERROR naming no reason. AsyncParticles' class-adjuster plugin generates such a copy of a
+	 * conditional mixin. A name the guard cannot tie to a left-out mixin stays.
+	 */
+	@Test
+	@org.junit.jupiter.api.parallel.ResourceLock("ModCatalog")
+	void aMixinThePluginAddsGoesWithTheLeftOutMixinItExtends() throws Exception {
+		String plugin = "com.example.inherit.InheritPlugin";
+		String pkg = "com/example/inherit/mixin";
+		String group = "net/minecraft/fixture/InheritGroup";
+		Map<String, byte[]> classes = new java.util.HashMap<>();
+		classes.put(group + ".class", plainClass(group, "java/lang/Object", null));
+		classes.put(pkg + "/LeftOutParentMixin.class", danglingMixin(pkg + "/LeftOutParentMixin", "java/lang/Object", group));
+		classes.put(pkg + "/AddedChildMixin.class", plainMixin(pkg + "/AddedChildMixin", pkg + "/LeftOutParentMixin", group));
+		classes.put(pkg + "/AddedOtherMixin.class", plainMixin(pkg + "/AddedOtherMixin", "java/lang/Object", group));
+		byte[] cfg = ("{\"package\":\"" + pkg.replace('/', '.') + "\",\"plugin\":\"" + plugin
+				+ "\",\"client\":[\"LeftOutParentMixin\"]}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+		try {
+			assertEquals(java.util.List.of("LeftOutParentMixin"),
+					net.forbric.kernel.mixin.KernelGuestMixinAdapter.unfitMixins("inherit.mixins.json", cfg, classes::get));
+
+			byte[] out = guard.transform(plugin, addingPlugin(plugin, "AddedChildMixin", "AddedOtherMixin"), ctx());
+			Object guarded = defineAll(Map.of(plugin, out), plugin);
+			assertEquals(java.util.List.of("AddedOtherMixin"), guarded.getClass().getMethod("getMixins").invoke(guarded),
+					"the child of the left-out mixin goes; the unrelated one stays");
+		} finally {
+			net.forbric.api.CompatibilityFindings.reset();
+		}
+	}
+
+	/** A class {@code name extends superName} with a {@code render} to anchor on, and nothing else. */
+	private static byte[] plainClass(String name, String superName, String[] interfaces) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, name, null, superName, interfaces);
+		MethodVisitor render = cw.visitMethod(Opcodes.ACC_PUBLIC, "render", "()V", null, null);
+		render.visitCode();
+		render.visitInsn(Opcodes.RETURN);
+		render.visitMaxs(0, 0);
+		render.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	/** A mixin on {@code target} whose one @Inject names {@code render}, or a method the target lacks when {@code dangling}. */
+	private static byte[] mixinOn(String name, String superName, String target, boolean dangling) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, name, null, superName, null);
+		org.objectweb.asm.AnnotationVisitor mixin = cw.visitAnnotation("Lorg/spongepowered/asm/mixin/Mixin;", false);
+		org.objectweb.asm.AnnotationVisitor targets = mixin.visitArray("value");
+		targets.visit(null, org.objectweb.asm.Type.getObjectType(target));
+		targets.visitEnd();
+		mixin.visitEnd();
+		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PRIVATE, "onRender", "()V", null, null);
+		org.objectweb.asm.AnnotationVisitor inject = mv.visitAnnotation("Lorg/spongepowered/asm/mixin/injection/Inject;", false);
+		org.objectweb.asm.AnnotationVisitor method = inject.visitArray("method");
+		method.visit(null, dangling ? "methodThatNoLongerExists" : "render");
+		method.visitEnd();
+		inject.visitEnd();
+		mv.visitCode();
+		mv.visitInsn(Opcodes.RETURN);
+		mv.visitMaxs(0, 0);
+		mv.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static byte[] danglingMixin(String name, String superName, String target) {
+		return mixinOn(name, superName, target, true);
+	}
+
+	private static byte[] plainMixin(String name, String superName, String target) {
+		return mixinOn(name, superName, target, false);
+	}
+
+	/** A plugin (only {@code getMixins} declared, the guard backfills the rest) whose {@code getMixins} answers {@code added}. */
+	private static byte[] addingPlugin(String name, String... added) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, name.replace('.', '/'), null, "java/lang/Object", new String[] {PLUGIN_INTERFACE});
+		MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		ctor.visitCode();
+		ctor.visitVarInsn(Opcodes.ALOAD, 0);
+		ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		ctor.visitInsn(Opcodes.RETURN);
+		ctor.visitMaxs(0, 0);
+		ctor.visitEnd();
+		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "getMixins", "()Ljava/util/List;", null, null);
+		mv.visitCode();
+		mv.visitLdcInsn(added.length);
+		mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+		for (int i = 0; i < added.length; i++) {
+			mv.visitInsn(Opcodes.DUP);
+			mv.visitLdcInsn(i);
+			mv.visitLdcInsn(added[i]);
+			mv.visitInsn(Opcodes.AASTORE);
+		}
+		mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/List", "of", "([Ljava/lang/Object;)Ljava/util/List;", true);
+		mv.visitInsn(Opcodes.ARETURN);
+		mv.visitMaxs(0, 0);
+		mv.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
 	/** Defines every class of {@code classes} in one loader and instantiates {@code main}. */
 	private static Object defineAll(Map<String, byte[]> classes, String main) throws Exception {
 		ClassLoader loader = new ClassLoader(GuestMixinPluginGuardTest.class.getClassLoader()) {

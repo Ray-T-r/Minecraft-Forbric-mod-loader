@@ -1552,6 +1552,169 @@ public final class MixinFit {
 		return out;
 	}
 
+	/**
+	 * One cast contract a config loses with the mixins it leaves out: {@code contract} implanted on {@code target} by
+	 * the left-out {@code leftOut}, and kept by nothing left. {@code partners} are the config's remaining mixins that
+	 * implant it on the target or a superclass of it without making up the methods only the left-out mixin supplied
+	 * ({@code unsupplied}): kept, they would leave the target claiming the interface with those methods missing.
+	 */
+	public record LostContract(String target, String contract, String leftOut, List<String> partners, List<String> unsupplied) {
+		/** As evidence names it. */
+		public String describe() {
+			String base = contract.replace('/', '.') + " on " + target.replace('/', '.') + " (implanted by " + leftOut + ")";
+			if (partners.isEmpty()) return base + ": nothing left in the config implants it there";
+			return base + ": " + String.join(", ", partners) + " implant" + (partners.size() == 1 ? "s" : "") + " it too but not "
+					+ String.join(", ", unsupplied);
+		}
+	}
+
+	/** How far a class or interface hierarchy is followed; a real one is a handful deep. */
+	private static final int HIERARCHY_LIMIT = 64;
+
+	/**
+	 * The cast contracts a config loses when the entries {@code leftOut} names are left out of it, one per lost
+	 * (target, interface) pair.
+	 *
+	 * <p>A left-out mixin's {@code implements I} on its target {@code T} is lost only when nothing left stands behind it.
+	 * It is kept when {@code T}'s own hierarchy implements {@code I}, or when a remaining mixin of {@code mixins} implants
+	 * {@code I} (or an interface extending it) on {@code T} or a superclass of {@code T} AND every method of {@code I}'s
+	 * implementer contract ({@link #implementerSupplies}, over {@code I} and the interfaces it extends) that the left-out
+	 * mixin supplied is still supplied, by a remaining mixin on that hierarchy or by the hierarchy itself. The second
+	 * half is what keeps the narrowing from trading a {@code ClassCastException} for an {@code AbstractMethodError}: a
+	 * sibling that only declares {@code implements I} next to the mixin that implemented it is no contributor. When
+	 * {@code I}, or an interface it extends, cannot be read, every method the left-out mixin adds counts as one the
+	 * contract may need.
+	 *
+	 * <p>Only this config's mixins count as implanters: a mixin of another config may be left out by that config's own
+	 * pass, which this one cannot see, so a contract only it keeps is taken as lost, as before.
+	 *
+	 * @param mixins   every mixin of the config Mixin would prepare on this side, entry → node with code
+	 * @param leftOut  the entries left out of it
+	 * @param resource class bytes by resource path ({@code a/b/C.class}), or null when unseen
+	 */
+	public static List<LostContract> lostContracts(Map<String, ClassNode> mixins, java.util.Collection<String> leftOut,
+			Function<String, byte[]> resource) {
+		List<LostContract> lost = new ArrayList<>();
+		Map<String, ClassNode> headers = new java.util.HashMap<>();
+		Map<String, ClassNode> interfaces = new java.util.HashMap<>();
+		Function<String, ClassNode> header = name -> cached(headers, name, resource, false);
+		Function<String, ClassNode> contracts = name -> cached(interfaces, name, resource, true);
+		for (String out : leftOut) {
+			ClassNode dropped = mixins.get(out);
+			if (dropped == null) continue;
+			Set<String> implanted = contributedInterfaces(dropped);
+			if (implanted.isEmpty()) continue;
+			Set<String> droppedSupplies = suppliedByMixin(dropped);
+			for (String target : mixinTargets(dropped)) {
+				List<String> chain = superChain(target, header);
+				Set<String> hierarchyImplements = new LinkedHashSet<>();
+				Set<String> hierarchySupplies = new LinkedHashSet<>();
+				for (String cls : chain) {
+					ClassNode node = header.apply(cls);
+					if (node == null) continue;
+					hierarchyImplements.addAll(interfaceClosure(node.interfaces, header));
+					hierarchySupplies.addAll(declaredWithBody(node));
+				}
+				for (String contract : implanted) {
+					if (hierarchyImplements.contains(contract)) continue;
+					List<String> partners = new ArrayList<>();
+					Set<String> supplied = new LinkedHashSet<>(hierarchySupplies);
+					for (Map.Entry<String, ClassNode> e : mixins.entrySet()) {
+						if (leftOut.contains(e.getKey()) || e.getValue() == null) continue;
+						boolean onTheHierarchy = false;
+						for (String t : mixinTargets(e.getValue())) if (chain.contains(t)) onTheHierarchy = true;
+						if (!onTheHierarchy) continue;
+						supplied.addAll(suppliedByMixin(e.getValue()));
+						if (interfaceClosure(contributedInterfaces(e.getValue()), header).contains(contract)) partners.add(e.getKey());
+					}
+					if (partners.isEmpty()) {
+						lost.add(new LostContract(target, contract, out, List.of(), List.of()));
+						continue;
+					}
+					Set<String> needed = contractMethods(contract, contracts);
+					List<String> unsupplied = new ArrayList<>();
+					for (String method : droppedSupplies) {
+						if ((needed == null || needed.contains(method)) && !supplied.contains(method)) unsupplied.add(method);
+					}
+					if (!unsupplied.isEmpty()) lost.add(new LostContract(target, contract, out, List.copyOf(partners), List.copyOf(unsupplied)));
+				}
+			}
+		}
+		return lost;
+	}
+
+	private static ClassNode cached(Map<String, ClassNode> cache, String name, Function<String, byte[]> resource, boolean withCode) {
+		if (cache.containsKey(name)) return cache.get(name);
+		byte[] bytes = resource.apply(name + ".class");
+		ClassNode node = bytes == null ? null : read(bytes, withCode);
+		cache.put(name, node);
+		return node;
+	}
+
+	/** {@code name} and each superclass of it that can be read, nearest first; the last one may be unreadable. */
+	private static List<String> superChain(String name, Function<String, ClassNode> header) {
+		List<String> chain = new ArrayList<>();
+		for (String cls = name; cls != null && !"java/lang/Object".equals(cls) && chain.size() < HIERARCHY_LIMIT; ) {
+			if (chain.contains(cls)) break;
+			chain.add(cls);
+			ClassNode node = header.apply(cls);
+			cls = node == null ? null : node.superName;
+		}
+		return chain;
+	}
+
+	/** {@code direct} and every interface they extend that can be read. */
+	private static Set<String> interfaceClosure(java.util.Collection<String> direct, Function<String, ClassNode> header) {
+		Set<String> out = new LinkedHashSet<>();
+		java.util.ArrayDeque<String> todo = new java.util.ArrayDeque<>(direct == null ? List.of() : direct);
+		while (!todo.isEmpty() && out.size() < HIERARCHY_LIMIT) {
+			String itf = todo.poll();
+			if (!out.add(itf)) continue;
+			ClassNode node = header.apply(itf);
+			if (node != null && node.interfaces != null) todo.addAll(node.interfaces);
+		}
+		return out;
+	}
+
+	/** {@link #implementerSupplies} over {@code contract} and every interface it extends; null when one cannot be read. */
+	private static Set<String> contractMethods(String contract, Function<String, ClassNode> read) {
+		Set<String> out = new LinkedHashSet<>();
+		Set<String> seen = new LinkedHashSet<>();
+		java.util.ArrayDeque<String> todo = new java.util.ArrayDeque<>(List.of(contract));
+		while (!todo.isEmpty() && seen.size() < HIERARCHY_LIMIT) {
+			String itf = todo.poll();
+			if (!seen.add(itf)) continue;
+			ClassNode node = read.apply(itf);
+			if (node == null) return null;
+			out.addAll(implementerSupplies(node));
+			if (node.interfaces != null) todo.addAll(node.interfaces);
+		}
+		return out;
+	}
+
+	/** The instance methods {@code cls} declares with a body that an interface call can select. */
+	private static Set<String> declaredWithBody(ClassNode cls) {
+		Set<String> out = new LinkedHashSet<>();
+		if (cls.methods == null) return out;
+		for (MethodNode m : cls.methods) {
+			if ((m.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE)) != 0 || m.name.startsWith("<")) continue;
+			out.add(m.name + m.desc);
+		}
+		return out;
+	}
+
+	/** What a mixin merges into its target that an interface call can select: its own bodies, not its shadows. */
+	private static Set<String> suppliedByMixin(ClassNode mixin) {
+		Set<String> out = new LinkedHashSet<>();
+		if (mixin.methods == null) return out;
+		for (MethodNode m : mixin.methods) {
+			if ((m.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE)) != 0 || m.name.startsWith("<")) continue;
+			if (has(m.visibleAnnotations, SHADOW_DESC) || has(m.invisibleAnnotations, SHADOW_DESC)) continue;
+			out.add(m.name + m.desc);
+		}
+		return out;
+	}
+
 	/** Whether {@code mixin} depends on any of {@code interfaces} — implements it, casts to it, or calls through it. */
 	public static boolean referencesAny(ClassNode mixin, Set<String> interfaces) {
 		if (interfaces.isEmpty()) return false;
@@ -1560,8 +1723,18 @@ public final class MixinFit {
 				if (interfaces.contains(itf)) return true;
 			}
 		}
-		if (mixin.methods == null) return false;
-		for (MethodNode m : mixin.methods) {
+		return codeReferencesAny(mixin, interfaces);
+	}
+
+	/**
+	 * Whether {@code node}'s CODE depends on any of {@code interfaces}: casts to or tests for one, calls through one,
+	 * reaches a field of one, or names one in a method or field descriptor. Implementing one is not depending on it —
+	 * a mixin that implants the interface beside a sibling contributes the contract, it does not consume it, which is
+	 * the difference from {@link #referencesAny}. Reads plain classes as well as mixins.
+	 */
+	public static boolean codeReferencesAny(ClassNode node, Set<String> interfaces) {
+		if (interfaces.isEmpty() || node.methods == null) return false;
+		for (MethodNode m : node.methods) {
 			if (m.desc != null && mentions(m.desc, interfaces)) return true;
 			if (m.instructions == null) continue;
 			for (AbstractInsnNode insn : m.instructions) {

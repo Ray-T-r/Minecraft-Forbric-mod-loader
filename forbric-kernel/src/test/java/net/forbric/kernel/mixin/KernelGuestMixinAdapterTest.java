@@ -712,6 +712,265 @@ class KernelGuestMixinAdapterTest {
 		assertTrue(dependent.evidence().stream().anyMatch(e -> e.contains("GuiRendererExtensions")), dependent.evidence().toString());
 	}
 
+	// --- what a left-out mixin's contract really costs: co-contributors, plain classes, mixins extending mixins --------
+
+	private static final String DUCK = "net/example/Duck";
+	private static final String DUCK_VALUE = "duck$value";
+	private static final String QUAD = "net/minecraft/client/particle/SomeQuadThing";
+	private static final String QUAD_BASE = "net/minecraft/client/particle/SomeQuadBase";
+	private static final String ENGINE = "net/minecraft/client/particle/SomeEngine";
+
+	/** A duck interface whose one method ({@code duck$value()I}) only its implementer supplies. */
+	private static byte[] duck() {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE, DUCK, null,
+				"java/lang/Object", null);
+		cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, DUCK_VALUE, "()I", null, null).visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	/**
+	 * A base class {@code name extends superName implements interfaces} with a {@code render} to anchor on, a private
+	 * Map field {@code orphan} never assigned (the HAZARD a shadowing mixin trips on) when not null, and its own
+	 * {@code duck$value()I} when {@code suppliesDuck}.
+	 */
+	private static byte[] baseClass(String name, String superName, String orphan, boolean suppliesDuck, String... interfaces) {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, name, null, superName, interfaces.length == 0 ? null : interfaces);
+		if (orphan != null) cw.visitField(Opcodes.ACC_PRIVATE, orphan, "Ljava/util/Map;", null, null).visitEnd();
+		MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		ctor.visitCode();
+		ctor.visitVarInsn(Opcodes.ALOAD, 0);
+		ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, superName, "<init>", "()V", false);
+		ctor.visitInsn(Opcodes.RETURN);
+		ctor.visitMaxs(1, 1);
+		ctor.visitEnd();
+		MethodVisitor render = cw.visitMethod(Opcodes.ACC_PUBLIC, "render", "()V", null, null);
+		render.visitCode();
+		render.visitInsn(Opcodes.RETURN);
+		render.visitMaxs(0, 1);
+		render.visitEnd();
+		if (suppliesDuck) duckValue(cw);
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static void duckValue(ClassWriter cw) {
+		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, DUCK_VALUE, "()I", null, null);
+		mv.visitCode();
+		mv.visitInsn(Opcodes.ICONST_1);
+		mv.visitInsn(Opcodes.IRETURN);
+		mv.visitMaxs(1, 1);
+		mv.visitEnd();
+	}
+
+	/**
+	 * A mixin {@code internalName extends superName} on {@code target}, one handler injected into {@code render}.
+	 * {@code orphan}: a field it {@code @Shadow}s, which the target never assigns (the HAZARD seed), or null.
+	 * {@code suppliesDuck}: it declares {@code duck$value()I}. {@code castTo}: what its handler casts the target to, or
+	 * null. {@code helper}: a plain class whose static {@code m(Object)V} its handler hands the target to, or null.
+	 */
+	private static byte[] mixinClass(String internalName, String superName, String target, String orphan, boolean suppliesDuck,
+			String castTo, String helper, String... interfaces) {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, internalName, null,
+				superName == null ? "java/lang/Object" : superName, interfaces.length == 0 ? null : interfaces);
+		AnnotationVisitor mixin = cw.visitAnnotation("Lorg/spongepowered/asm/mixin/Mixin;", false);
+		AnnotationVisitor arr = mixin.visitArray("value");
+		arr.visit(null, Type.getObjectType(target));
+		arr.visitEnd();
+		mixin.visitEnd();
+		if (orphan != null) {
+			FieldVisitor fv = cw.visitField(Opcodes.ACC_PRIVATE, orphan, "Ljava/util/Map;", null, null);
+			fv.visitAnnotation(SHADOW, false).visitEnd();
+			fv.visitEnd();
+		}
+		if (suppliesDuck) duckValue(cw);
+		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PRIVATE, "onRender", "()V", null, null);
+		AnnotationVisitor inject = mv.visitAnnotation("Lorg/spongepowered/asm/mixin/injection/Inject;", false);
+		AnnotationVisitor methods = inject.visitArray("method");
+		methods.visit(null, "render");
+		methods.visitEnd();
+		inject.visitEnd();
+		mv.visitCode();
+		if (castTo != null) {
+			mv.visitVarInsn(Opcodes.ALOAD, 0);
+			mv.visitTypeInsn(Opcodes.CHECKCAST, castTo);
+			mv.visitInsn(Opcodes.POP);
+		}
+		if (helper != null) {
+			mv.visitVarInsn(Opcodes.ALOAD, 0);
+			mv.visitMethodInsn(Opcodes.INVOKESTATIC, helper, "m", "(Ljava/lang/Object;)V", false);
+		}
+		mv.visitInsn(Opcodes.RETURN);
+		mv.visitMaxs(1, 1);
+		mv.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	/** A plain guest class (no mixin) whose static {@code m(Object)V} casts its argument to {@code castTo}. */
+	private static byte[] plainCaster(String internalName, String castTo) {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "m", "(Ljava/lang/Object;)V", null, null);
+		mv.visitCode();
+		mv.visitVarInsn(Opcodes.ALOAD, 0);
+		mv.visitTypeInsn(Opcodes.CHECKCAST, castTo);
+		mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, castTo, DUCK_VALUE, "()I", true);
+		mv.visitInsn(Opcodes.POP);
+		mv.visitInsn(Opcodes.RETURN);
+		mv.visitMaxs(1, 1);
+		mv.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	/** The base side of the shapes below: a quad with an orphaned field under a base class, an engine, the duck. */
+	private static Map<String, byte[]> quadWorld() {
+		Map<String, byte[]> classes = new HashMap<>();
+		classes.put(QUAD_BASE + ".class", baseClass(QUAD_BASE, "java/lang/Object", null, false));
+		classes.put(QUAD + ".class", baseClass(QUAD, QUAD_BASE, "orphaned", false));
+		classes.put(ENGINE + ".class", baseClass(ENGINE, "java/lang/Object", null, false));
+		classes.put(DUCK + ".class", duck());
+		return classes;
+	}
+
+	private static List<String> judge(Map<String, byte[]> classes, String... mixins) {
+		return KernelGuestMixinAdapter.unfitMixins("example.mixins.json", config(PKG.replace('/', '.'), mixins), resolver(classes));
+	}
+
+	private static net.forbric.api.CompatibilityFinding findingOf(String config, String mixinClass) {
+		return net.forbric.api.CompatibilityFindings.all().stream()
+				.filter(f -> f.id().equals(MixinCompatibility.id(config, mixinClass)))
+				.findFirst().orElseThrow(() -> new AssertionError("no finding for " + mixinClass + ": "
+						+ net.forbric.api.CompatibilityFindings.all()));
+	}
+
+	/**
+	 * AsyncParticles in miniature: an optional compat mixin (left out as a HAZARD) and the mod's core mixin both implant
+	 * the duck interface on the same target, and only the core one supplies it. Leaving the compat one out loses
+	 * nothing: the core mixin still implants Duck, so neither it nor the mixin that casts to Duck is a dependent. Before,
+	 * every interface a left-out mixin declared counted as lost and implementing it counted as depending on it, so the
+	 * core mixin went too, and with it every mixin casting to what it implanted (21 of AsyncParticles' 73, and a
+	 * ClassCastException at the first particle tick, through a plain class the closure never saw).
+	 */
+	@Test
+	void keepsTheMixinThatAlsoContributesTheContractItsSiblingLost() {
+		Map<String, byte[]> classes = quadWorld();
+		classes.put(PKG + "/OptionalCompatMixin.class",
+				mixinClass(PKG + "/OptionalCompatMixin", null, QUAD, "orphaned", false, null, null, DUCK));
+		classes.put(PKG + "/CoreDuckMixin.class", mixinClass(PKG + "/CoreDuckMixin", null, QUAD, null, true, null, null, DUCK));
+		classes.put(PKG + "/EngineMixin.class", mixinClass(PKG + "/EngineMixin", null, ENGINE, null, false, DUCK, null));
+
+		assertEquals(List.of("OptionalCompatMixin"), judge(classes, "OptionalCompatMixin", "CoreDuckMixin", "EngineMixin"),
+				"CoreDuckMixin still implants and supplies Duck on the same target: no contract is lost");
+	}
+
+	/** The same, with the surviving implanter on the target's superclass: the target inherits the contract from it. */
+	@Test
+	void aSiblingImplantingTheContractOnTheTargetsSuperclassKeepsIt() {
+		Map<String, byte[]> classes = quadWorld();
+		classes.put(PKG + "/OptionalCompatMixin.class",
+				mixinClass(PKG + "/OptionalCompatMixin", null, QUAD, "orphaned", false, null, null, DUCK));
+		classes.put(PKG + "/BaseDuckMixin.class", mixinClass(PKG + "/BaseDuckMixin", null, QUAD_BASE, null, true, null, null, DUCK));
+		classes.put(PKG + "/EngineMixin.class", mixinClass(PKG + "/EngineMixin", null, ENGINE, null, false, DUCK, null));
+
+		assertEquals(List.of("OptionalCompatMixin"), judge(classes, "OptionalCompatMixin", "BaseDuckMixin", "EngineMixin"));
+	}
+
+	/** A target that implements the interface itself keeps it whoever implants it again. */
+	@Test
+	void aTargetThatImplementsTheContractItselfLosesNothing() {
+		Map<String, byte[]> classes = quadWorld();
+		classes.put(QUAD + ".class", baseClass(QUAD, QUAD_BASE, "orphaned", true, DUCK));
+		classes.put(PKG + "/OptionalCompatMixin.class",
+				mixinClass(PKG + "/OptionalCompatMixin", null, QUAD, "orphaned", false, null, null, DUCK));
+		classes.put(PKG + "/EngineMixin.class", mixinClass(PKG + "/EngineMixin", null, ENGINE, null, false, DUCK, null));
+
+		assertEquals(List.of("OptionalCompatMixin"), judge(classes, "OptionalCompatMixin", "EngineMixin"));
+	}
+
+	/**
+	 * The guard on the narrowing: when the left-out mixin is the one that SUPPLIED the contract and its sibling only
+	 * declares it, the contract is lost all the same — kept, the sibling would leave the target claiming Duck with
+	 * {@code duck$value} unimplemented. Everything goes, as before.
+	 */
+	@Test
+	void aContractOnlyTheLeftOutSiblingSuppliedIsStillLost() {
+		Map<String, byte[]> classes = quadWorld();
+		classes.put(PKG + "/SupplyingSeedMixin.class",
+				mixinClass(PKG + "/SupplyingSeedMixin", null, QUAD, "orphaned", true, null, null, DUCK));
+		classes.put(PKG + "/DeclaringMixin.class", mixinClass(PKG + "/DeclaringMixin", null, QUAD, null, false, null, null, DUCK));
+		classes.put(PKG + "/EngineMixin.class", mixinClass(PKG + "/EngineMixin", null, ENGINE, null, false, DUCK, null));
+
+		assertEquals(List.of("SupplyingSeedMixin", "DeclaringMixin", "EngineMixin"),
+				judge(classes, "SupplyingSeedMixin", "DeclaringMixin", "EngineMixin"));
+	}
+
+	/**
+	 * A contract that IS lost reaches further than the config's mixins: a kept mixin that hands the target to the mod's
+	 * own plain class, which casts it to the lost interface, throws all the same — the closure only moved the
+	 * ClassCastException into the plain class. That mixin goes with the rest, and its row names the plain class.
+	 */
+	@Test
+	void plainGuestClassCastIsReported() {
+		Map<String, byte[]> classes = quadWorld();
+		String helper = "net/example/ParticleHelper";
+		classes.put(helper + ".class", plainCaster(helper, DUCK));
+		classes.put(PKG + "/OnlyDuckMixin.class", mixinClass(PKG + "/OnlyDuckMixin", null, QUAD, "orphaned", true, null, null, DUCK));
+		classes.put(PKG + "/CallerMixin.class", mixinClass(PKG + "/CallerMixin", null, ENGINE, null, false, null, helper));
+
+		assertEquals(List.of("OnlyDuckMixin", "CallerMixin"), judge(classes, "OnlyDuckMixin", "CallerMixin"),
+				"CallerMixin does not name Duck, but the plain class it calls casts to it");
+		var caller = findingOf("example.mixins.json", PKG.replace('/', '.') + ".CallerMixin");
+		assertEquals(net.forbric.api.CompatibilityFinding.Confidence.CONFIRMED, caller.confidence());
+		assertTrue(caller.evidence().stream().anyMatch(e -> e.contains("net.example.ParticleHelper")), caller.evidence().toString());
+		assertTrue(caller.evidence().stream().anyMatch(e -> e.contains("Duck")), caller.evidence().toString());
+	}
+
+	/**
+	 * Mixin applies a mixin that extends another mixin only where that one applied too ("Super class … was not found in
+	 * the hierarchy of target class" otherwise). So a mixin whose superclass the kernel left out goes with it, on the
+	 * kernel's own row, instead of failing in Mixin with nobody named.
+	 */
+	@Test
+	void subMixinOfSuppressedParentIsSuppressed() {
+		String group = "net/minecraft/client/particle/SomeParticleGroup";
+		String quadGroup = "net/minecraft/client/particle/SomeQuadParticleGroup";
+		Map<String, byte[]> classes = new HashMap<>();
+		classes.put(group + ".class", baseClass(group, "java/lang/Object", "orphaned", false));
+		classes.put(quadGroup + ".class", baseClass(quadGroup, group, null, false));
+		classes.put(PKG + "/GroupParentMixin.class", mixinClass(PKG + "/GroupParentMixin", null, group, "orphaned", false, null, null));
+		classes.put(PKG + "/QuadGroupChildMixin.class",
+				mixinClass(PKG + "/QuadGroupChildMixin", PKG + "/GroupParentMixin", quadGroup, null, false, null, null));
+
+		assertEquals(List.of("GroupParentMixin", "QuadGroupChildMixin"), judge(classes, "GroupParentMixin", "QuadGroupChildMixin"));
+		var child = findingOf("example.mixins.json", PKG.replace('/', '.') + ".QuadGroupChildMixin");
+		assertEquals(net.forbric.api.CompatibilityFinding.Confidence.CONFIRMED, child.confidence());
+		assertTrue(child.detail().contains("left out with the mixin it extends"), child.detail());
+		assertTrue(child.evidence().stream().anyMatch(e -> e.contains("GroupParentMixin")), child.evidence().toString());
+	}
+
+	/** The same across configs: a config read later lists a mixin extending one an earlier config's pass left out. */
+	@Test
+	void aMixinOfALaterConfigExtendingALeftOutMixinGoesWithIt() {
+		String group = "net/minecraft/client/particle/OtherParticleGroup";
+		String quadGroup = "net/minecraft/client/particle/OtherQuadParticleGroup";
+		String otherPkg = "net/example/othermixin";
+		Map<String, byte[]> classes = new HashMap<>();
+		classes.put(group + ".class", baseClass(group, "java/lang/Object", "orphaned", false));
+		classes.put(quadGroup + ".class", baseClass(quadGroup, group, null, false));
+		classes.put(PKG + "/CrossParentMixin.class", mixinClass(PKG + "/CrossParentMixin", null, group, "orphaned", false, null, null));
+		classes.put(otherPkg + "/CrossChildMixin.class",
+				mixinClass(otherPkg + "/CrossChildMixin", PKG + "/CrossParentMixin", quadGroup, null, false, null, null));
+
+		assertEquals(List.of("CrossParentMixin"), judge(classes, "CrossParentMixin"));
+		assertEquals(List.of("CrossChildMixin"), KernelGuestMixinAdapter.unfitMixins("other.mixins.json",
+				config(otherPkg.replace('/', '.'), "CrossChildMixin"), resolver(classes)));
+	}
+
 	@Test
 	void keepsPureAccessorsEvenOnAnOrphanedTarget() {
 		String gui = "net/minecraft/client/gui/render/SomeGuiThing";

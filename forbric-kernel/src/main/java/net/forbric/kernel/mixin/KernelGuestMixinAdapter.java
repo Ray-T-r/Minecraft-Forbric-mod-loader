@@ -239,6 +239,92 @@ public final class KernelGuestMixinAdapter {
 		}
 	}
 
+	/**
+	 * What a config's plugin answers from {@code getMixins()}, less every mixin in it that extends a mixin the kernel
+	 * left out ({@link #LEFT_OUT}): Mixin applies a mixin that extends another only where that one applied, and rejects
+	 * it otherwise with an error that names neither the mod nor why. Each one taken out gets the row a listed one would
+	 * ({@link #reportExtends}). Called by {@link net.forbric.kernel.transform.GuestMixinPluginGuard}'s wrapper of
+	 * {@code getMixins} with the plugin Mixin built; the answer of a plugin no config with a plugin names, or one that
+	 * names nothing left out, comes back as it was.
+	 *
+	 * <p>A name is read as the config's resources serve it, and when they serve nothing — a plugin that GENERATES the
+	 * mixin and hands it out through a bytecode provider of its own, as AsyncParticles' class adjuster does by wrapping
+	 * its config's service — as Mixin will read it, through that config's own service ({@link #asMixinReads}).
+	 */
+	public static List<String> pluginAddedWithoutLeftOutParents(Object plugin, List<String> added) {
+		if (added == null || added.isEmpty() || plugin == null || LEFT_OUT.isEmpty() || !enabled()) return added;
+		String pluginClass = plugin.getClass().getName();
+		List<LateConfig> configs = new ArrayList<>();
+		for (LateConfig config : LATE.values()) if (pluginClass.equals(config.pluginClass())) configs.add(config);
+		if (configs.isEmpty()) return added;
+		// Until nothing changes: a mixin the answer adds may extend another one it adds, taken out a pass earlier.
+		List<String> kept = new ArrayList<>(added);
+		Map<String, ClassNode> read = new java.util.HashMap<>();
+		boolean changed = false;
+		for (boolean again = true; again; ) {
+			again = false;
+			for (java.util.Iterator<String> it = kept.iterator(); it.hasNext(); ) {
+				String name = it.next();
+				if (name == null) continue;
+				for (LateConfig config : configs) {
+					String internal = config.pkg().replace('.', '/') + "/" + name.replace('.', '/');
+					ClassNode node = read.containsKey(internal) ? read.get(internal) : addedMixin(internal, config, plugin);
+					read.put(internal, node);
+					String parent = node == null ? null : leftOutAncestor(node.superName, LEFT_OUT::containsKey);
+					if (parent == null) continue;
+					it.remove();
+					again = changed = true;
+					LEFT_OUT.put(internal, config.configName());
+					JUDGED.add(internal);
+					reportExtends(config.configName(), config.pkg(), name, config.pluginClass(),
+							MixinFit.mixinTargets(node).stream().map(t -> t.replace('/', '.')).toList(), parent);
+					break;
+				}
+			}
+		}
+		return changed ? kept : added;
+	}
+
+	/** A plugin-added mixin's header as the config's resources serve it, else as Mixin will read it; null when neither can. */
+	private static ClassNode addedMixin(String internal, LateConfig config, Object plugin) {
+		byte[] bytes = config.resource().apply(internal + ".class");
+		if (bytes == null) return asMixinReads(plugin, internal);
+		ClassNode node = new ClassNode();
+		new ClassReader(bytes).accept(node, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+		return node;
+	}
+
+	/**
+	 * {@code internal}'s header as Mixin will read it for the config whose plugin is {@code plugin}: through that config's
+	 * own service, which is where {@code MixinInfo} reads a mixin, and which a plugin that generates its mixins replaces
+	 * with a wrapper serving them (the service Mixin reads every other config through cannot see them). Null when no
+	 * registered config has this plugin, or its service has no such class.
+	 */
+	private static ClassNode asMixinReads(Object plugin, String internal) {
+		try {
+			java.lang.reflect.Field all = org.spongepowered.asm.mixin.transformer.Config.class.getDeclaredField("allConfigs");
+			all.setAccessible(true);
+			for (Object handle : ((Map<?, ?>) all.get(null)).values()) {
+				org.spongepowered.asm.mixin.extensibility.IMixinConfig config =
+						((org.spongepowered.asm.mixin.transformer.Config) handle).getConfig();
+				if (config == null || config.getPlugin() != plugin) continue;
+				java.lang.reflect.Field field = config.getClass().getDeclaredField("service");
+				field.setAccessible(true);
+				Object service = field.get(config);
+				if (!(service instanceof org.spongepowered.asm.service.IMixinService mixinService)) return null;
+				return mixinService.getBytecodeProvider().getClassNode(internal.replace('/', '.'), false, ClassReader.SKIP_CODE);
+			}
+			return null;
+		} catch (ClassNotFoundException absent) {
+			Caught.expected(absent);
+			return null;
+		} catch (Throwable unreadable) {
+			Caught.warn(unreadable, "[Forbric/Mixin] could not read plugin-added mixin %s as Mixin will; it is left as its "
+					+ "plugin added it", internal);
+			return null;
+		}
+	}
+
 	private static String parentPackage(String internalName) {
 		int slash = internalName.lastIndexOf('/');
 		return slash <= 0 ? null : internalName.substring(0, slash);
@@ -378,6 +464,14 @@ public final class KernelGuestMixinAdapter {
 					continue;
 				}
 				if (isExplicitlyKept(configName, mixin)) continue;
+				// A mixin extending one an earlier config's pass left out is rejected by Mixin whatever its own anchors say;
+				// one extending a mixin of this config is settled with the rest of the closure, below.
+				String leftOutParent = leftOutAncestor(new ClassReader(classBytes).getSuperName(), LEFT_OUT::containsKey);
+				if (leftOutParent != null) {
+					suppress.add(mixin);
+					reportExtends(configName, pkg, mixin, pluginClass, dottedTargets(classBytes), leftOutParent);
+					continue;
+				}
 
 				// What the mixins Mixin applies first add to the same targets: a @Shadow of one of those members binds,
 				// on Fabric and here (moreculling's shadow of the mesh field fabric-renderer-api adds).
@@ -538,7 +632,9 @@ public final class KernelGuestMixinAdapter {
 		}
 
 		closeOverPinnedContracts(configName, pkg, pluginClass, loaded, suppress, resource);
-		closeOverCastContracts(configName, pkg, pluginClass, loaded, suppress);
+		closeOverCastContracts(configName, pkg, pluginClass, loaded, suppress, named, resource, raw);
+		for (String out : suppress) LEFT_OUT.put(pkgPath + "/" + out.replace('.', '/'), configName);
+		for (String out : named) LEFT_OUT.put(pkgPath + "/" + out.replace('.', '/'), configName);
 		if (!suppress.isEmpty()) {
 			ForbricLog.info("[Forbric/Mixin] %s: left out %d of %d mixin(s)", MixinConfigOwners.describe(configName),
 					suppress.size(), loaded.size());
@@ -942,8 +1038,15 @@ public final class KernelGuestMixinAdapter {
 	}
 
 	/**
-	 * Drops every mixin that depends on a duck-type interface a dropped mixin was contributing, until nothing new is
-	 * dropped.
+	 * Every mixin the kernel leaves out this boot, by internal name, with the config it is listed in: what a mixin that
+	 * extends one of them — listed in a config read later, or added by a config's plugin — is held to
+	 * ({@link #leftOutAncestor}).
+	 */
+	private static final Map<String, String> LEFT_OUT = new java.util.concurrent.ConcurrentHashMap<>();
+
+	/**
+	 * Drops what a dropped mixin takes with it, until nothing new is dropped: every mixin that depends on a duck-type
+	 * interface it implanted and nothing left implants, and every mixin that extends it.
 	 *
 	 * <p>Without this, suppressing one half of a cast contract is worse than suppressing neither. Verified live:
 	 * {@code fabric-rendering-v1}'s {@code GuiRendererMixin implements GuiRendererExtensions} and is dropped as a
@@ -951,41 +1054,226 @@ public final class KernelGuestMixinAdapter {
 	 * {@code GameRendererMixin} does {@code checkcast GuiRendererExtensions} and resolves cleanly, so it would be
 	 * kept — and would then throw {@code ClassCastException} on a path that works today.
 	 *
+	 * <p>What is lost is asked per target ({@link MixinFit#lostContracts}): an interface another mixin of the config still
+	 * implants on the same target, or on a superclass of it, and supplies, is not lost, and implementing it is not
+	 * depending on it. Before, every interface a dropped mixin declared counted as lost and every implementer of it as a
+	 * dependent, so an optional compatibility mixin declaring the interface its mod's core mixin implants took the core
+	 * mixin with it, and the cascade took everything casting to what the core mixin implanted — AsyncParticles lost 21
+	 * of its 73 mixins, and threw {@code ClassCastException} at the first particle tick, out of a plain class.
+	 *
+	 * <p>That is the other half: a contract that IS lost is cast to in the mod's plain classes too, which the config's
+	 * mixins call into. Once the mixins are settled, a kept mixin that reaches such a class ({@link PlainReach}) goes as
+	 * well, on a row naming the class. And Mixin applies a mixin that extends another mixin only where that one applied,
+	 * so a mixin whose superclass is left out — here, by an earlier config, or by name — goes with it.
+	 *
 	 * <p>Each one is CONFIRMED — the kernel removed it — but not necessary on its own account: it goes only because
-	 * the kernel dropped a sibling, and kept alone it would throw. The sibling's own row carries the necessity.
+	 * the kernel dropped a sibling, and kept alone it would throw or be rejected. The sibling's own row carries the
+	 * necessity. A mixin left out by name ({@code named}) is no implanter, and seeds nothing here, as before.
 	 */
 	private static void closeOverCastContracts(String configName, String pkg, String pluginClass, Map<String, byte[]> loaded,
-			List<String> suppress) {
-		for (int round = 0; round < 8; round++) {
-			Set<String> contracts = new LinkedHashSet<>();
-			for (String dropped : suppress) {
-				byte[] bytes = loaded.get(dropped);
-				if (bytes != null) contracts.addAll(MixinFit.contributedInterfaces(MixinFit.parse(bytes)));
+			List<String> suppress, List<String> named, Function<String, byte[]> resource, Function<String, byte[]> raw) {
+		String pkgPath = pkg.replace('.', '/');
+		Map<String, ClassNode> nodes = new LinkedHashMap<>();
+		for (Map.Entry<String, byte[]> e : loaded.entrySet()) {
+			if (named.contains(e.getKey())) continue;
+			try {
+				nodes.put(e.getKey(), MixinFit.parse(e.getValue()));
+			} catch (RuntimeException unreadable) {
+				Caught.warn(unreadable, "[Forbric/Mixin] could not read guest mixin %s; it is not checked for relying on "
+						+ "a suppressed mixin's interfaces", e.getKey());
 			}
-			if (contracts.isEmpty()) return;
+		}
+		PlainReach reach = null;
+		for (int round = 0; round <= nodes.size(); round++) {
+			java.util.function.Predicate<String> leftOut = internal -> LEFT_OUT.containsKey(internal)
+					|| internal.startsWith(pkgPath + "/") && leftOutHere(internal.substring(pkgPath.length() + 1), suppress, named);
+			List<MixinFit.LostContract> lost = MixinFit.lostContracts(nodes, suppress, resource);
+			Set<String> contracts = new LinkedHashSet<>();
+			for (MixinFit.LostContract one : lost) contracts.add(one.contract());
+			List<String> evidence = lost.stream().map(MixinFit.LostContract::describe).toList();
 
 			List<String> added = new ArrayList<>();
-			for (Map.Entry<String, byte[]> e : loaded.entrySet()) {
-				if (suppress.contains(e.getKey())) continue;
-				try {
-					if (!MixinFit.referencesAny(MixinFit.parse(e.getValue()), contracts)) continue;
-				} catch (RuntimeException unreadable) {
-					Caught.warn(unreadable, "[Forbric/Mixin] could not read guest mixin %s; it is not checked for relying on "
-							+ "a suppressed mixin's interfaces %s", e.getKey(), contracts);
+			for (Map.Entry<String, ClassNode> e : nodes.entrySet()) {
+				String mixin = e.getKey();
+				if (suppress.contains(mixin)) continue;
+				ClassNode node = e.getValue();
+				String parent = leftOutAncestor(node.superName, leftOut);
+				if (parent != null) {
+					added.add(mixin);
+					reportExtends(configName, pkg, mixin, pluginClass,
+							MixinFit.mixinTargets(node).stream().map(t -> t.replace('/', '.')).toList(), parent);
 					continue;
 				}
-				added.add(e.getKey());
+				if (contracts.isEmpty()) continue;
+				MixinFit.LostContract partnered = null;
+				for (MixinFit.LostContract one : lost) if (one.partners().contains(mixin)) partnered = one;
+				if (partnered != null) {
+					added.add(mixin);
+					ForbricLog.info("[Forbric/Mixin] auto-suppressing guest mixin %s:%s — it implants %s on %s beside %s, which "
+							+ "the kernel leaves out, and without that sibling the target lacks %s", configName, mixin,
+							partnered.contract().replace('/', '.'), partnered.target().replace('/', '.'), partnered.leftOut(),
+							String.join(", ", partnered.unsupplied()));
+					report(MixinCompatibility.id(configName, pkg + "." + mixin), configName, pkg, mixin, pluginClass,
+							loaded.get(mixin), "guest mixin " + mixin + " was left out with the sibling that supplied the interface "
+									+ "it implants", CompatibilityFinding.Confidence.CONFIRMED, false,
+							List.of("kernel suppressed this mixin with " + String.join(", ", suppress), partnered.describe()));
+					continue;
+				}
+				if (!MixinFit.codeReferencesAny(node, contracts)) continue;
+				added.add(mixin);
 				ForbricLog.info("[Forbric/Mixin] auto-suppressing guest mixin %s:%s — it casts the target to an "
 						+ "interface a suppressed sibling contributes, which would ClassCastException",
-						configName, e.getKey());
-				report(MixinCompatibility.id(configName, pkg + "." + e.getKey()), configName, pkg, e.getKey(), pluginClass,
-						e.getValue(), "guest mixin " + e.getKey() + " was left out with the sibling whose interface it casts to",
-						CompatibilityFinding.Confidence.CONFIRMED, false,
-						List.of("kernel suppressed this mixin with " + String.join(", ", suppress),
-								"it casts to an interface one of them contributes: " + String.join(", ", contracts)));
+						configName, mixin);
+				List<String> rows = new ArrayList<>(List.of("kernel suppressed this mixin with " + String.join(", ", suppress),
+						"it casts to an interface one of them contributes: " + String.join(", ", contracts)));
+				rows.addAll(evidence);
+				report(MixinCompatibility.id(configName, pkg + "." + mixin), configName, pkg, mixin, pluginClass,
+						loaded.get(mixin), "guest mixin " + mixin + " was left out with the sibling whose interface it casts to",
+						CompatibilityFinding.Confidence.CONFIRMED, false, rows);
+			}
+			if (added.isEmpty() && !contracts.isEmpty()) {
+				// The mixins themselves are settled; what is left that still reaches the lost contract does so through the
+				// mod's own plain classes.
+				if (reach == null) reach = new PlainReach(pkgPath, raw != null ? raw : resource);
+				for (Map.Entry<String, ClassNode> e : nodes.entrySet()) {
+					String mixin = e.getKey();
+					if (suppress.contains(mixin)) continue;
+					PlainReach.Consumer via = reach.consumerOf(e.getValue(), contracts);
+					if (via == null) continue;
+					added.add(mixin);
+					ForbricLog.info("[Forbric/Mixin] auto-suppressing guest mixin %s:%s — it calls into %s, which casts to or "
+							+ "calls through %s, an interface nothing left in the config implants", configName, mixin,
+							via.plain().replace('/', '.'), via.contract().replace('/', '.'));
+					List<String> rows = new ArrayList<>(List.of("kernel suppressed this mixin with " + String.join(", ", suppress),
+							"it calls into " + via.plain().replace('/', '.') + " (" + String.join(" → ", via.path())
+									+ "), a plain class that casts to or calls through " + via.contract()));
+					rows.addAll(evidence);
+					report(MixinCompatibility.id(configName, pkg + "." + mixin), configName, pkg, mixin, pluginClass,
+							loaded.get(mixin), "guest mixin " + mixin + " was left out: it calls into "
+									+ via.plain().replace('/', '.') + ", which casts to an interface a suppressed sibling implanted",
+							CompatibilityFinding.Confidence.CONFIRMED, false, rows);
+				}
 			}
 			if (added.isEmpty()) return;
 			suppress.addAll(added);
+		}
+	}
+
+	private static boolean leftOutHere(String entry, List<String> suppress, List<String> named) {
+		String dotted = entry.replace('/', '.');
+		return suppress.contains(dotted) || named.contains(dotted);
+	}
+
+	/**
+	 * {@code superName} when {@code leftOut} names it, else null: the mixin this one extends, left out. Only the direct
+	 * superclass is asked, and nothing is read: a chain of mixins is followed a link at a time, as each one left out joins
+	 * what the next is asked against (the closure's next round, {@link #LEFT_OUT} for a later config or plugin answer).
+	 */
+	private static String leftOutAncestor(String superName, java.util.function.Predicate<String> leftOut) {
+		return superName != null && leftOut.test(superName) ? superName : null;
+	}
+
+	/** The row and the line of a mixin left out because the mixin it extends is; {@code targets} dotted. */
+	private static void reportExtends(String configName, String pkg, String mixin, String pluginClass, List<String> targets,
+			String parent) {
+		ForbricLog.info("[Forbric/Mixin] auto-suppressing guest mixin %s:%s — it extends %s, which the kernel leaves out, and "
+				+ "Mixin applies a mixin only where the mixin it extends applies", MixinConfigOwners.describe(configName), mixin,
+				parent.replace('/', '.'));
+		report(MixinCompatibility.id(configName, pkg + "." + mixin), configName, pkg, mixin, pluginClass, targets,
+				"guest mixin " + mixin + " was left out with the mixin it extends", CompatibilityFinding.Confidence.CONFIRMED, false,
+				List.of("it extends " + parent.replace('/', '.') + ", which the kernel leaves out",
+						"Mixin applies a mixin that extends another only where that one applied"));
+	}
+
+	/**
+	 * What a config's mixins reach of the mod's own plain classes: the classes their code names, then what those name,
+	 * {@value #PLAIN_DEPTH} steps deep, {@value #PLAIN_LIMIT} classes read in all. A plain class here is one the resource
+	 * serves that is neither in the config's mixin package nor the game's or the kernel's ({@link
+	 * net.forbric.kernel.classloading.DelegationPolicy}). Read only when a contract is really lost, which after the
+	 * per-target rule is rare; raw bytes, so nothing of the transform chain runs early.
+	 */
+	private static final class PlainReach {
+		private static final int PLAIN_DEPTH = 2;
+		private static final int PLAIN_LIMIT = 256;
+
+		record Consumer(String plain, String contract, List<String> path) { }
+
+		private final String mixinPackage;
+		private final Function<String, byte[]> read;
+		private final Map<String, ClassNode> nodes = new java.util.HashMap<>();
+
+		PlainReach(String mixinPackage, Function<String, byte[]> read) {
+			this.mixinPackage = mixinPackage + "/";
+			this.read = read;
+		}
+
+		/** The first plain class within reach of {@code from} whose code depends on one of {@code contracts}, or null. */
+		Consumer consumerOf(ClassNode from, Set<String> contracts) {
+			Map<String, String> parent = new LinkedHashMap<>();
+			List<String> frontier = new ArrayList<>();
+			for (String cls : referenced(from)) if (plain(cls, contracts) && parent.putIfAbsent(cls, from.name) == null) frontier.add(cls);
+			for (int depth = 1; depth <= PLAIN_DEPTH && !frontier.isEmpty(); depth++) {
+				List<String> next = new ArrayList<>();
+				for (String cls : frontier) {
+					ClassNode node = node(cls);
+					if (node == null) continue;
+					for (String contract : contracts) {
+						if (MixinFit.codeReferencesAny(node, Set.of(contract))) return new Consumer(cls, contract, path(parent, cls, from.name));
+					}
+					if (depth == PLAIN_DEPTH) continue;
+					for (String ref : referenced(node)) if (plain(ref, contracts) && parent.putIfAbsent(ref, cls) == null) next.add(ref);
+				}
+				frontier = next;
+			}
+			return null;
+		}
+
+		private static List<String> path(Map<String, String> parent, String to, String from) {
+			List<String> path = new ArrayList<>();
+			for (String cls = to; cls != null && !cls.equals(from) && path.size() <= PLAIN_DEPTH; cls = parent.get(cls)) {
+				path.add(0, cls.substring(cls.lastIndexOf('/') + 1));
+			}
+			path.add(0, from.substring(from.lastIndexOf('/') + 1));
+			return path;
+		}
+
+		private boolean plain(String cls, Set<String> contracts) {
+			if (cls == null || cls.startsWith(mixinPackage) || contracts.contains(cls) || cls.startsWith("[")) return false;
+			String dotted = cls.replace('/', '.');
+			return !net.forbric.kernel.classloading.DelegationPolicy.alwaysGame(dotted)
+					&& !net.forbric.kernel.classloading.DelegationPolicy.alwaysParent(dotted);
+		}
+
+		private ClassNode node(String cls) {
+			if (nodes.containsKey(cls)) return nodes.get(cls);
+			ClassNode node = null;
+			if (nodes.size() < PLAIN_LIMIT) {
+				byte[] bytes = read.apply(cls + ".class");
+				if (bytes != null) node = MixinFit.parse(bytes);
+			}
+			nodes.put(cls, node);
+			return node;
+		}
+
+		/** Every class the code of {@code node} names: owners of calls and fields, casts and tests, constants, handles. */
+		private static Set<String> referenced(ClassNode node) {
+			Set<String> out = new LinkedHashSet<>();
+			if (node.methods == null) return out;
+			for (MethodNode m : node.methods) {
+				if (m.instructions == null) continue;
+				for (org.objectweb.asm.tree.AbstractInsnNode insn : m.instructions) {
+					if (insn instanceof org.objectweb.asm.tree.MethodInsnNode mi) out.add(mi.owner);
+					else if (insn instanceof org.objectweb.asm.tree.FieldInsnNode fi) out.add(fi.owner);
+					else if (insn instanceof org.objectweb.asm.tree.TypeInsnNode ti) out.add(ti.desc);
+					else if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc && ldc.cst instanceof org.objectweb.asm.Type t
+							&& t.getSort() == org.objectweb.asm.Type.OBJECT) out.add(t.getInternalName());
+					else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy && indy.bsmArgs != null) {
+						for (Object arg : indy.bsmArgs) if (arg instanceof org.objectweb.asm.Handle h) out.add(h.getOwner());
+					}
+				}
+			}
+			out.remove(node.name);
+			return out;
 		}
 	}
 
