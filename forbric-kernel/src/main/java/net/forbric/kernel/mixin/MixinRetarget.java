@@ -115,6 +115,11 @@ public final class MixinRetarget {
 	 * before the mixin's mark ({@link MixinHandlerShim#asideName}).
 	 */
 	static final String PROJECTED_SUFFIX = "$forbricreplaced";
+	/**
+	 * {@code -Dforbric.mixinRetarget.renumberedLambda=off}: no selector follows a vanilla lambda a carrier renumbered (R8);
+	 * a Fabric mod's lambda selector binds whatever lambda the base declares under that name again.
+	 */
+	static final String RENUMBERED_LAMBDA_PROPERTY = "forbric.mixinRetarget.renumberedLambda";
 	private static final String SELF = "net/forbric/kernel/mixin/MixinRetarget";
 	private static final String LINKAGE_ERROR = "java/lang/LinkageError";
 	/** Handlers whose {@code LinkageError} R6's guard has reported: once each, however many models they skip. */
@@ -199,6 +204,14 @@ public final class MixinRetarget {
 				AnnotationNode injector = MixinFit.injectorOf(handler);
 				if (injector == null) continue;
 					List<String> selectors = MixinFit.stringList(MixinFit.value(injector, "method"));
+					// R8 first: the lambda the selector names is another lambda here, and every rule below reasons about
+					// the method the selector binds.
+					List<Rewrite> renumbered = oneTarget
+							? renumberedLambdas(mixin, handler, injector, selectors, target, references, true) : List.of();
+					if (!renumbered.isEmpty()) {
+						rewrites.addAll(renumbered);
+						continue;
+					}
 					List<Rewrite> own = new ArrayList<>();
 					boolean executionPathMoved = false;
 					for (String selector : selectors) {
@@ -445,6 +458,101 @@ public final class MixinRetarget {
 			out.add(new Rewrite(handler.name, Element.SELECTOR, selector, renamed.name + renamed.desc, why));
 		}
 		return out;
+	}
+
+	/**
+	 * Rule R8: a Fabric mod's selector names a vanilla lambda that javac renumbered on the base, because a carrier patch
+	 * created a lambda of its own earlier in the same method.
+	 *
+	 * <p>NeoForge's {@code MushroomCow.shear} hands {@code EventHooks.canLivingConvert} a {@code timer -> {}} before it
+	 * creates vanilla's lambda, so the empty {@code static lambda$shear$0(Integer)} is NeoForge's and vanilla's
+	 * {@code lambda$shear$0(ServerLevel, ItemStack, Cow)} — the explosion particles and the loot — is {@code lambda$shear$1}.
+	 * Subtle Effects wraps the {@code sendParticles} call in it, selected by the bare name {@code lambda$shear$0}; Mixin binds
+	 * NeoForge's timer, finds no call, and the required injector attaches nowhere. R3 cannot take it (the renamed body has
+	 * another descriptor than the method the selector binds, and carrier-renames.txt pairs methods by name and descriptor),
+	 * and LambdaShapeEvidence rightly maps no handler onto the timer. The same insertion renumbered Villager's and Pig's
+	 * {@code thunderHit}, Skeleton's {@code doFreezeConversion} and Tadpole's {@code ageUp} lambdas.
+	 *
+	 * <p>The selector moves to vanilla's lambda under its new number, with vanilla's descriptor, when all of it holds: the
+	 * mixin is a Fabric mod's (a NeoForge mod was compiled against the base's numbering) with one target; a row of
+	 * {@code lambda-renumbers.txt} names the lambda — LambdaRenumberCensusTest writes it from the staged jars and leaves out
+	 * every ambiguous pairing; what the selector binds as written does not make the injector's anchors; and on the live
+	 * class, against the native reference, {@link LambdaShapeEvidence#renumbered} still names the row's lambda, which makes
+	 * every anchor — at least one call or field access — only as a call vanilla's lambda made, and no more often
+	 * ({@link LambdaShapeEvidence#carries}). The descriptor is the one the mod was compiled against and the body is
+	 * vanilla's whole, so the handler binds as it does on its own game. A handler that shares a value moves only with every
+	 * handler of its mixin that shares it. Every other rule is then skipped for the handler: each reasons about the method
+	 * the selector binds, which is another lambda. {@code -Dforbric.mixinRetarget.renumberedLambda=off} leaves it unbound.
+	 */
+	private static List<Rewrite> renumberedLambdas(ClassNode mixin, MethodNode handler, AnnotationNode injector,
+			List<String> selectors, ClassNode target, java.util.function.BiFunction<net.forbric.api.Ecosystem, String, ClassNode> references,
+			boolean shares) {
+		if ("off".equalsIgnoreCase(System.getProperty(RENUMBERED_LAMBDA_PROPERTY, "on"))
+				|| MixinStubRebind.ecosystemOf(mixin.name) != net.forbric.api.Ecosystem.FABRIC) return List.of();
+		List<AnnotationNode> ats = MixinFit.atNodes(injector);
+		List<String> wanted = resolvableMembers(ats);
+		if (wanted.isEmpty()) return List.of();
+		boolean staticHandler = (handler.access & Opcodes.ACC_STATIC) != 0;
+		List<Rewrite> out = new ArrayList<>();
+		for (String selector : selectors) {
+			MixinTargetSelectors.Pinned pinned = MixinTargetSelectors.pinned(selector, target);
+			if (pinned == null || pinned.name() == null) continue;
+			LambdaShapeEvidence.Renumber row = LambdaShapeEvidence.renumber(target.name, pinned.name(), pinned.desc());
+			if (row == null) continue;
+			List<MethodNode> bound = MixinTargetSelectors.bound(List.of(selector), target, staticHandler);
+			if (bound != null && bound.stream().anyMatch(m -> wanted.stream().allMatch(w -> MixinFit.containsMember(m, w)))) continue;
+			ClassNode reference = references == null ? null : references.apply(net.forbric.api.Ecosystem.FABRIC, target.name);
+			MethodNode moved = LambdaShapeEvidence.renumbered(target, reference, row.name(), row.desc());
+			if (moved == null || !moved.name.equals(row.renumbered())) continue;
+			MethodNode written = LambdaShapeEvidence.declared(reference, row.name(), row.desc());
+			boolean carried = true;
+			for (AnnotationNode at : ats) {
+				String value = MixinFit.asString(MixinFit.value(at, "value"));
+				String anchor = MixinFit.asString(MixinFit.value(at, "target"));
+				if (value == null || anchor == null || !MixinFit.RESOLVABLE_AT.contains(value)) continue;
+				int ordinal = MixinFit.value(at, "ordinal") instanceof Integer n ? n : -1;
+				if (!LambdaShapeEvidence.carries(written, moved, anchor, ordinal)) { carried = false; break; }
+			}
+			if (!carried) continue;
+			String to = moved.name + moved.desc;
+			if (shares && !sharersFollow(mixin, handler, target, to, references)) continue;
+			out.add(new Rewrite(handler.name, Element.SELECTOR, selector, to, "a carrier inserted a lambda of its own among "
+					+ LambdaShapeEvidence.enclosing(row.name()) + "*, and javac renumbered vanilla's: its " + row.name() + " is "
+					+ moved.name + " here (lambda-renumbers.txt)"));
+		}
+		return out;
+	}
+
+	/**
+	 * Whether every handler of {@code mixin} that shares a value with {@code handler} — transitively, in the mixin's own
+	 * namespace — moves to the same renumbered lambda {@code to} too: MixinExtras keeps one value per key per target method,
+	 * so a sharer left in the lambda the selector binds would hand the moved one a fresh value. A key in an explicit
+	 * namespace may be shared with injectors of other mixins this cannot see, and keeps the handler where it is.
+	 */
+	private static boolean sharersFollow(ClassNode mixin, MethodNode handler, ClassNode target, String to,
+			java.util.function.BiFunction<net.forbric.api.Ecosystem, String, ClassNode> references) {
+		if (namespacedShare(handler)) return false;
+		Set<String> keys = new java.util.HashSet<>(MixinStubRebind.shareKeys(handler));
+		if (keys.isEmpty()) return true;
+		List<MethodNode> group = new ArrayList<>(List.of(handler));
+		for (boolean grew = true; grew; ) {
+			grew = false;
+			for (MethodNode other : mixin.methods) {
+				if (group.contains(other) || java.util.Collections.disjoint(MixinStubRebind.shareKeys(other), keys)) continue;
+				group.add(other);
+				keys.addAll(MixinStubRebind.shareKeys(other));
+				grew = true;
+			}
+		}
+		for (MethodNode other : group) {
+			if (other == handler) continue;
+			AnnotationNode theirs = MixinFit.injectorOf(other);
+			if (theirs == null || namespacedShare(other)) return false;
+			List<String> selectors = MixinFit.stringList(MixinFit.value(theirs, "method"));
+			if (renumberedLambdas(mixin, other, theirs, selectors, target, references, false).stream()
+					.noneMatch(r -> r.to().equals(to))) return false;
+		}
+		return true;
 	}
 
 	/** How a renamed method carries a body for one injector: whole or a piece, and whether anything calls it. */

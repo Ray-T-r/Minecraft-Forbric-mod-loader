@@ -570,6 +570,7 @@ test	net.forbric.kernel.mixin.JecharactersKnotDecoratorTest	onALoaderWithoutKnot
 test	net.forbric.kernel.mixin.JecharactersKnotDecoratorTest	switchedOffItsHookGoesIntoAFieldTheClassPipelineDoesNotRead()	[fixture:third-party] local mod fixture absent: build/sweep100-mac-network/mods/jecharacters-26.1.2-fabric-4.6.8.jar
 test	net.forbric.kernel.mixin.KeyActionExitsTest	vanillaReleaseIsOrdinalFourAndItsFinalReturnOrdinalFive()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.LambdaPermutationCensusTest	theShippedTableIsExactlyWhatTheArtifactsSay()	[fixture:staged] staged base and vanilla jar required
+test	net.forbric.kernel.mixin.LambdaRenumberCensusTest	theShippedTableIsExactlyWhatTheArtifactsSay()	[fixture:staged] staged base required
 test	net.forbric.kernel.mixin.LambdaShapeEvidenceStagedTest	onTheGenuineBaseAHandlerWrittenForVanillasSkyLambdaIsStillShimmed()	[fixture:staged] the genuine NeoForge base and its carrier: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.mixin.LootSupersessionProofTest	aNameOrAnUnmodifiedLoaderCannotResolveTheMissingLootMixin()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.LootSupersessionProofTest	aStructurallyProvedSourceGroupWaitsForEveryActualDefinition()	[fixture:staged] current raw loot source: $ROOT/forbric-kernel/run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar
@@ -1192,6 +1193,7 @@ test	net.forbric.kernel.mixin.MixinRetargetRenamedBodyStagedTest	aHandlerThatCan
 test	net.forbric.kernel.mixin.MixinRetargetRenamedBodyStagedTest	fabricApisOwnMixinsMoveOnlyIntoRenamedBodiesTheGameCalls()	[fixture:staged] staged base absent
 test	net.forbric.kernel.mixin.MixinRetargetRenamedBodyStagedTest	malilibsLastTooltipHookBindsInTheRenamedBodyAndReadsNeverRunning()	[fixture:staged] staged base absent
 test	net.forbric.kernel.mixin.MixinRetargetRenamedBodyStagedTest	theAuditedInjectorsMoveOnlyAlongARow()	[fixture:staged] staged base absent
+test	net.forbric.kernel.mixin.MixinRetargetRenumberedLambdaTest	subtleEffectsShearingParticlesFollowVanillasLambdaOnTheStagedBase()	[fixture:staged] staged base required
 test	net.forbric.kernel.mixin.MixinRetargetReplacedCallTest	aHandlerNotWrittenForVanillasArgumentsIsLeftAlone()	[fixture:staged] staged base required
 test	net.forbric.kernel.mixin.MixinRetargetReplacedCallTest	aMixinWithOnlyTheHeadInjectorIsMovedNotDropped()	[fixture:staged] staged base required
 test	net.forbric.kernel.mixin.MixinRetargetReplacedCallTest	aModOfAnotherEcosystemIsLeftAlone()	[fixture:staged] staged base required

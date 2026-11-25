@@ -243,10 +243,19 @@ public final class CarrierRenames {
 	 * reference's method did.
 	 */
 	static boolean carries(List<Row> rows, MethodNode renamed, String anchor, int ordinal) {
-		MixinFit.Member want = MixinFit.parseMember(anchor);
-		if (want == null || renamed.instructions == null) return false;
 		Map<String, Integer> made = new HashMap<>();
 		for (Row row : rows) made.put(row.member(), row.count());
+		return carries(made, renamed, anchor, ordinal);
+	}
+
+	/**
+	 * {@link #carries(List, MethodNode, String, int)} with the calls and field accesses that may bind, and how often the
+	 * reference's method makes each, as {@code made}: the moved ones of a pair's rows, or every one of a vanilla lambda a
+	 * carrier renumbered ({@link LambdaShapeEvidence#carries}).
+	 */
+	static boolean carries(Map<String, Integer> made, MethodNode renamed, String anchor, int ordinal) {
+		MixinFit.Member want = MixinFit.parseMember(anchor);
+		if (want == null || renamed.instructions == null) return false;
 		Map<String, Integer> bound = new HashMap<>();
 		for (AbstractInsnNode insn : renamed.instructions) {
 			String member = CarrierHelpers.member(insn);
