@@ -50,7 +50,11 @@ public final class NestedCandidatePlan {
 				.map(NestedCandidateInventory.Node::path).toList();
 	}
 
-	/** All selected files are checked again, and every selected nested digest must reach actual discovery. */
+	/**
+	 * All selected files are checked again, and every selected nested digest must reach actual discovery. A file is
+	 * read again only when the file system no longer describes it as the scan found it (DigestCache): its size,
+	 * times and inode are compared every time.
+	 */
 	public boolean verify(List<Path> actualNested) {
 		// Each discrepancy is filed under the mod whose file it concerns, never under the first jar in mods/.
 		Map<String, List<String>> discrepancies = new LinkedHashMap<>();
@@ -59,12 +63,12 @@ public final class NestedCandidatePlan {
 		for (Path path : selected()) {
 			var node = inventory.nodes().get(path); allSelected.add(node.digest());
 			if (!node.root()) expected.add(node.digest());
-			try { if (!node.digest().equals(NestedCandidateInventory.digest(path))) note(discrepancies, path, "selected jar changed: " + path); }
+			try { if (!node.digest().equals(inventory.digestOf(path))) note(discrepancies, path, "selected jar changed: " + path); }
 			catch (Exception unavailable) { Caught.expected(unavailable); note(discrepancies, path, "selected jar unavailable: " + path); }
 		}
 		for (Path path : actualNested) {
 			try {
-				String digest = NestedCandidateInventory.digest(path); observed.add(digest);
+				String digest = inventory.digestOf(path); observed.add(digest);
 				if (!allSelected.contains(digest)) note(discrepancies, path, "unselected jar reached discovery: " + path);
 			} catch (Exception unavailable) { Caught.expected(unavailable); note(discrepancies, path, "discovered jar unreadable: " + path); }
 		}
@@ -72,6 +76,7 @@ public final class NestedCandidatePlan {
 			Path missing = selected().stream().filter(p -> inventory.nodes().get(p).digest().equals(digest)).findFirst().orElse(null);
 			note(discrepancies, missing, "selected nested digest missing: " + digest);
 		}
+		inventory.fingerprinted("re-checked");
 		if (discrepancies.isEmpty()) return true;
 		for (var owner : discrepancies.entrySet()) {
 			CompatibilityFindings.record(new CompatibilityFinding("arbitration:materialization", owner.getKey(),

@@ -42,11 +42,13 @@ public final class NestedCandidateInventory {
 	private final Set<Path> reachedOutsideFabric;
 	private final Map<Path, KernelModMetadata> fabricManifests;
 	private final EnvType side;
+	/** The digests the scan read or found kept, which the check after discovery holds the files to again. */
+	private final DigestCache digests;
 
 	private NestedCandidateInventory(Map<Path, Node> nodes, List<Edge> edges, List<Issue> issues,
 			List<DuplicateModArbiter.Alias> aliases, Map<Path, String> leftOut,
 			Map<Path, NestedFabricRequirements.KeptBack> keptBack, Set<Path> reachedOutsideFabric,
-			Map<Path, KernelModMetadata> fabricManifests, EnvType side) {
+			Map<Path, KernelModMetadata> fabricManifests, EnvType side, DigestCache digests) {
 		this.nodes = Collections.unmodifiableMap(new LinkedHashMap<>(nodes));
 		this.edges = List.copyOf(edges); this.issues = List.copyOf(issues); this.universalAliases = List.copyOf(aliases);
 		this.leftOut = Collections.unmodifiableMap(new LinkedHashMap<>(leftOut));
@@ -54,6 +56,7 @@ public final class NestedCandidateInventory {
 		this.reachedOutsideFabric = Set.copyOf(reachedOutsideFabric);
 		this.fabricManifests = new HashMap<>(fabricManifests);
 		this.side = side;
+		this.digests = digests;
 	}
 
 	public Map<Path, Node> nodes() { return nodes; }
@@ -73,7 +76,18 @@ public final class NestedCandidateInventory {
 			if (node != null && !node.excluded()) marked.put(path, new Node(node.path(), node.digest(), node.claim(), node.root(), true));
 		}
 		return new NestedCandidateInventory(marked, edges, issues, universalAliases, leftOut, keptBack, reachedOutsideFabric,
-				fabricManifests, side);
+				fabricManifests, side, digests);
+	}
+
+	/** {@code path}'s digest now: read again only when the file is not the one the scan fingerprinted (DigestCache). */
+	String digestOf(Path path) throws IOException {
+		return digests.digest(path);
+	}
+
+	/** One line for what {@code what} fingerprinted, and the digests kept for the next launch. */
+	void fingerprinted(String what) {
+		ForbricLog.info("[Forbric/Digests] %s %s", what, digests.summary());
+		digests.save();
 	}
 
 	/**
@@ -302,12 +316,9 @@ public final class NestedCandidateInventory {
 		}
 	}
 
+	/** The SHA-256 of {@code path}'s bytes, read whole, whatever was kept. */
 	static String digest(Path path) throws IOException {
-		try {
-			MessageDigest sha = MessageDigest.getInstance("SHA-256");
-			try (InputStream in = Files.newInputStream(path)) { byte[] bytes = new byte[65536]; for (int n; (n = in.read(bytes)) >= 0;) sha.update(bytes, 0, n); }
-			return HexFormat.of().formatHex(sha.digest());
-		} catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+		return DigestCache.sha256(path);
 	}
 
 	private static final class BoundReached extends IOException {
@@ -336,18 +347,20 @@ public final class NestedCandidateInventory {
 		private final List<DuplicateModArbiter.Alias> aliases = new ArrayList<>();
 		private final Set<String> visited = new HashSet<>();
 		private final ForbricModDiscoverer discoverer = new ForbricModDiscoverer();
+		private final DigestCache digests;
 		private long extractedBytes;
 		private record Work(Path path, int depth, boolean forgeWalk) { }
 
 		Builder(Path cache, EnvType side, NestedFabricRequirements.Platform platform) {
 			this.cache = cache.toAbsolutePath().normalize(); this.side = side; this.running = platform;
+			this.digests = DigestCache.in(this.cache);
 		}
 		NestedCandidateInventory scan(List<DuplicateModArbiter.Claim> roots) {
 			Deque<Work> work = new ArrayDeque<>();
 			for (var root : roots) {
 				Path path = JointCandidateSelector.path(root);
 				try {
-					String digest = digest(path);
+					String digest = digests.digest(path);
 					nodes.put(path, new Node(path, digest, root, true, false));
 					// Root copies remain separate choices. A nested occurrence of identical bytes can reuse a root.
 					content.putIfAbsent(digest, path);
@@ -386,12 +399,14 @@ public final class NestedCandidateInventory {
 					// JarJar metadata is itself a declaration, including for a Fabric-owned universal parent and
 					// for a path outside the conventional META-INF directories.
 					entries.addAll(coordinates.keySet());
+					String parentDigest = nodes.get(parent.path()).digest();
 					for (String entryName : entries) {
 						try {
 							ZipEntry entry = zip.getEntry(entryName);
 							if (entry == null || entry.isDirectory()) throw new IOException("declared nested jar is absent");
 							boolean fabricRoute = fabricJars.contains(entryName);
-							String hash = hash(zip, entry);
+							String hash = known(parentDigest, entryName, entry);
+							if (hash == null) hash = hash(parentDigest, zip, entry);
 							Path child = content.get(hash);
 							if (child == null) {
 								child = materialize(hash, entryName, zip, entry);
@@ -440,8 +455,10 @@ public final class NestedCandidateInventory {
 				}
 			}
 			Map<Path, NestedFabricRequirements.KeptBack> keptBack = resolveLeftOut();
-			return new NestedCandidateInventory(nodes, edges, issues, aliases, leftOut, keptBack, reachedOutsideFabric,
-					fabricManifests, side);
+			NestedCandidateInventory inventory = new NestedCandidateInventory(nodes, edges, issues, aliases, leftOut, keptBack,
+					reachedOutsideFabric, fabricManifests, side, digests);
+			inventory.fingerprinted("fingerprinted");
+			return inventory;
 		}
 
 		/**
@@ -519,10 +536,26 @@ public final class NestedCandidateInventory {
 			}
 		}
 
+		/**
+		 * The digest an earlier launch read for this entry of a parent with the same bytes, while what it names is
+		 * still on disk with that digest: the copy extracted then, or a jar of the same bytes already scanned. Else
+		 * null, and the entry is read.
+		 */
+		private String known(String parent, String entryName, ZipEntry entry) throws IOException {
+			String digest = digests.entry(parent, entry);
+			if (digest == null || entry.getSize() > ENTRY_BYTES) return null;
+			if (!content.containsKey(digest)) {
+				Path target = target(digest, entryName);
+				if (!Files.isRegularFile(target) || !digest.equals(digests.digest(target))) return null;
+			}
+			account(entry.getSize());
+			digests.reused(parent, entry);
+			return digest;
+		}
+
 		/** Streams one nested entry through SHA-256; a large native bundle is never held in memory whole. */
-		private String hash(ZipFile zip, ZipEntry entry) throws IOException {
-			MessageDigest sha;
-			try { sha = MessageDigest.getInstance("SHA-256"); } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+		private String hash(String parent, ZipFile zip, ZipEntry entry) throws IOException {
+			MessageDigest sha = DigestCache.sha256();
 			long size = 0;
 			try (InputStream in = zip.getInputStream(entry)) {
 				byte[] buffer = new byte[65536];
@@ -531,18 +564,29 @@ public final class NestedCandidateInventory {
 					sha.update(buffer, 0, n);
 				}
 			}
-			if ((extractedBytes += size) > TOTAL_BYTES) throw new BoundReached("nested archives exceed the " + (TOTAL_BYTES >> 30) + " GB scan bound");
-			return HexFormat.of().formatHex(sha.digest());
+			account(size);
+			String digest = HexFormat.of().formatHex(sha.digest());
+			digests.entry(parent, entry, digest, size);
+			return digest;
 		}
 
-		private Path materialize(String hash, String entry, ZipFile zip, ZipEntry source) throws IOException {
+		private void account(long size) throws BoundReached {
+			if ((extractedBytes += size) > TOTAL_BYTES) throw new BoundReached("nested archives exceed the " + (TOTAL_BYTES >> 30) + " GB scan bound");
+		}
+
+		/** Where the nested jar {@code entry} whose bytes digest to {@code hash} is extracted. */
+		private Path target(String hash, String entry) {
 			String name = entry.substring(entry.lastIndexOf('/') + 1).replaceAll("[^A-Za-z0-9._+() -]", "_");
 			name = name.replaceAll("[. ]+$", "_");
 			if (name.matches("(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\\..*)?")) name = "_" + name;
 			if (name.isBlank() || name.equals(".") || name.equals("..")) name = "nested.jar";
-			Path directory = cache.resolve(hash); Files.createDirectories(directory);
-			Path target = directory.resolve(name).toAbsolutePath().normalize();
-			if (Files.isRegularFile(target) && hash.equals(digest(target))) {
+			return cache.resolve(hash).resolve(name).toAbsolutePath().normalize();
+		}
+
+		private Path materialize(String hash, String entry, ZipFile zip, ZipEntry source) throws IOException {
+			Path target = target(hash, entry), directory = target.getParent();
+			Files.createDirectories(directory);
+			if (Files.isRegularFile(target) && hash.equals(digests.digest(target))) {
 				try (ZipFile ignored = new ZipFile(target.toFile())) { }
 				return target;
 			}
@@ -557,10 +601,10 @@ public final class NestedCandidateInventory {
 						Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
 					}
 				} catch (IOException concurrentOrLocked) {
-					if (!Files.isRegularFile(target) || !hash.equals(digest(target))) throw concurrentOrLocked;
+					if (!Files.isRegularFile(target) || !hash.equals(digests.digest(target))) throw concurrentOrLocked;
 					Caught.expected(concurrentOrLocked);
 				}
-				if (!hash.equals(digest(target))) throw new IOException("nested candidate changed while extracting: " + target);
+				if (!hash.equals(digests.digest(target))) throw new IOException("nested candidate changed while extracting: " + target);
 			} finally { Files.deleteIfExists(temporary); }
 			return target;
 		}
