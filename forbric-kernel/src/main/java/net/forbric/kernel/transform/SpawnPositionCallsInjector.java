@@ -8,7 +8,6 @@ import java.util.function.Function;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
 import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.*;
 
@@ -30,8 +29,9 @@ import org.objectweb.asm.tree.*;
  * in vanilla's order, from the caller itself. Nothing is decided differently; the calls are merely where vanilla
  * had them again. A method that already calls {@code checkSpawnRules} is left alone.
  *
- * <p>The edit adds branches, so the class's frames are recomputed, from the hierarchy read as resources
- * ({@link MergedBaseFrameRecomputer#commonSuperClass}); when that cannot be walked the class is left unchanged.
+ * <p>The edit adds branches, so the edited methods' frames are recomputed, from the hierarchy read as resources
+ * ({@link MergedBaseFrameRecomputer#commonSuperClass}, through {@link EditedMethodFrames}); when a join they need cannot
+ * be walked the class is left unchanged.
  */
 public final class SpawnPositionCallsInjector implements ClassTransformer {
 	static final String PROPERTY = "forbric.spawnPositionCalls";
@@ -102,11 +102,7 @@ public final class SpawnPositionCallsInjector implements ClassTransformer {
 		}
 		if (restored == 0) return bytes;
 		try {
-			ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES) {
-				@Override protected String getCommonSuperClass(String type1, String type2) { return hierarchy.commonSuperClass(type1, type2); }
-			};
-			node.accept(writer);
-			byte[] out = writer.toByteArray();
+			byte[] out = EditedMethodFrames.write(node, bytes, hierarchy);
 			ForbricLog.info("[Forbric/Spawner] put checkSpawnRules/checkSpawnObstruction back into %s at %d call site(s), after NeoForge's "
 					+ "PositionCheck event as its hook ran them, so a Fabric mixin redirecting them binds", className, restored);
 			return out;

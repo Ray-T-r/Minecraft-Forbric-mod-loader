@@ -56,6 +56,7 @@ import org.objectweb.asm.tree.analysis.SourceValue;
 
 import net.forbric.api.Ecosystem;
 import net.forbric.kernel.classloading.ForbricClassLoader;
+import net.forbric.kernel.transform.EditedMethodFrames;
 import net.forbric.kernel.transform.MergedBaseFrameRecomputer;
 import net.forbric.kernel.util.ForbricLog;
 import net.forbric.kernel.util.Caught;
@@ -1400,17 +1401,8 @@ public final class NativeCallInlining {
 		}
 		if (!inlined && widening.isEmpty()) return bytes;
 		try {
-			ClassWriter writer;
-			if (inlined) {
-				MergedBaseFrameRecomputer hierarchy = new MergedBaseFrameRecomputer(path -> resource(loader, path));
-				writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS) {
-					@Override protected String getCommonSuperClass(String a, String b) {
-						return hierarchy.commonSuperClass(a, b);
-					}
-				};
-			} else {
-				writer = new ClassWriter(0);
-			}
+			if (inlined) return EditedMethodFrames.write(node, bytes, new MergedBaseFrameRecomputer(path -> resource(loader, path)));
+			ClassWriter writer = new ClassWriter(0);
 			node.accept(writer);
 			return writer.toByteArray();
 		} catch (RuntimeException unwritable) {

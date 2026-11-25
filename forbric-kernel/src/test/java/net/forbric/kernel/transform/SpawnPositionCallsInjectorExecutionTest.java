@@ -3,6 +3,8 @@ package net.forbric.kernel.transform;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -11,8 +13,16 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.util.Textifier;
+import org.objectweb.asm.util.TraceMethodVisitor;
 
 import net.fabricmc.api.EnvType;
+import net.forbric.kernel.ExpectCaught;
 
 /**
  * {@link SpawnPositionCallsInjector}'s output, run: a spawner and a natural spawn decide exactly as NeoForge's hooks
@@ -273,5 +283,120 @@ class SpawnPositionCallsInjectorExecutionTest {
 		answer(loader, "SUCCEED");
 		assertEquals(true, InjectorExecution.invokeStatic(loader.loadClass(NATURAL), "isValidPositionForMob", level, mob),
 				"a listener's SUCCEED stands over a blocked position");
+	}
+
+	/**
+	 * NaturalSpawner with one more join in it: of a class no class file the injector reads gives ({@code absent}; the
+	 * loader still has it, as the game has a type of a library its resources do not carry) and one it does give. In a
+	 * static method of its own the edit does not touch, or in the method the edit is made in.
+	 */
+	private static Map<String, String> joining(String absent, String present, boolean inTheEditedMethod) {
+		Map<String, String> sources = new HashMap<>(STAND_INS);
+		for (String type : List.of(absent, present)) {
+			int dot = type.lastIndexOf('.');
+			sources.put(type, "package " + type.substring(0, dot) + "; public class " + type.substring(dot + 1) + " { }");
+		}
+		String join = "first ? new " + absent + "() : new " + present + "()";
+		sources.put(NATURAL, inTheEditedMethod ? """
+				package net.minecraft.world.level;
+
+				import net.minecraft.server.level.ServerLevel;
+				import net.minecraft.world.entity.EntitySpawnReason;
+				import net.minecraft.world.entity.Mob;
+				import net.neoforged.neoforge.event.EventHooks;
+
+				public class NaturalSpawner {
+					public static boolean isValidPositionForMob(ServerLevel level, Mob mob) {
+						boolean first = mob == null;
+						Object made = JOIN;
+						return made != null && EventHooks.checkSpawnPosition(mob, level, EntitySpawnReason.NATURAL);
+					}
+				}
+				""".replace("JOIN", join) : """
+				package net.minecraft.world.level;
+
+				import net.minecraft.server.level.ServerLevel;
+				import net.minecraft.world.entity.EntitySpawnReason;
+				import net.minecraft.world.entity.Mob;
+				import net.neoforged.neoforge.event.EventHooks;
+
+				public class NaturalSpawner {
+					public static boolean isValidPositionForMob(ServerLevel level, Mob mob) {
+						return EventHooks.checkSpawnPosition(mob, level, EntitySpawnReason.NATURAL);
+					}
+
+					public static Object either(boolean first) {
+						return JOIN;
+					}
+				}
+				""".replace("JOIN", join));
+		return sources;
+	}
+
+	private record Joined(byte[] original, byte[] rewritten, Map<String, byte[]> classes) {
+	}
+
+	private static Joined joined(Path work, String absent, String present, boolean inTheEditedMethod) throws Exception {
+		Map<String, String> sources = joining(absent, present, inTheEditedMethod);
+		sources.put("net/forbric/kernel/runtime/KernelSpawnPosition.java", Files.readString(HOOK_SOURCE));
+		Map<String, byte[]> original = InjectorExecution.compile(work, sources);
+		String gone = absent.replace('.', '/');
+		assertTrue(original.containsKey(gone), "premise: the type was compiled, and only the injector's resources lack it");
+		SpawnPositionCallsInjector injector = new SpawnPositionCallsInjector(path -> {
+			String internal = path.substring(0, path.length() - ".class".length());
+			return internal.equals(gone) ? null : original.get(internal);
+		});
+		String natural = NATURAL.replace('.', '/');
+		byte[] out = InjectorExecution.transform(injector, NATURAL, original.get(natural), EnvType.SERVER);
+		Map<String, byte[]> classes = new HashMap<>(original);
+		classes.put(natural, out);
+		return new Joined(original.get(natural), out, classes);
+	}
+
+	/** One method as a class file has it: its instructions, its declared frames and its maximums. */
+	private static String listing(byte[] bytes, String name) {
+		ClassNode node = new ClassNode();
+		new ClassReader(bytes).accept(node, 0);
+		MethodNode method = node.methods.stream().filter(m -> m.name.equals(name)).findFirst().orElseThrow();
+		Textifier text = new Textifier();
+		method.accept(new TraceMethodVisitor(text));
+		StringWriter out = new StringWriter();
+		text.print(new PrintWriter(out));
+		return out.toString();
+	}
+
+	/**
+	 * A join elsewhere in the class that needs a type no class file here gives does not stop the edit: the methods the
+	 * edit did not touch keep the frames the class came with, and the one it did gets frames of its own. The same shape
+	 * under two unrelated sets of names, because it is the shape that matters.
+	 */
+	@ParameterizedTest
+	@CsvSource({"p.Absent, p.Other", "org.example.optional.Gone, org.example.optional.Here"})
+	void aJoinOfAnUnreadableTypeInAMethodTheEditLeavesAloneDoesNotStopIt(String absent, String present, @TempDir Path work)
+			throws Throwable {
+		Joined game = joined(work, absent, present, false);
+		assertNotSame(game.original(), game.rewritten(), "the hook's caller must be rewritten although another method joins "
+				+ absent + ", which no class file the injector reads gives");
+		ClassLoader loader = InjectorExecution.load(game.classes());
+		assertEquals("", InjectorExecution.verify(game.rewritten(), loader));
+		assertEquals(listing(game.original(), "either"), listing(game.rewritten(), "either"),
+				"the method the edit left alone keeps its instructions, its frames and its maximums");
+
+		Class<?> natural = loader.loadClass(NATURAL);
+		Class<?> mobType = loader.loadClass("net.minecraft.world.entity.Mob");
+		Object level = InjectorExecution.construct(loader.loadClass("net.minecraft.server.level.ServerLevel"));
+		answer(loader, "DEFAULT");
+		assertEquals(true, InjectorExecution.invokeStatic(natural, "isValidPositionForMob", level, InjectorExecution.construct(mobType)));
+		assertEquals(List.of("rules from isValidPositionForMob", "obstruction from isValidPositionForMob"),
+				InjectorExecution.getStatic(mobType, "checks"), "the vanilla calls are made from the caller, where a mixin binds");
+		assertEquals(absent, InjectorExecution.invokeStatic(natural, "either", true).getClass().getName());
+		assertEquals(present, InjectorExecution.invokeStatic(natural, "either", false).getClass().getName());
+	}
+
+	/** Where the edited method itself joins the unreadable type, its frames cannot be computed: the class stays as it was. */
+	@Test @ExpectCaught("its frames could not be recomputed")
+	void aJoinOfAnUnreadableTypeInTheEditedMethodStillLeavesTheClassAlone(@TempDir Path work) throws Throwable {
+		Joined game = joined(work, "p.Absent", "p.Other", true);
+		assertSame(game.original(), game.rewritten());
 	}
 }
