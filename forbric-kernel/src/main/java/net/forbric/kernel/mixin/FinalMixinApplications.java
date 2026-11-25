@@ -52,7 +52,7 @@ public final class FinalMixinApplications {
  private static final Set<String> DISCHARGED = ConcurrentHashMap.newKeySet();
  static final String DISCHARGE = "all modelled injectors are attached, originally optional or verified as replaced across all observed targets";
  private FinalMixinApplications() { }
- public static void reset() { CONFIGS.clear(); PLANS.clear(); TARGETS.clear(); OUTCOMES.clear(); DISCHARGED.clear(); MixinNativeEquivalence.reset();MixinDelegationEquivalence.reset(); }
+ public static void reset() { CONFIGS.clear(); PLANS.clear(); TARGETS.clear(); OUTCOMES.clear(); DISCHARGED.clear(); MixinNativeEquivalence.reset();MixinDelegationEquivalence.reset();MixinWidenedRedirectEquivalence.reset(); }
 
  /** Whether the final classes already discharged a whole-mixin preflight suspicion about {@code mixin}. */
  static boolean discharged(String mixin) { return DISCHARGED.contains(mixin); }
@@ -83,6 +83,7 @@ public final class FinalMixinApplications {
  static void remember(ClassNode mixin) {
   MixinNativeEquivalence.remember(mixin);
   MixinDelegationEquivalence.remember(mixin);
+  MixinWidenedRedirectEquivalence.remember(mixin);
   String binary=mixin.name.replace('/','.');Set<Config> configs=CONFIGS.get(binary);
   if(configs==null || configs.size()!=1)return; // Dynamic/ambiguous ownership is not a proved contract.
   Config config=configs.iterator().next();List<String> targets=MixinFit.mixinTargets(mixin).stream().map(n->n.replace('/','.')).toList();
