@@ -941,8 +941,10 @@ test	net.forbric.kernel.mixin.MixinCallbackTargetArgumentTest	theHudPointIsReadA
 test	net.forbric.kernel.mixin.MixinCallbackTargetArgumentTest	twoBuilderCallbacksAtTheCallAreOnePointHoweverEachIsWritten()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.mixin.MixinCallbackTargetArgumentTest	twoWrapsAtOneCallAreOnePointHoweverEachIsWritten()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.mixin.MixinCallbackTargetArgumentTest	twoWrapsAtTwoCallsEachMove()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
+test	net.forbric.kernel.mixin.MixinCapturedLocalsTest	aReturnCaptureReadsTheLastFloatPastTheCarriersEnvironment()	[fixture:staged] game jar
 test	net.forbric.kernel.mixin.MixinCapturedLocalsTest	architecturysRightClickAirReadsTheHeldItemPastNeoForgesEvent()	[fixture:staged] game jar
 test	net.forbric.kernel.mixin.MixinCapturedLocalsTest	onVanillaTheCaptureStaysAsWritten()	[fixture:staged] game jar
+test	net.forbric.kernel.mixin.MixinCapturedLocalsTest	onVanillaTheReturnCaptureStaysAsWritten()	[fixture:staged] game jar
 test	net.forbric.kernel.mixin.MixinCarrierCallbackGeneralTest	aCallbackAtACallTheLiveBodyNoLongerMakesStays()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.mixin.MixinCarrierCallbackGeneralTest	aCallbackCapturingMoreLocalsThanCreateIsProvedSlotBySlot()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.mixin.MixinCarrierCallbackGeneralTest	aCallbackThatReadsTheBooleanStays()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
