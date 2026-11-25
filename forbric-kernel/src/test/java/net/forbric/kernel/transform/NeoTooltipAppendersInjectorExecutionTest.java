@@ -178,6 +178,7 @@ class NeoTooltipAppendersInjectorExecutionTest {
 	@AfterEach void reset() {
 		System.clearProperty(KernelLifecycle.NEO_TOOLTIP_APPENDERS);
 		System.clearProperty(GuestInjectorPruner.FABRIC_TOOLTIP_BRIDGE);
+		System.clearProperty(net.forbric.kernel.mixin.MixinTooltipSlotRelay.PROPERTY);
 	}
 
 	/** The tooltip of a sword once the handler is built, or the failure that built nothing. */
@@ -216,9 +217,11 @@ class NeoTooltipAppendersInjectorExecutionTest {
 		assertSame(once, InjectorExecution.transform(new NeoTooltipAppendersInjector(), HANDLER, once, EnvType.CLIENT), "edited once");
 	}
 
+	/** Without the Fabric bridge and the relayed tooltip hooks, the wrap they share is not spliced. */
 	@Test void withoutTheFabricBridgeOnlyTheDeliveryChanges(@TempDir Path work) throws Throwable {
 		Map<String, byte[]> original = InjectorExecution.compile(work, STAND_INS);
 		System.setProperty(GuestInjectorPruner.FABRIC_TOOLTIP_BRIDGE, "off");
+		System.setProperty(net.forbric.kernel.mixin.MixinTooltipSlotRelay.PROPERTY, "off");
 		assertEquals(List.of("Diamond Sword", "Sharpness V", "clumsy line", "Durability 12/250"), tooltip(game(original)));
 	}
 

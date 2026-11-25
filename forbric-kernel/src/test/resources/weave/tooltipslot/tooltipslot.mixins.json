@@ -1,0 +1,1 @@
+{"required": true, "package": "fixture.tooltipslot.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["ItemStackMixin"], "injectors": {"defaultRequire": 1}}

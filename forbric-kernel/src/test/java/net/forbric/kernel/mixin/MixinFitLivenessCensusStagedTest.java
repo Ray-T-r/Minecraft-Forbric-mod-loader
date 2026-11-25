@@ -88,9 +88,10 @@ class MixinFitLivenessCensusStagedTest {
 	 * {@code LivingEntity.trapdoorUsableAsLadder} ({@code CommonHooks.isLivingOnLadder}), {@code ItemModelGenerator
 	 * .bakeSideFaces} and {@code CropBlock.getGrowthSpeed(Block, …)} (vanilla's signatures kept beside NeoForge's overloads,
 	 * which NeoForge's callers call; getGrowthSpeed is a vanilla twin), {@code ScreenEffectRenderer.getViewBlockingState}
-	 * (its callers replaced outright), and NeoForge's renamed tooltip body {@code ItemStack.addDetailsToTooltipComponents},
-	 * which nothing calls: R3 moves malilib's last tooltip hook and trinkets' attribute-line hook there (carrier-renames.txt
-	 * marks it UNCALLED), where they bind and never run.
+	 * (its callers replaced outright). malilib's last tooltip hook and trinkets' attribute-line hook, written into vanilla's
+	 * tooltip body that NeoForge keeps as the renamed {@code ItemStack.addDetailsToTooltipComponents} nothing calls, left the
+	 * list: R3 binds them there no more, MixinTooltipSlotRelay runs them in NeoForge's tooltip slots beside the components
+	 * they were written after, and both mixins read FIT with liveness on or off.
 	 *
 	 * <p>Judged with the base's native references bound, as a boot judges. Apoli's power bar at the first {@code
 	 * getPlayerMode()} of the dead {@code Hud.extractHotbarAndDecorations} moves with its occurrence onto the verbatim piece
@@ -113,14 +114,13 @@ class MixinFitLivenessCensusStagedTest {
 			"fabric-block-api-v1.mixins.json:LivingEntityMixin FIT -> PARTIAL",
 			"fabric-renderer-api-v1.mixins.json:block.particle.ScreenEffectRendererMixin FIT -> PARTIAL",
 			"fabric-rendering-v1.mixins.json:HudMixin PARTIAL -> PARTIAL",
-			"mixins.malilib.json:item.MixinItemStack FIT -> PARTIAL",
-			"sodium-fabric.mixins.json:features.render.model.ItemModelGeneratorMixin FIT -> PARTIAL",
-			"trinkets.fabric.mixins.json:ItemStackMixin FIT -> PARTIAL");
+			"sodium-fabric.mixins.json:features.render.model.ItemModelGeneratorMixin FIT -> PARTIAL");
 	/**
 	 * The same, counted per pack: one mixin changes in every pack that carries it. 30 on the merged base; 25 on NeoForge's
-	 * own base, where fabric-registry-sync's hook (in five packs) is no liveness change (see {@link #EXPECTED}).
+	 * own base, where fabric-registry-sync's hook (in five packs) is no liveness change (see {@link #EXPECTED}); 23 since
+	 * malilib's and trinkets' tooltip hooks are relayed to NeoForge's tooltip slots (one pack each).
 	 */
-	private static final int EXPECTED_IN_PACKS = 25;
+	private static final int EXPECTED_IN_PACKS = 23;
 
 	/** The staged base's native references, bound for the census as ForbricMixinService.bind binds them before Mixin starts. */
 	private net.forbric.kernel.classloading.ForbricClassLoader references;

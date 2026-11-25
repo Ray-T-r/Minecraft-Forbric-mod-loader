@@ -27,6 +27,7 @@ class NeoTooltipAppendersInjectorTest {
 	@AfterEach void reset() {
 		System.clearProperty(KernelLifecycle.NEO_TOOLTIP_APPENDERS);
 		System.clearProperty(GuestInjectorPruner.FABRIC_TOOLTIP_BRIDGE);
+		System.clearProperty(net.forbric.kernel.mixin.MixinTooltipSlotRelay.PROPERTY);
 	}
 
 	/** Each component appender goes into the middle list through KernelNeoTooltips.around, with its own type. */
@@ -70,8 +71,16 @@ class NeoTooltipAppendersInjectorTest {
 		assertSame(bytes, new NeoTooltipAppendersInjector().transform(NeoTooltipAppendersInjector.HANDLER, bytes, null));
 	}
 
+	/**
+	 * The wrap serves Fabric's providers and the tooltip hooks relayed out of vanilla's renamed body: with the Fabric bridge
+	 * off it stays for the relay, and with both off only the delivery is left.
+	 */
 	@Test void theBridgeSwitchLeavesOnlyTheDelivery() throws Exception {
 		System.setProperty(GuestInjectorPruner.FABRIC_TOOLTIP_BRIDGE, "off");
+		ClassNode relayOnly = node(new NeoTooltipAppendersInjector().transform(NeoTooltipAppendersInjector.HANDLER,
+				NativeCoremodParityTest.read(NEO_RT, HANDLER), null));
+		assertEquals(1, calls(relayOnly, NeoTooltipAppendersInjector.RUNTIME, "around").size(), "the relayed hooks' slots");
+		System.setProperty(net.forbric.kernel.mixin.MixinTooltipSlotRelay.PROPERTY, "off");
 		ClassNode handler = node(new NeoTooltipAppendersInjector().transform(NeoTooltipAppendersInjector.HANDLER,
 				NativeCoremodParityTest.read(NEO_RT, HANDLER), null));
 		assertTrue(calls(handler, NeoTooltipAppendersInjector.RUNTIME, "around").isEmpty());

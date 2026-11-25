@@ -192,13 +192,16 @@ class MixinRetargetRenamedBodyStagedTest {
 	 * malilib 0.29.3/0.29.6's MixinItemStack as its jar has it, on the real merged ItemStack: three {@code @Inject}s into
 	 * addDetailsToTooltip taking the method's arguments — at HEAD, after {@code Item.appendHoverText}, and after
 	 * {@code addToTooltip} at ordinal 23. The first two bind in NeoForge's dispatcher, which makes both calls itself; the
-	 * third's call is in NeoForge's renamed tooltip body only, which makes it exactly as often as vanilla's method did.
-	 * It moves there, the mixin then reads PARTIAL with nothing missing outright — the injector never runs — which is
-	 * what the adapter keeps and the final-class check reports, and which stops no strict launch. Kept out of the body,
-	 * the required injector binds nowhere: the strict policy stopped every client with malilib on that.
+	 * third's call is in NeoForge's renamed tooltip body only, which makes it exactly as often as vanilla's method did,
+	 * and which nothing calls: NeoForge draws that body's lines from its own appenders, one per component. The 24th
+	 * {@code addToTooltip} of the body is {@code BLOCK_STATE}'s, so the hook is relayed to the slot after
+	 * {@code BLOCK_STATE}'s appender ({@link MixinTooltipSlotRelay}): its injector leaves the mixin, which then reads FIT,
+	 * and a bridge of the method's own descriptor hands it the arguments and a callback. Without the relay
+	 * ({@code -Dforbric.tooltipSlotRelay=off}) it moves into the body as before and never runs; kept out of the body, the
+	 * required injector binds nowhere: the strict policy stopped every client with malilib on that.
 	 */
 	@Test
-	void malilibsLastTooltipHookBindsInTheRenamedBodyAndReadsNeverRunning() {
+	void malilibsLastTooltipHookRunsInTheSlotAfterItsComponent() {
 		Function<String, byte[]> resolver = mergedResolver();
 		String mixin = "fi/dy/masa/malilib/mixin/item/MixinItemStack";
 		MixinStubRebind.noteEcosystem(mixin, Ecosystem.FABRIC);
@@ -209,15 +212,36 @@ class MixinRetargetRenamedBodyStagedTest {
 
 		MixinRetarget.Plan plan = MixinRetarget.plan(MixinFit.parse(malilib), resolver);
 		assertEquals(1, plan.rewrites().size(), plan.describe());
-		MixinRetarget.Rewrite move = plan.rewrites().get(0);
-		assertEquals("onGetTooltipComponentsLast", move.handler());
-		assertEquals("addDetailsToTooltipComponents" + TOOLTIP, move.to());
-		org.junit.jupiter.api.Assertions.assertTrue(move.why().contains("never runs"), move.why());
-		MixinFit.Result after = MixinFit.evaluate(MixinRetarget.rewritten(malilib, plan), resolver);
-		assertEquals(MixinFit.Verdict.PARTIAL, after.verdict(), after.reason());
+		MixinRetarget.Rewrite relay = plan.rewrites().get(0);
+		assertEquals("SLOT", relay.element().name(), plan.describe());
+		assertEquals("onGetTooltipComponentsLast" + HANDLER_DESC, relay.handler());
+		assertEquals("addDetailsToTooltip" + TOOLTIP + " after:net/minecraft/core/component/DataComponents.BLOCK_STATE", relay.to());
+		org.junit.jupiter.api.Assertions.assertFalse(relay.why().contains("never runs"), relay.why());
+		byte[] relayed = MixinRetarget.rewritten(malilib, plan);
+		MixinFit.Result after = MixinFit.evaluate(relayed, resolver);
+		assertEquals(MixinFit.Verdict.FIT, after.verdict(), after.reason());
 		assertEquals(0, after.hardUnresolved(), after.reason());
-		org.junit.jupiter.api.Assertions.assertTrue(after.reason().contains("addDetailsToTooltipComponents never runs"), after.reason());
+		// The handler is a plain method now, called by a public bridge of the method's descriptor that Mixin merges in.
+		ClassNode node = MixinFit.parse(relayed);
+		org.junit.jupiter.api.Assertions.assertTrue(node.methods.stream().noneMatch(m -> m.name.startsWith("onGetTooltipComponentsLast")
+				&& MixinFit.injectorOf(m) != null), "the injector leaves the mixin");
+		assertEquals(1, node.methods.stream().filter(m -> (m.access & Opcodes.ACC_PUBLIC) != 0 && m.desc.equals(TOOLTIP)
+				&& m.name.startsWith("onGetTooltipComponentsLast")).count(), "one bridge of addDetailsToTooltip's descriptor");
 
+		System.setProperty("forbric.tooltipSlotRelay", "off");
+		try {
+			MixinRetarget.Plan unrelayed = MixinRetarget.plan(MixinFit.parse(malilib), resolver);
+			assertEquals(1, unrelayed.rewrites().size(), unrelayed.describe());
+			MixinRetarget.Rewrite move = unrelayed.rewrites().get(0);
+			assertEquals(MixinRetarget.Element.SELECTOR, move.element());
+			assertEquals("addDetailsToTooltipComponents" + TOOLTIP, move.to());
+			org.junit.jupiter.api.Assertions.assertTrue(move.why().contains("never runs"), move.why());
+			MixinFit.Result bound = MixinFit.evaluate(MixinRetarget.rewritten(malilib, unrelayed), resolver);
+			assertEquals(MixinFit.Verdict.PARTIAL, bound.verdict(), "control: bound in the body nothing calls — " + bound.reason());
+			org.junit.jupiter.api.Assertions.assertTrue(bound.reason().contains("addDetailsToTooltipComponents never runs"), bound.reason());
+		} finally {
+			System.clearProperty("forbric.tooltipSlotRelay");
+		}
 		System.setProperty(MixinRetarget.UNCALLED_PROPERTY, "off");
 		try {
 			org.junit.jupiter.api.Assertions.assertTrue(MixinRetarget.plan(MixinFit.parse(malilib), resolver).isEmpty(),
@@ -226,6 +250,10 @@ class MixinRetargetRenamedBodyStagedTest {
 			System.clearProperty(MixinRetarget.UNCALLED_PROPERTY);
 		}
 	}
+
+	/** malilib's handlers: the tooltip method's arguments, then the callback. */
+	private static final String HANDLER_DESC = "(" + TOOLTIP.substring(1, TOOLTIP.indexOf(')'))
+			+ "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V";
 
 	/** malilib's MixinItemStack: three {@code @Inject}s into addDetailsToTooltip, each {@code (args..., CallbackInfo)V}. */
 	private static byte[] malilib(String name) {

@@ -2,6 +2,7 @@
 package net.forbric.kernel.transform;
 
 import net.forbric.kernel.boot.KernelLifecycle;
+import net.forbric.kernel.mixin.MixinTooltipSlotRelay;
 import net.forbric.kernel.util.ForbricLog;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
@@ -29,8 +30,10 @@ import org.objectweb.asm.tree.VarInsnNode;
  * <p>Fabric's component tooltip providers ({@code ItemComponentTooltipProviderRegistry}) are placed first, last, and
  * before or after a vanilla component's lines. Each vanilla component appender goes into NeoForge's middle list
  * through {@code KernelNeoTooltips.around}, which draws Fabric's before and after lines around it: one more
- * instruction pair between the appender's lookup and the {@code List.add}. With {@code -Dforbric.fabricTooltipBridge=off}
- * only the event's delivery changes.
+ * instruction pair between the appender's lookup and the {@code List.add}. The same wrap runs the tooltip hooks the
+ * kernel relays out of vanilla's renamed tooltip body ({@code MixinTooltipSlotRelay}) before or after a component's lines.
+ * With {@code -Dforbric.fabricTooltipBridge=off} and {@code -Dforbric.tooltipSlotRelay=off} only the event's delivery
+ * changes.
  */
 public final class NeoTooltipAppendersInjector implements ClassTransformer {
 	static final String HANDLER = "net.neoforged.neoforge.common.tooltip.ItemTooltipHandler";
@@ -65,7 +68,8 @@ public final class NeoTooltipAppendersInjector implements ClassTransformer {
 		// Fabric's first and last are registered in the delivery, before/after in the splice: both or neither, so the
 		// bridge never draws half of what the pruned injectors drew.
 		boolean delivers = delivered || calls(node, "init", "postRegisterAppenders");
-		boolean spliced = delivers && GuestInjectorPruner.fabricTooltipBridgeOn() && wrapComponentAppenders(node);
+		boolean spliced = delivers && (GuestInjectorPruner.fabricTooltipBridgeOn() || MixinTooltipSlotRelay.enabled())
+				&& wrapComponentAppenders(node);
 		if (spliced) around = true;
 		if (!delivered && !spliced) return bytes;
 		ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
