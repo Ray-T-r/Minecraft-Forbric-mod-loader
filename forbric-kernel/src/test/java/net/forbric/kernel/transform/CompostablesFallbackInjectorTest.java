@@ -36,6 +36,7 @@ class CompostablesFallbackInjectorTest {
 	private static final Path MODS = Path.of("build/compat-inputs/sweep90/mods");
 	private static final String COMPOSTER = "net/minecraft/world/level/block/ComposterBlock";
 	private static final String INPUT = COMPOSTER + "$InputContainer";
+	private static final String VILLAGER = "net/minecraft/world/entity/ai/behavior/WorkAtComposter";
 	private static final String MAP = "it/unimi/dsi/fastutil/objects/Object2FloatMap";
 
 	@AfterEach void reset() { System.clearProperty(CompostablesFallbackInjector.PROPERTY); }
@@ -60,7 +61,7 @@ class CompostablesFallbackInjectorTest {
 	 */
 	@Test void theRepairedClassesPassTheJvmVerifier() throws Exception {
 		Map<String, byte[]> repaired = new HashMap<>();
-		for (String name : List.of(COMPOSTER, INPUT)) {
+		for (String name : List.of(COMPOSTER, INPUT, VILLAGER)) {
 			byte[] original = NativeCoremodParityTest.read(MERGED, name);
 			byte[] out = new CompostablesFallbackInjector().transform(name.replace('/', '.'), original, null);
 			assertNotSame(original, out, name);
@@ -82,6 +83,10 @@ class CompostablesFallbackInjectorTest {
 			ExceptionInInitializerError unbootstrapped = assertThrows(ExceptionInInitializerError.class,
 					() -> Class.forName(COMPOSTER.replace('/', '.'), true, loader), "verified, then initialised");
 			assertTrue(String.valueOf(unbootstrapped.getCause()).contains("Not bootstrapped"), String.valueOf(unbootstrapped.getCause()));
+			// The farmer: linked (reflecting on its methods links, and linking verifies) without running its initialiser.
+			Class<?> villager = Class.forName(VILLAGER.replace('/', '.'), false, loader);
+			assertSame(loader, villager.getClassLoader());
+			assertTrue(villager.getDeclaredMethods().length > 0);
 		}
 	}
 
@@ -159,9 +164,81 @@ class CompostablesFallbackInjectorTest {
 		assertEquals(0, count(method(node, "bootStrap"), "vanilla"), "nothing is half-done: bootStrap is not recorded either");
 	}
 
+	/**
+	 * NeoForge's farmer asks only {@code getData(COMPOSTABLES)}; repaired, vanilla's {@code COMPOSTABLE_ITEMS.indexOf(
+	 * stack.getItem())} is asked right after the answer's cast, about the same local stack, and {@code orVillager} widens
+	 * the answer; the static initialiser hands its list over as it stores it.
+	 */
+	@Test void theFarmerAsksTheVillagerListRightAfterTheDataMap() throws Exception {
+		byte[] original = NativeCoremodParityTest.read(MERGED, VILLAGER);
+		ClassNode before = node(original);
+		assertEquals(0, count(method(before, "compostItems"), "indexOf"), "premise: NeoForge's farmer never looks an item up in its list");
+		assertEquals(1, count(method(before, "compostItems"), "canVillagerCompost"), "premise: the data map decides");
+		byte[] out = new CompostablesFallbackInjector().transform(CompostablesFallbackInjector.VILLAGER, original, null);
+		assertNotSame(original, out);
+		ClassNode node = node(out);
+		MethodNode compost = method(node, "compostItems");
+		AbstractInsnNode cast = null;
+		for (AbstractInsnNode insn : compost.instructions) {
+			if (insn instanceof TypeInsnNode type && type.getOpcode() == org.objectweb.asm.Opcodes.CHECKCAST && type.desc.equals(CompostablesFallbackInjector.COMPOSTABLE)) {
+				assertNull(cast, "one data-map answer");
+				cast = insn;
+			}
+		}
+		assertNotNull(cast);
+		MethodInsnNode getData = (MethodInsnNode) previousReal(cast);
+		assertEquals("getData", getData.name);
+		VarInsnNode stack = (VarInsnNode) previousReal(previousReal(getData));
+		List<String> after = new ArrayList<>();
+		for (AbstractInsnNode at = cast.getNext(); at != null && after.size() < 7; at = at.getNext()) {
+			if (at instanceof VarInsnNode load) after.add((load.getOpcode() == org.objectweb.asm.Opcodes.ALOAD ? "aload " : "store ") + load.var);
+			else if (at instanceof FieldInsnNode field) after.add(field.name);
+			else if (at instanceof MethodInsnNode call) after.add(call.name);
+		}
+		int answer = -1;
+		for (AbstractInsnNode insn : method(before, "compostItems").instructions) {
+			if (insn instanceof TypeInsnNode type && type.desc.equals(CompostablesFallbackInjector.COMPOSTABLE)) answer = ((VarInsnNode) nextReal(type)).var;
+		}
+		assertEquals(List.of("aload " + stack.var, "COMPOSTABLE_ITEMS", "aload " + stack.var, "getItem", "indexOf", "orVillager", "store " + answer), after,
+				"vanilla's lookup of the same stack's item, widened, then stored where NeoForge stores its answer");
+		assertEquals(1, count(compost, "indexOf"));
+		MethodNode clinit = method(node, "<clinit>");
+		for (AbstractInsnNode insn : clinit.instructions) {
+			if (insn instanceof FieldInsnNode put && put.getOpcode() == org.objectweb.asm.Opcodes.PUTSTATIC && put.name.equals("COMPOSTABLE_ITEMS")) {
+				MethodInsnNode record = (MethodInsnNode) previousReal(put);
+				assertEquals("villagerVanilla", record.name, "the list is recorded right before it is stored");
+				assertEquals(org.objectweb.asm.Opcodes.DUP, previousReal(record).getOpcode());
+			}
+		}
+		assertEquals(1, count(clinit, "villagerVanilla"));
+		for (MethodNode method : node.methods) new Analyzer<>(new BasicVerifier()).analyze(node.name, method);
+		assertSame(out, new CompostablesFallbackInjector().transform(CompostablesFallbackInjector.VILLAGER, out, null), "idempotent");
+	}
+
+	/** A second data-map ask: which one is the farmer's is a guess, so the class is left whole. */
+	@Test void aFarmerShapeItDoesNotKnowIsLeftAsMerged() throws Exception {
+		ClassNode node = node(NativeCoremodParityTest.read(MERGED, VILLAGER));
+		MethodNode compost = method(node, "compostItems");
+		for (AbstractInsnNode insn : compost.instructions) {
+			if (insn instanceof MethodInsnNode call && call.name.equals("getData")) {
+				InsnList again = new InsnList();
+				again.add(new VarInsnNode(org.objectweb.asm.Opcodes.ALOAD, ((VarInsnNode) previousReal(previousReal(call))).var));
+				again.add(new FieldInsnNode(org.objectweb.asm.Opcodes.GETSTATIC, CompostablesFallbackInjector.DATA_MAPS, "COMPOSTABLES",
+						CompostablesFallbackInjector.DATA_MAP_TYPE_DESC));
+				again.add(new MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEVIRTUAL, call.owner, call.name, call.desc, false));
+				again.add(new InsnNode(org.objectweb.asm.Opcodes.POP));
+				compost.instructions.insertBefore(previousReal(previousReal(call)), again);
+				break;
+			}
+		}
+		assertEquals(-1, CompostablesFallbackInjector.repairVillager(node));
+		assertEquals(0, count(method(node, "<clinit>"), "villagerVanilla"), "nothing is half-done: the initialiser is not recorded either");
+		assertEquals(0, count(compost, "orVillager"));
+	}
+
 	@Test void offLeavesAllThreeClassesAsMerged() throws Exception {
 		System.setProperty(CompostablesFallbackInjector.PROPERTY, "off");
-		for (String name : List.of(COMPOSTER, INPUT)) {
+		for (String name : List.of(COMPOSTER, INPUT, VILLAGER)) {
 			byte[] original = NativeCoremodParityTest.read(MERGED, name);
 			assertSame(original, new CompostablesFallbackInjector().transform(name.replace('/', '.'), original, null));
 		}
@@ -190,6 +267,12 @@ class CompostablesFallbackInjectorTest {
 	private static AbstractInsnNode previousReal(AbstractInsnNode insn) {
 		AbstractInsnNode at = insn.getPrevious();
 		while (at != null && at.getOpcode() < 0) at = at.getPrevious();
+		return at;
+	}
+
+	private static AbstractInsnNode nextReal(AbstractInsnNode insn) {
+		AbstractInsnNode at = insn.getNext();
+		while (at != null && at.getOpcode() < 0) at = at.getNext();
 		return at;
 	}
 

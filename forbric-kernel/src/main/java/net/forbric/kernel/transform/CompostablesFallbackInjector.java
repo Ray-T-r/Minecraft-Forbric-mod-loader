@@ -13,10 +13,13 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TypeInsnNode;
+import org.objectweb.asm.tree.VarInsnNode;
 import net.forbric.kernel.util.Caught;
 
 /**
@@ -51,12 +54,26 @@ import net.forbric.kernel.util.Caught;
  * the block's own answer, as it is the block's answer on vanilla; writes still go to the map. Found by the read, not by
  * which mod makes it.
  * What a NeoForge mod still puts in the vanilla map (GlitchCore's {@code registerCompostable} does) is read on a miss
- * too, where NeoForge alone ignores it. Not covered: a farmer villager, whose {@code WorkAtComposter} asks the
- * data map's {@code canVillagerCompost}, not fabric-api's villager-compostable list.
+ * too, where NeoForge alone ignores it.
+ *
+ * <p>A farmer villager has the same split. Vanilla's {@code WorkAtComposter.compostItems} offers the composter what
+ * {@code COMPOSTABLE_ITEMS.indexOf(stack.getItem())} finds; NeoForge's asks only
+ * {@code stack.getData(NeoForgeDataMaps.COMPOSTABLES)} and its {@code canVillagerCompost}, and reads the list for
+ * nothing but a size. fabric-api's {@code VillagerInteractionRegistries.registerCompostable} still swaps in a mutable
+ * copy of that list (a {@code @Mutable} accessor) and adds to it, so no farmer composted a Fabric mod's item. The
+ * static initialiser now hands the list it sets to {@code KernelCompostables.villagerVanilla}, and right after the
+ * data map's answer is cast to {@code Compostable} the method makes vanilla's {@code indexOf} call again, with its
+ * {@code stack.getItem()} argument, and passes both to {@code KernelCompostables.orVillager}: an item the list has
+ * and the static initialiser's list did not is one a mod added, and a villager may compost it even where the data map
+ * says no — the data map's {@code false} is its default for every compostable, not a decision about villagers. Vanilla's
+ * own entries stay the data map's to decide, so a datapack that takes the seeds away from villagers still does.
+ * Straight-line code again, no new local, so {@code @Local} captures by type still find what they found.
  *
  * <p>All or nothing per class, on the reviewed shape: exactly one {@code getValue} in each of the four methods, no
- * vanilla map call already there, and {@code add} calls in {@code bootStrap}. {@code -Dforbric.composterBridge=off}
- * leaves every class as the base has it.
+ * vanilla map call already there, and {@code add} calls in {@code bootStrap}; for the farmer, exactly one
+ * {@code getData(COMPOSTABLES)} on a local {@code ItemStack} cast straight to {@code Compostable}, a method that asks
+ * {@code canVillagerCompost} and does not already ask the list, and one store of the list in its static initialiser.
+ * {@code -Dforbric.composterBridge=off} leaves every class as the base has it.
  */
 public final class CompostablesFallbackInjector implements ClassTransformer {
 	public static final String PROPERTY = "forbric.composterBridge";
@@ -69,12 +86,27 @@ public final class CompostablesFallbackInjector implements ClassTransformer {
 	static final String ITEM_STACK = "net/minecraft/world/item/ItemStack";
 	static final String GET_VALUE_DESC = "(L" + ITEM_STACK + ";)F";
 	static final String ADD_DESC = "(FLnet/minecraft/world/level/ItemLike;)V";
+	static final String VILLAGER = "net.minecraft.world.entity.ai.behavior.WorkAtComposter";
+	static final String LIST = "java/util/List";
+	static final String LIST_FIELD = "COMPOSTABLE_ITEMS";
+	static final String LIST_DESC = "L" + LIST + ";";
+	static final String DATA_MAPS = "net/neoforged/neoforge/registries/datamaps/builtin/NeoForgeDataMaps";
+	static final String DATA_MAP_TYPE_DESC = "Lnet/neoforged/neoforge/registries/datamaps/DataMapType;";
+	static final String GET_DATA_DESC = "(" + DATA_MAP_TYPE_DESC + ")Ljava/lang/Object;";
+	static final String COMPOSTABLE = "net/neoforged/neoforge/registries/datamaps/builtin/Compostable";
+	static final String OR_VILLAGER_DESC = "(L" + COMPOSTABLE + ";L" + ITEM_STACK + ";I)L" + COMPOSTABLE + ";";
+	private static final String BLOCK_COST = "a Fabric mod's compostables cannot go in a composter";
+	private static final String VILLAGER_COST = "a farmer villager does not compost what a Fabric mod registered as villager-compostable";
 
 	/** The three base block methods and the vanilla call each made: true for {@code containsKey}, false for {@code getFloat}. */
 	static final Map<String, Boolean> COMPOSTER_SITES = Map.of("useItemOn", true, "insertItem", true, "addItem", false);
 
 	/** One {@code getValue} call and the method whose instruction list holds it. */
 	record Site(MethodNode method, MethodInsnNode getValue) {
+	}
+
+	/** The farmer's data-map ask: the {@code checkcast Compostable} of its answer and the local holding the stack it asked about. */
+	record VillagerSite(MethodNode method, TypeInsnNode cast, int stack) {
 	}
 
 	static boolean enabled() {
@@ -89,22 +121,30 @@ public final class CompostablesFallbackInjector implements ClassTransformer {
 				new AnchorSet.Anchor(COMPOSTER, AnchorSet.Severity.REQUIRED,
 						"a Fabric mod's compostables (CompostableRegistry, BCLib traits) cannot go in a composter by hand"),
 				new AnchorSet.Anchor(INPUT, AnchorSet.Severity.REQUIRED,
-						"a hopper or dropper cannot put a Fabric mod's compostables in a composter"));
+						"a hopper or dropper cannot put a Fabric mod's compostables in a composter"),
+				new AnchorSet.Anchor(VILLAGER, AnchorSet.Severity.REQUIRED,
+						VILLAGER_COST + " (fabric-api's VillagerInteractionRegistries)"));
 	}
 
 	@Override public byte[] transform(String className, byte[] bytes, TransformContext context) {
 		if (!enabled() || bytes == null || bytes.length == 0) return bytes;
 		boolean block = COMPOSTER.equals(className) || INPUT.equals(className);
-		if (!block && (platform(className) || !ByteScan.contains(bytes, COMPOSTABLES_NEEDLE) || !ByteScan.contains(bytes, COMPOSTER_NEEDLE))) return bytes;
+		boolean villager = VILLAGER.equals(className);
+		if (!block && !villager
+				&& (platform(className) || !ByteScan.contains(bytes, COMPOSTABLES_NEEDLE) || !ByteScan.contains(bytes, COMPOSTER_NEEDLE))) return bytes;
 		ClassNode node = new ClassNode();
 		new ClassReader(bytes).accept(node, 0);
-		int edited = COMPOSTER.equals(className) ? repairComposter(node) : INPUT.equals(className) ? repairInput(node) : repairMapReads(node);
+		int edited = COMPOSTER.equals(className) ? repairComposter(node) : INPUT.equals(className) ? repairInput(node)
+				: villager ? repairVillager(node) : repairMapReads(node);
 		if (edited <= 0) return bytes;
 		ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
 		node.accept(writer);
 		if (block) {
 			ForbricLog.info("[Forbric/Composter] %s asks vanilla's compostables map (entries added or changed after bootstrap) "
 					+ "where NeoForge's compostables data map has no answer — %d site(s)", className, edited);
+		} else if (villager) {
+			ForbricLog.info("[Forbric/Composter] %s asks vanilla's villager-compostable list (items added after its static initialiser) "
+					+ "where NeoForge's compostables data map does not let a villager compost the item — %d site(s)", className, edited);
 		} else {
 			ForbricLog.info("[Forbric/Composter] %s's read(s) of vanilla's compostables map answer with the composter's own decision "
 					+ "(NeoForge's data map, then the vanilla map) — %d site(s)", className, edited);
@@ -150,6 +190,120 @@ public final class CompostablesFallbackInjector implements ClassTransformer {
 				+ "and no vanilla-map call");
 		relay(site, true);
 		return 1;
+	}
+
+	/**
+	 * The farmer: its static initialiser hands vanilla's list to {@code villagerVanilla} as it sets the field, and its one
+	 * data-map ask makes vanilla's {@code COMPOSTABLE_ITEMS.indexOf(stack.getItem())} call right after the answer's
+	 * {@code checkcast} and lets {@code orVillager} widen that answer.
+	 */
+	static int repairVillager(ClassNode villager) {
+		if (calls(villager, RUNTIME)) return 0;
+		FieldNode list = null;
+		for (FieldNode field : villager.fields) {
+			if (field.name.equals(LIST_FIELD) && field.desc.equals(LIST_DESC) && (field.access & Opcodes.ACC_STATIC) != 0) list = field;
+		}
+		if (list == null) return declined(VILLAGER, "it has no static List " + LIST_FIELD, VILLAGER_COST);
+		MethodNode clinit = method(villager, "<clinit>", "()V");
+		List<FieldInsnNode> stores = new ArrayList<>();
+		if (clinit != null) {
+			for (AbstractInsnNode insn : clinit.instructions) {
+				if (insn instanceof FieldInsnNode put && put.getOpcode() == Opcodes.PUTSTATIC && listField(villager, put)) stores.add(put);
+			}
+		}
+		if (stores.size() != 1) return declined(VILLAGER, "its static initialiser does not set " + LIST_FIELD + " exactly once", VILLAGER_COST);
+		VillagerSite site = null;
+		for (MethodNode method : villager.methods) {
+			for (AbstractInsnNode insn : method.instructions) {
+				if (!(insn instanceof MethodInsnNode call) || !call.name.equals("getData") || !call.desc.equals(GET_DATA_DESC)
+						|| !(previousReal(call) instanceof FieldInsnNode type) || type.getOpcode() != Opcodes.GETSTATIC
+						|| !type.owner.equals(DATA_MAPS) || !type.name.equals("COMPOSTABLES") || !type.desc.equals(DATA_MAP_TYPE_DESC)) continue;
+				if (site != null) return declined(VILLAGER, "it asks NeoForge's compostables data map more than once", VILLAGER_COST);
+				site = villagerSite(method, call, type);
+				if (site == null) return declined(VILLAGER, "its data-map ask is not a local ItemStack's getData cast straight to Compostable",
+						VILLAGER_COST);
+			}
+		}
+		if (site == null) return declined(VILLAGER, "no method asks NeoForge's compostables data map", VILLAGER_COST);
+		if (count(site.method(), COMPOSTABLE, "canVillagerCompost") == 0) {
+			return declined(VILLAGER, site.method().name + " does not ask the data map's canVillagerCompost", VILLAGER_COST);
+		}
+		Boolean asks = asksList(villager, site.method());
+		if (asks == null) return declined(VILLAGER, site.method().name + " cannot be analysed", VILLAGER_COST);
+		if (asks) return declined(VILLAGER, site.method().name + " already asks " + LIST_FIELD + " about an item", VILLAGER_COST);
+
+		// <clinit>: `dup; invokestatic villagerVanilla(List)V` before the store — the field still gets the list.
+		InsnList record = new InsnList();
+		record.add(new InsnNode(Opcodes.DUP));
+		record.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RUNTIME, "villagerVanilla", "(" + LIST_DESC + ")V", false));
+		clinit.instructions.insertBefore(stores.get(0), record);
+		// [compostable] aload s [c s] getstatic list [c s l] aload s [c s l s] getItem [c s l item] indexOf [c s i] orVillager [c']
+		InsnList widen = new InsnList();
+		widen.add(new VarInsnNode(Opcodes.ALOAD, site.stack()));
+		widen.add(new FieldInsnNode(Opcodes.GETSTATIC, villager.name, LIST_FIELD, LIST_DESC));
+		widen.add(new VarInsnNode(Opcodes.ALOAD, site.stack()));
+		widen.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, ITEM_STACK, "getItem", "()Lnet/minecraft/world/item/Item;", false));
+		widen.add(new MethodInsnNode(Opcodes.INVOKEINTERFACE, LIST, "indexOf", "(Ljava/lang/Object;)I", true));
+		widen.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RUNTIME, "orVillager", OR_VILLAGER_DESC, false));
+		site.method().instructions.insert(site.cast(), widen);
+		return 1;
+	}
+
+	/**
+	 * {@code aload s; getstatic COMPOSTABLES; invokevirtual ItemStack.getData; checkcast Compostable}, nothing else in
+	 * between: the local {@code s} still holds the stack when the cast is done.
+	 */
+	private static VillagerSite villagerSite(MethodNode method, MethodInsnNode getData, FieldInsnNode type) {
+		if (getData.getOpcode() != Opcodes.INVOKEVIRTUAL || !getData.owner.equals(ITEM_STACK)) return null;
+		if (!(previousReal(type) instanceof VarInsnNode load) || load.getOpcode() != Opcodes.ALOAD) return null;
+		if (!(nextReal(getData) instanceof TypeInsnNode cast) || cast.getOpcode() != Opcodes.CHECKCAST || !cast.desc.equals(COMPOSTABLE)) return null;
+		return new VillagerSite(method, cast, load.var);
+	}
+
+	/**
+	 * Whether {@code method} already hands {@code COMPOSTABLE_ITEMS} an item to look up ({@code indexOf},
+	 * {@code lastIndexOf} or {@code contains} called on the field's value); null when its frames cannot be computed.
+	 */
+	private static Boolean asksList(ClassNode owner, MethodNode method) {
+		org.objectweb.asm.tree.analysis.Frame<org.objectweb.asm.tree.analysis.SourceValue>[] frames;
+		try {
+			frames = new org.objectweb.asm.tree.analysis.Analyzer<>(new org.objectweb.asm.tree.analysis.SourceInterpreter()).analyze(owner.name, method);
+		} catch (org.objectweb.asm.tree.analysis.AnalyzerException | RuntimeException unreadable) {
+			Caught.expected(unreadable);
+			return null;
+		}
+		for (int i = 0; i < method.instructions.size(); i++) {
+			if (!(method.instructions.get(i) instanceof MethodInsnNode call) || frames[i] == null
+					|| !(call.owner.equals(LIST) || call.owner.equals("java/util/Collection"))
+					|| !(call.name.equals("indexOf") || call.name.equals("lastIndexOf") || call.name.equals("contains"))
+					|| !call.desc.startsWith("(Ljava/lang/Object;)")) continue;
+			for (AbstractInsnNode source : frames[i].getStack(frames[i].getStackSize() - 2).insns) {
+				if (source instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETSTATIC && listField(owner, field)) return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean listField(ClassNode owner, FieldInsnNode field) {
+		return field.owner.equals(owner.name) && field.name.equals(LIST_FIELD) && field.desc.equals(LIST_DESC);
+	}
+
+	private static AbstractInsnNode previousReal(AbstractInsnNode insn) {
+		AbstractInsnNode at = insn.getPrevious();
+		while (at != null && at.getOpcode() < 0) at = at.getPrevious();
+		return at;
+	}
+
+	private static AbstractInsnNode nextReal(AbstractInsnNode insn) {
+		AbstractInsnNode at = insn.getNext();
+		while (at != null && at.getOpcode() < 0) at = at.getNext();
+		return at;
+	}
+
+	private static int count(MethodNode method, String owner, String name) {
+		int n = 0;
+		for (AbstractInsnNode insn : method.instructions) if (insn instanceof MethodInsnNode call && call.owner.equals(owner) && call.name.equals(name)) n++;
+		return n;
 	}
 
 	private static final byte[] COMPOSTABLES_NEEDLE = ByteScan.needle("COMPOSTABLES");
@@ -257,7 +411,11 @@ public final class CompostablesFallbackInjector implements ClassTransformer {
 	}
 
 	private static int declined(String className, String reason) {
-		ForbricLog.warn("[Forbric/Composter] left %s as the base has it: %s — a Fabric mod's compostables cannot go in a composter", className, reason);
+		return declined(className, reason, BLOCK_COST);
+	}
+
+	private static int declined(String className, String reason, String cost) {
+		ForbricLog.warn("[Forbric/Composter] left %s as the base has it: %s — %s", className, reason, cost);
 		return -1;
 	}
 }
