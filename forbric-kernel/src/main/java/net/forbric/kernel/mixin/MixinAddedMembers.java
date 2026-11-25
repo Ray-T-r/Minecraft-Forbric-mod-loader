@@ -58,9 +58,9 @@ import net.forbric.kernel.util.ForbricLog;
  * {@code @Unique} members count: Mixin adds them under their own name unless the target already has one, and then the
  * shadow binds to the target's own.
  *
- * <p>What is added: a field without {@code @Shadow}, and a method that is neither a {@code @Shadow}, an
- * {@code @Overwrite} nor an injector (Mixin renames handlers), nor synthetic (a lambda gets a new name), nor abstract
- * unless it is an {@code @Accessor}/{@code @Invoker}, which Mixin generates under its own name. Only the target
+ * <p>What is added: a field without {@code @Shadow}, and a method Mixin merges ({@link #mergesMethod}: neither a
+ * {@code @Shadow}, an {@code @Overwrite} nor an injector (Mixin renames handlers), nor synthetic (a lambda gets a new
+ * name), nor abstract) or an {@code @Accessor}/{@code @Invoker}, which Mixin generates under its own name. Only the target
  * itself: Mixin looks for a shadow in the target's node, not up its hierarchy. Only toward "resolved", and only
  * from what the configs declare: a mixin its plugin or the kernel later declines is still counted, which at worst
  * leaves a miss unreported, as it was before any of this.
@@ -266,17 +266,39 @@ public final class MixinAddedMembers {
 		}
 		if (mixin.methods != null) {
 			for (MethodNode m : mixin.methods) {
-				if (m.name.startsWith("<") || (m.access & (Opcodes.ACC_SYNTHETIC | Opcodes.ACC_BRIDGE)) != 0) continue;
-				if (has(m.visibleAnnotations, m.invisibleAnnotations, SHADOW_DESC)
-						|| has(m.visibleAnnotations, m.invisibleAnnotations, OVERWRITE_DESC)
-						|| MixinFit.injectorOf(m) != null) continue;
-				boolean generated = has(m.visibleAnnotations, m.invisibleAnnotations, ACCESSOR_DESC)
-						|| has(m.visibleAnnotations, m.invisibleAnnotations, INVOKER_DESC);
-				if ((m.access & Opcodes.ACC_ABSTRACT) != 0 && !generated) continue;
-				out.add(new Added(slot, false, m.name, m.desc));
+				boolean generated = !m.name.startsWith("<") && (m.access & (Opcodes.ACC_SYNTHETIC | Opcodes.ACC_BRIDGE)) == 0
+						&& (has(m.visibleAnnotations, m.invisibleAnnotations, ACCESSOR_DESC)
+							|| has(m.visibleAnnotations, m.invisibleAnnotations, INVOKER_DESC));
+				if (mergesMethod(m) || generated) out.add(new Added(slot, false, m.name, m.desc));
 			}
 		}
 		return out;
+	}
+
+	/**
+	 * Whether Mixin adds {@code m} to a target that lacks it, under its own name: Mixin's merge rule, the one predicate
+	 * for it ({@link MixinFit#withSelfAddedMethods} asks it too). {@code MixinPreProcessorStandard.attachMethods} takes an
+	 * injector or a {@code @Surrogate} as a handler (renamed), an {@code @Accessor}/{@code @Invoker} as a generated
+	 * method, a {@code @Shadow} as a reference, and an {@code @Overwrite} as the replacement of a method the target must
+	 * already have; every other concrete method is merged by {@code MixinApplicatorStandard.mergeMethod} when the target
+	 * has no method of that name and descriptor -- {@code @Unique}, {@code @Intrinsic} or with no annotation at all, which
+	 * only decide what happens when it has one. Not a constructor or initializer, nor synthetic or a bridge (a lambda is
+	 * renamed when it is merged), nor abstract.
+	 */
+	static boolean mergesMethod(MethodNode m) {
+		if (m.name.startsWith("<") || (m.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_SYNTHETIC | Opcodes.ACC_BRIDGE)) != 0) return false;
+		if (MixinFit.injectorOf(m) != null) return false;
+		for (List<AnnotationNode> table : java.util.Arrays.asList(m.visibleAnnotations, m.invisibleAnnotations)) {
+			if (table == null) continue;
+			for (AnnotationNode a : table) {
+				// Every injector Mixin or MixinExtras registers, @Surrogate included, lives in one of these two packages.
+				if (a.desc.startsWith("Lorg/spongepowered/asm/mixin/injection/")
+						|| a.desc.startsWith("Lcom/llamalad7/mixinextras/injector/")) return false;
+				if (a.desc.equals(SHADOW_DESC) || a.desc.equals(OVERWRITE_DESC) || a.desc.equals(ACCESSOR_DESC)
+						|| a.desc.equals(INVOKER_DESC)) return false;
+			}
+		}
+		return true;
 	}
 
 	private static boolean has(List<AnnotationNode> visible, List<AnnotationNode> invisible, String desc) {

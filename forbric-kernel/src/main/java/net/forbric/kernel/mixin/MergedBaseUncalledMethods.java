@@ -299,8 +299,9 @@ public final class MergedBaseUncalledMethods {
 	 *   <li>an override's super call of itself runs only when the override runs — it is no call; a call of the override
 	 *       would be one, by the same name and descriptor;</li>
 	 *   <li>a call names its owner, and a mixin's call of its own class is made in each class it targets;</li>
-	 *   <li>an {@code @Invoker} binds the method of its name (its value, or its own name less {@code call}/{@code invoke})
-	 *       and descriptor in the classes its {@code @Mixin} targets, and no other class's.</li>
+	 *   <li>an {@code @Invoker} binds the method of its name (its value, or its own name less {@code call}/{@code invoke},
+	 *       inflected as Mixin inflects it; one matching only ignoring case when none matches exactly) and descriptor in
+	 *       the classes its {@code @Mixin} targets, and no other class's.</li>
 	 * </ul>
 	 */
 	static void noteGuest(byte[] classBytes) {
@@ -401,9 +402,28 @@ public final class MergedBaseUncalledMethods {
 			if (invoker == null) continue;
 			String name = MixinFit.asString(MixinFit.value(invoker, "value"));
 			if (name == null || name.isEmpty()) name = MixinFit.derived(m.name, "invoke", "call");
-			if (name == null || !wanted.contains(name + m.desc)) continue;
-			for (String target : targets) GUEST_INVOKED.add(target + "#" + name + m.desc);
+			if (name == null) continue;
+			for (String key : invokedKeys(wanted, name, m.desc)) {
+				for (String target : targets) GUEST_INVOKED.add(target + "#" + key);
+			}
 		}
+	}
+
+	/**
+	 * The rows an invoker of {@code name} and {@code desc} binds: the one of that exact name, else -- as Mixin binds an
+	 * invoker whose name matches only ignoring case ({@code callX} inflects to {@code X} and binds {@code x}) -- each row of
+	 * that descriptor whose name does. Rows are not kept per class, so where Mixin would find several and bind none this
+	 * counts each as called: toward running, which only keeps an injector from reading as bound where nothing runs.
+	 */
+	private static List<String> invokedKeys(Set<String> wanted, String name, String desc) {
+		if (wanted.contains(name + desc)) return List.of(name + desc);
+		List<String> keys = new ArrayList<>();
+		for (String key : wanted) {
+			if (key.length() == name.length() + desc.length() && key.endsWith(desc) && key.regionMatches(true, 0, name, 0, name.length())) {
+				keys.add(key);
+			}
+		}
+		return keys;
 	}
 
 	/** Whether an installed mod references {@code nameAndDesc}; test and census seam. */

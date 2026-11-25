@@ -651,4 +651,209 @@ class MixinFitTest {
 
 		assertEquals(java.util.Set.of("page()I", "count()I"), MixinFit.implementerSupplies(MixinFit.parse(cw.toByteArray())));
 	}
+
+	// -----------------------------------------------------------------------------------------------------------------
+	// Member names as Mixin reads them: a @Shadow method's prefix (MixinPreProcessorStandard.prepareShadow strips it,
+	// "shadow$" unless the annotation says otherwise) and a @Shadow/@Overwrite's aliases (MixinTargetContext tries each);
+	// an implicit @Accessor/@Invoker's name (AccessorInfo.AccessorName: an all-capitals name keeps its case, a "_$md"
+	// suffix is dropped) and its binding (an exact name first, else the one member of that descriptor whose name matches
+	// ignoring case).
+	// -----------------------------------------------------------------------------------------------------------------
+
+	private static final String MEMBERS_TARGET = "test/MemberTarget";
+
+	/** A class with the given fields ({@code name:desc}, static when the name is all capitals) and methods ({@code name+desc}). */
+	private static byte[] declaring(List<String> fields, List<String> methods) {
+		org.objectweb.asm.tree.ClassNode n = new org.objectweb.asm.tree.ClassNode();
+		n.version = org.objectweb.asm.Opcodes.V21;
+		n.access = org.objectweb.asm.Opcodes.ACC_PUBLIC;
+		n.name = MEMBERS_TARGET;
+		n.superName = "java/lang/Object";
+		for (String field : fields) {
+			String name = field.substring(0, field.indexOf(':'));
+			int access = org.objectweb.asm.Opcodes.ACC_PUBLIC
+					| (name.equals(name.toUpperCase(java.util.Locale.ROOT)) ? org.objectweb.asm.Opcodes.ACC_STATIC : 0);
+			n.fields.add(new org.objectweb.asm.tree.FieldNode(access, name, field.substring(field.indexOf(':') + 1), null, null));
+		}
+		for (String method : methods) {
+			org.objectweb.asm.tree.MethodNode m = new org.objectweb.asm.tree.MethodNode(org.objectweb.asm.Opcodes.ACC_PUBLIC,
+					method.substring(0, method.indexOf('(')), method.substring(method.indexOf('(')), null, null);
+			m.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.ACONST_NULL));
+			m.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.ATHROW));
+			n.methods.add(m);
+		}
+		org.objectweb.asm.ClassWriter w = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+		n.accept(w);
+		return w.toByteArray();
+	}
+
+	/** An (abstract, or interface when {@code itf}) mixin on {@link #MEMBERS_TARGET} with the given members. */
+	private static org.objectweb.asm.tree.ClassNode memberMixin(boolean itf) {
+		org.objectweb.asm.tree.ClassNode n = new org.objectweb.asm.tree.ClassNode();
+		n.version = org.objectweb.asm.Opcodes.V21;
+		n.access = org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_ABSTRACT
+				| (itf ? org.objectweb.asm.Opcodes.ACC_INTERFACE : 0);
+		n.name = "test/MemberMixin";
+		n.superName = "java/lang/Object";
+		org.objectweb.asm.tree.AnnotationNode mixin = new org.objectweb.asm.tree.AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		mixin.values = new java.util.ArrayList<>(List.of("targets", List.of(MEMBERS_TARGET)));
+		n.invisibleAnnotations = new java.util.ArrayList<>(List.of(mixin));
+		return n;
+	}
+
+	/** {@code annotation} with {@code values} (alternating key, value). */
+	private static org.objectweb.asm.tree.AnnotationNode annotated(String annotation, Object... values) {
+		org.objectweb.asm.tree.AnnotationNode a = new org.objectweb.asm.tree.AnnotationNode(annotation);
+		if (values.length > 0) a.values = new java.util.ArrayList<>(List.of(values));
+		return a;
+	}
+
+	private static org.objectweb.asm.tree.MethodNode abstractMember(String name, String desc, org.objectweb.asm.tree.AnnotationNode a) {
+		org.objectweb.asm.tree.MethodNode m = new org.objectweb.asm.tree.MethodNode(
+				org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_ABSTRACT, name, desc, null, null);
+		m.visibleAnnotations = new java.util.ArrayList<>(List.of(a));
+		return m;
+	}
+
+	private static org.objectweb.asm.tree.FieldNode shadowField(String name, String desc, org.objectweb.asm.tree.AnnotationNode a) {
+		org.objectweb.asm.tree.FieldNode f = new org.objectweb.asm.tree.FieldNode(org.objectweb.asm.Opcodes.ACC_PRIVATE, name, desc, null, null);
+		f.visibleAnnotations = new java.util.ArrayList<>(List.of(a));
+		return f;
+	}
+
+	private static MixinFit.Result judgeMembers(org.objectweb.asm.tree.ClassNode mixin, byte[] target) {
+		org.objectweb.asm.ClassWriter w = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+		mixin.accept(w);
+		return MixinFit.evaluate(w.toByteArray(), name -> (MEMBERS_TARGET + ".class").equals(name) ? target : null);
+	}
+
+	private static final String SHADOW = "Lorg/spongepowered/asm/mixin/Shadow;";
+
+	@Test
+	void aShadowMethodResolvesByTheNameMixinStripsItsPrefixTo() {
+		byte[] target = declaring(List.of(), List.of("getRawMessage()Ljava/lang/String;", "bar()V"));
+		// adventure-platform's CommandSyntaxExceptionMixin: `@Shadow abstract Message shadow$getRawMessage()`.
+		org.objectweb.asm.tree.ClassNode byDefault = memberMixin(false);
+		byDefault.methods.add(abstractMember("shadow$getRawMessage", "()Ljava/lang/String;", annotated(SHADOW)));
+		MixinFit.Result r = judgeMembers(byDefault, target);
+		assertEquals(MixinFit.Verdict.FIT, r.verdict(), r.reason());
+
+		org.objectweb.asm.tree.ClassNode ownPrefix = memberMixin(false);
+		ownPrefix.methods.add(abstractMember("foo$bar", "()V", annotated(SHADOW, "prefix", "foo$")));
+		assertEquals(MixinFit.Verdict.FIT, judgeMembers(ownPrefix, target).verdict());
+
+		// Stripped, the name must still be there: a missing member stays a miss, named as Mixin looks for it.
+		org.objectweb.asm.tree.ClassNode missing = memberMixin(false);
+		missing.methods.add(abstractMember("shadow$getMissing", "()V", annotated(SHADOW)));
+		MixinFit.Result miss = judgeMembers(missing, target);
+		assertEquals(MixinFit.Verdict.UNFIT, miss.verdict());
+		assertTrue(miss.reason().contains("getMissing()V") && !miss.reason().contains("shadow$"), miss.reason());
+		// Another prefix than the one declared is the name itself.
+		org.objectweb.asm.tree.ClassNode otherPrefix = memberMixin(false);
+		otherPrefix.methods.add(abstractMember("shadow$bar", "()V", annotated(SHADOW, "prefix", "foo$")));
+		assertEquals(MixinFit.Verdict.UNFIT, judgeMembers(otherPrefix, target).verdict());
+	}
+
+	@Test
+	void aShadowOrOverwriteResolvesByAnyOfItsAliases() {
+		byte[] target = declaring(List.of("y:I"), List.of("b()V"));
+		org.objectweb.asm.tree.ClassNode method = memberMixin(false);
+		method.methods.add(abstractMember("a", "()V", annotated(SHADOW, "aliases", List.of("z", "b"))));
+		assertEquals(MixinFit.Verdict.FIT, judgeMembers(method, target).verdict());
+
+		org.objectweb.asm.tree.ClassNode field = memberMixin(false);
+		field.fields.add(shadowField("x", "I", annotated(SHADOW, "aliases", List.of("y"))));
+		assertEquals(MixinFit.Verdict.FIT, judgeMembers(field, target).verdict());
+
+		org.objectweb.asm.tree.ClassNode overwrite = memberMixin(false);
+		org.objectweb.asm.tree.MethodNode body = new org.objectweb.asm.tree.MethodNode(org.objectweb.asm.Opcodes.ACC_PUBLIC, "a", "()V", null, null);
+		body.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.RETURN));
+		body.visibleAnnotations = new java.util.ArrayList<>(List.of(annotated("Lorg/spongepowered/asm/mixin/Overwrite;", "aliases", List.of("b"))));
+		overwrite.methods.add(body);
+		assertEquals(MixinFit.Verdict.FIT, judgeMembers(overwrite, target).verdict());
+
+		// A field is never stripped: Mixin rejects a @Shadow field that carries the prefix.
+		org.objectweb.asm.tree.ClassNode prefixedField = memberMixin(false);
+		prefixedField.fields.add(shadowField("shadow$y", "I", annotated(SHADOW)));
+		assertEquals(MixinFit.Verdict.UNFIT, judgeMembers(prefixedField, target).verdict());
+	}
+
+	@Test
+	void anAliasedShadowFieldIsJudgedOrphanedByTheFieldItBinds() {
+		// `y` is private, declared and never assigned: the shadow binds it by its alias, and that is the hazard.
+		org.objectweb.asm.tree.ClassNode t = new org.objectweb.asm.tree.ClassNode();
+		t.version = org.objectweb.asm.Opcodes.V21;
+		t.access = org.objectweb.asm.Opcodes.ACC_PUBLIC;
+		t.name = MEMBERS_TARGET;
+		t.superName = "java/lang/Object";
+		t.fields.add(new org.objectweb.asm.tree.FieldNode(org.objectweb.asm.Opcodes.ACC_PRIVATE, "y", "Ljava/lang/Object;", null, null));
+		org.objectweb.asm.ClassWriter w = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+		t.accept(w);
+		byte[] target = w.toByteArray();
+
+		org.objectweb.asm.tree.ClassNode direct = memberMixin(false);
+		direct.fields.add(shadowField("y", "Ljava/lang/Object;", annotated(SHADOW)));
+		assertEquals(MixinFit.Verdict.HAZARD, judgeMembers(direct, target).verdict());
+		org.objectweb.asm.tree.ClassNode aliased = memberMixin(false);
+		aliased.fields.add(shadowField("x", "Ljava/lang/Object;", annotated(SHADOW, "aliases", List.of("y"))));
+		MixinFit.Result r = judgeMembers(aliased, target);
+		assertEquals(MixinFit.Verdict.HAZARD, r.verdict(), r.reason());
+	}
+
+	@Test
+	void anImplicitAccessorNameFollowsMixinsInflection() {
+		assertEquals("DATA_ITEM", MixinFit.derived("getDATA_ITEM", "get", "is"));
+		assertEquals("ALL_BLOCKS", MixinFit.derived("setALL_BLOCKS", "set"));
+		assertEquals("foo", MixinFit.derived("getFoo", "get"));
+		assertEquals("fooBar", MixinFit.derived("isFooBar", "get", "is"));
+		assertEquals("X", MixinFit.derived("isX", "is"), "a one-letter name is all capitals");
+		assertEquals("FOO", MixinFit.derived("getFOO_$md$1a2b$0", "get"), "the _$md suffix is not part of the name");
+		assertEquals("foo", MixinFit.derived("invokeFoo_$md$1a2b$0", "invoke", "call"));
+		assertEquals("URL", MixinFit.derived("callURL", "invoke", "call"));
+		assertNull(MixinFit.derived("getfoo", "get"), "no capital after the prefix: not an accessor name");
+		assertNull(MixinFit.derived("setFoo", "get", "is"), "a prefix the caller did not ask for");
+	}
+
+	@Test
+	void anImplicitAccessorBindsAsMixinBindsIt() {
+		String list = "Ljava/util/List;";
+		// fabric-registry-sync's DebugLevelSourceAccessor: setALL_BLOCKS on the static ALL_BLOCKS.
+		org.objectweb.asm.tree.ClassNode setter = memberMixin(true);
+		setter.methods.add(abstractMember("setALL_BLOCKS", "(" + list + ")V", annotated("Lorg/spongepowered/asm/mixin/gen/Accessor;")));
+		MixinFit.Result r = judgeMembers(setter, declaring(List.of("ALL_BLOCKS:" + list), List.of()));
+		assertEquals(MixinFit.Verdict.FIT, r.verdict(), r.reason());
+
+		// getX inflects to X, and binds x, the one field of that descriptor whose name matches ignoring case.
+		org.objectweb.asm.tree.ClassNode getX = memberMixin(true);
+		getX.methods.add(abstractMember("getX", "()D", annotated("Lorg/spongepowered/asm/mixin/gen/Accessor;")));
+		assertEquals(MixinFit.Verdict.FIT, judgeMembers(getX, declaring(List.of("x:D"), List.of())).verdict());
+		// An exact name wins over the others.
+		assertEquals(MixinFit.Verdict.FIT, judgeMembers(getX, declaring(List.of("x:D", "X:D"), List.of())).verdict());
+		// Only fields of the accessor's descriptor are candidates.
+		assertEquals(MixinFit.Verdict.UNFIT, judgeMembers(getX, declaring(List.of("x:I"), List.of())).verdict());
+		// Two candidates and no exact name: Mixin's "Multiple candidates", a miss.
+		org.objectweb.asm.tree.ClassNode getAB = memberMixin(true);
+		getAB.methods.add(abstractMember("getAB", "()I", annotated("Lorg/spongepowered/asm/mixin/gen/Accessor;")));
+		assertEquals(MixinFit.Verdict.UNFIT, judgeMembers(getAB, declaring(List.of("aB:I", "Ab:I"), List.of())).verdict());
+
+		org.objectweb.asm.tree.ClassNode invoker = memberMixin(true);
+		invoker.methods.add(abstractMember("callFOO", "()V", annotated("Lorg/spongepowered/asm/mixin/gen/Invoker;")));
+		invoker.methods.add(abstractMember("invokeBar_$md$00$1", "()V", annotated("Lorg/spongepowered/asm/mixin/gen/Invoker;")));
+		MixinFit.Result invoked = judgeMembers(invoker, declaring(List.of(), List.of("FOO()V", "bar()V")));
+		assertEquals(MixinFit.Verdict.FIT, invoked.verdict(), invoked.reason());
+	}
+
+	@Test
+	void anAllCapitalsAccessorBesideAnInjectorDoesNotMakeTheMixinPartial() {
+		org.objectweb.asm.tree.ClassNode mixin = memberMixin(false);
+		mixin.methods.add(abstractMember("getDATA_ITEM", "()Ljava/lang/Object;", annotated("Lorg/spongepowered/asm/mixin/gen/Accessor;")));
+		org.objectweb.asm.tree.MethodNode handler = new org.objectweb.asm.tree.MethodNode(org.objectweb.asm.Opcodes.ACC_PRIVATE, "onRun",
+				"(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", null, null);
+		handler.visibleAnnotations = new java.util.ArrayList<>(List.of(annotated("Lorg/spongepowered/asm/mixin/injection/Inject;",
+				"method", List.of("run"), "at", List.of(annotated("Lorg/spongepowered/asm/mixin/injection/At;", "value", "HEAD")))));
+		handler.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.RETURN));
+		mixin.methods.add(handler);
+		MixinFit.Result r = judgeMembers(mixin, declaring(List.of("DATA_ITEM:Ljava/lang/Object;"), List.of("run()V")));
+		assertEquals(MixinFit.Verdict.FIT, r.verdict(), r.reason());
+	}
 }

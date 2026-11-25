@@ -157,6 +157,10 @@ class MergedBaseGuestScanTest {
 		assertNotNull(neverRuns(mode, Ecosystem.FABRIC), "another descriptor is another method");
 
 		// Control: invokers of the rows' own classes, by derived name and by value.
+		MergedBaseUncalledMethods.noteGuest(invoker(GAME_MODE, "callSHOULDRENDERFACE", REMOVE, null));
+		assertNull(neverRuns(mode, Ecosystem.FABRIC), "an all-capitals name keeps its case and binds ignoring it, as Mixin binds it");
+		MergedBaseUncalledMethods.forgetGuests();
+		assertNotNull(neverRuns(mode, Ecosystem.FABRIC), "forgotten");
 		MergedBaseUncalledMethods.noteGuest(invoker(GAME_MODE, "callShouldRenderFace", REMOVE, null));
 		MergedBaseUncalledMethods.noteGuest(invoker(LOADER, "quillmere$hurt", LOAD, "hurtEntities"));
 		assertNull(neverRuns(mode, Ecosystem.FABRIC), "an invoker of its own class calls it");
