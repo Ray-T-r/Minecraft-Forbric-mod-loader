@@ -1,0 +1,1 @@
+{"required": true, "package": "fixture.stubrebindwrap.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["TeleportWrapMixin", "SideFacesWrapMixin"], "injectors": {"defaultRequire": 1}}
