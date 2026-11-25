@@ -34,4 +34,26 @@ public final class PlatformIds {
 	public static boolean provides(String id) {
 		return id != null && IDS.contains(id.toLowerCase(Locale.ROOT));
 	}
+
+	/**
+	 * The platform ids that are a RUNNING mod in this instance, for a question that asks whether a mod is present
+	 * rather than whether a requirement is met: NeoForge's own {@code LoadingModList} holds {@code minecraft} and
+	 * {@code neoforge} as mod files, and the kernel runs {@code fabricloader}, {@code java} and {@code mixinextras} for
+	 * every family.
+	 *
+	 * <p>Not {@code forge}: it is in {@link #provides} only so that a requirement on it reads as met (D26). MinecraftForge
+	 * is not loaded, so whatever is switched on by its presence targets MinecraftForge's classes. Not {@code fml}
+	 * either: neither loader lists FML itself as a mod file.
+	 */
+	private static final Set<String> PRESENT_AS_MOD = Set.of("minecraft", "neoforge", "fabricloader", "java", "mixinextras");
+
+	/**
+	 * Whether {@code id} (any case) is one of the platform's own mods, present in every instance: what a native
+	 * {@code LoadingModList.getModFileById} answers for {@code minecraft} and {@code neoforge}, and what the kernel
+	 * supplies besides. Asked where "is this mod here" must not answer no for the platform itself, which no mod list the
+	 * kernel publishes carries.
+	 */
+	public static boolean presentAsMod(String id) {
+		return id != null && PRESENT_AS_MOD.contains(id.toLowerCase(Locale.ROOT));
+	}
 }
