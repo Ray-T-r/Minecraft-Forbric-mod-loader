@@ -1,0 +1,1 @@
+{"required": true, "package": "fixture.invertedtail.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["VideoModeMixin"], "injectors": {"defaultRequire": 1}}

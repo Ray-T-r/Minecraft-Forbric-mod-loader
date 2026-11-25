@@ -45,6 +45,11 @@ class VanillaEarlyReturnsTest {
 		public static void left(int ordinal) {
 			HITS.add("RETURN " + ordinal);
 		}
+
+		/** What a TAIL handler's {@code @Local int} read. */
+		public static void local(int value) {
+			HITS.add("LOCAL " + value);
+		}
 	}
 
 	/** A value a method returns from several returns, the way {@code getArmPose} returns {@code ArmPose}. */
@@ -170,6 +175,48 @@ class VanillaEarlyReturnsTest {
 			if (s.length() + 1 > 3) return false;
 			return true;
 		}
+
+		/** {@code Hud.getVehicleMaxHearts}' shape: a guard returns early, the body computes a local and returns it last. */
+		public static int inverted(Object x, List<String> log) {
+			if (x == null || x.equals("skip")) return 0;
+			log.add("body");
+			int hearts = x.hashCode() % 7 + 1;
+			if (hearts > 5) hearts = 5;
+			return hearts;
+		}
+
+		/** The same, {@code void}: {@code LivingEntity.doHurtEquipment}'s {@code if (damage <= 0) return;}. */
+		public static void invertedVoid(int k, List<String> log) {
+			if (k <= 0) return;
+			log.add("body " + k);
+		}
+
+		/** A guard, then the body with an early return of its own, then the rest of the body. */
+		public static void invertedTwice(Object x, int k, List<String> log) {
+			if (x == null) return;
+			log.add("body");
+			if (k == 1) return;
+			log.add("more");
+		}
+
+		/**
+		 * {@code Mob.burnUndead}'s: the "not empty" branch returns early after a nested test, the "empty" one is the body
+		 * that ends the method.
+		 */
+		public static void lone(boolean alive, boolean empty, boolean damageable, int damage, List<String> log) {
+			if (!alive) return;
+			if (!empty) {
+				if (damageable) {
+					String item = "damage";
+					log.add(item);
+					if (damage >= 3) {
+						log.add("broken " + item);
+					}
+				}
+				return;
+			}
+			log.add("ignite");
+		}
 	}
 
 	@SuppressWarnings("unused")
@@ -277,6 +324,62 @@ class VanillaEarlyReturnsTest {
 		public static boolean fits(String s) {
 			return s.hashCode() + 1 <= 3 ? s.length() + 1 <= 3 : false;
 		}
+
+		/**
+		 * The recompiled {@code getVehicleMaxHearts}, inside out: the body returns from inside the {@code if}, and the
+		 * guard's {@code return 0} is the method's LAST return — TAIL runs only where vanilla returned early.
+		 */
+		public static int inverted(Object x, List<String> log) {
+			if (x != null && !x.equals("skip")) {
+				log.add("body");
+				int hearts = x.hashCode() % 7 + 1;
+				if (hearts > 5) hearts = 5;
+				return hearts;
+			}
+			return 0;
+		}
+
+		/** The recompiled {@code doHurtEquipment}: {@code ifle tail; body; return; tail: return}. */
+		public static void invertedVoid(int k, List<String> log) {
+			if (k > 0) {
+				log.add("body " + k);
+				return;
+			}
+		}
+
+		/**
+		 * Inside out, and the body's own early return folded into the body's return: once that return is the tail again,
+		 * the path vanilla returns early from inside the body still has to leave by a block of its own.
+		 */
+		public static void invertedTwice(Object x, int k, List<String> log) {
+			if (x != null) {
+				log.add("body");
+				if (k != 1) {
+					log.add("more");
+				}
+				return;
+			}
+		}
+
+		/**
+		 * The recompiled {@code burnUndead}: the nested test's false jumps to a {@code goto} alone in its block, which the
+		 * "broken" call falls into — a {@code goto} whose own block has no instruction to key it by.
+		 */
+		public static void lone(boolean alive, boolean empty, boolean damageable, int damage, List<String> log) {
+			if (alive) {
+				if (!empty) {
+					if (damageable) {
+						String item = "damage";
+						log.add(item);
+						if (damage >= 3) {
+							log.add("broken " + item);
+						}
+					}
+				} else {
+					log.add("ignite");
+				}
+			}
+		}
 	}
 
 	private static final String FOLDED = Type(Folded.class);
@@ -287,7 +390,7 @@ class VanillaEarlyReturnsTest {
 		Class<?> folded = define(probed(read(Folded.class)), Folded.class.getName());
 		ClassNode repairedNode = read(Folded.class);
 		int split = VanillaEarlyReturns.restore(repairedNode, rows());
-		assertEquals(15, split, "every fixture method is split");
+		assertEquals(19, split, "every fixture method is split");
 		Class<?> repaired = define(probed(repairedNode), Folded.class.getName());
 
 		List<String> differences = new ArrayList<>();
@@ -304,7 +407,12 @@ class VanillaEarlyReturnsTest {
 				&& differences.contains("inTry(null)") && differences.contains("twoEarly(2)") && differences.contains("mixed(2)")
 				&& !differences.contains("mixed(1)") && differences.contains("armPose(false, false, true)")
 				&& differences.contains("handPose(5, false, true)") && differences.contains("eitherPose(true, false)")
-				&& differences.contains("same(y, x)") && differences.contains("allowed(true, false, false, false)"),
+				&& differences.contains("same(y, x)") && differences.contains("allowed(true, false, false, false)")
+				&& differences.contains("inverted(null)") && differences.contains("inverted(x)")
+				&& differences.contains("invertedVoid(0)") && differences.contains("invertedVoid(3)")
+				&& differences.contains("invertedTwice(null, 2)") && differences.contains("invertedTwice(x, 1)")
+				&& differences.contains("invertedTwice(x, 2)")
+				&& differences.contains("lone(true, false, true, 5)"),
 				"folded differs on " + differences);
 	}
 
@@ -486,6 +594,109 @@ class VanillaEarlyReturnsTest {
 		}
 	}
 
+	@Test
+	void anInvertedBodyGetsItsReturnBackAsTheTail() throws Exception {
+		// Hud.getVehicleMaxHearts on NeoForge's base: the recompiler put the body inside the if, so the guard's return 0 is the
+		// LAST return. Every edge into it is one vanilla sends to its early return, and no split can move them all; the body's
+		// own return carries the edge vanilla sends to its tail. That return becomes the tail again.
+		ClassNode node = read(Folded.class);
+		VanillaEarlyReturns.restore(node, rows());
+		Class<?> vanilla = define(probed(read(Vanilla.class)), Vanilla.class.getName());
+		Class<?> folded = define(probed(read(Folded.class)), Folded.class.getName());
+		Class<?> repaired = define(probed(node), Folded.class.getName());
+		assertEquals("0 [] [TAIL, RETURN 1]", run(folded, new Object[] {"inverted", null}), "the bug: TAIL runs where vanilla returned early");
+		assertEquals("2 [body] [RETURN 0]", run(folded, new Object[] {"inverted", "x"}), "the bug: TAIL never runs after the body");
+		assertEquals("0 [] [RETURN 0]", run(repaired, new Object[] {"inverted", null}));
+		assertEquals("2 [body] [TAIL, RETURN 1]", run(repaired, new Object[] {"inverted", "x"}));
+		assertEquals("null [] [RETURN 0]", run(repaired, new Object[] {"invertedVoid", 0}));
+		assertEquals("null [body 3] [TAIL, RETURN 1]", run(repaired, new Object[] {"invertedVoid", 3}));
+		for (Object x : new Object[] {null, "skip", "x", "abc"}) {
+			assertEquals(run(vanilla, new Object[] {"inverted", x}), run(repaired, new Object[] {"inverted", x}), "inverted(" + x + ")");
+		}
+		for (int k : new int[] {-1, 0, 3}) {
+			assertEquals(run(vanilla, new Object[] {"invertedVoid", k}), run(repaired, new Object[] {"invertedVoid", k}), "invertedVoid(" + k + ")");
+		}
+		assertEquals(2, VanillaEarlyReturns.returns(method(node, "inverted")).size(), "vanilla's two returns, in vanilla's order");
+		assertEquals(new VanillaEarlyReturns.Split(1, 0, 0), VanillaEarlyReturns.splitOf(FOLDED, "inverted", method(node, "inverted").desc),
+				"the guard's return is the one before the tail; the tail moved from the folded body's return 0");
+		// The body's own early return was folded into the body's return as well: once that return is the tail, its path
+		// leaves by a block of its own, and the three returns are vanilla's three, in vanilla's order.
+		assertEquals(new VanillaEarlyReturns.Split(1, 1, 0), VanillaEarlyReturns.splitOf(FOLDED, "invertedTwice", method(node, "invertedTwice").desc));
+		assertEquals("null [] [RETURN 0]", run(repaired, new Object[] {"invertedTwice", null, 1}));
+		assertEquals("null [body] [RETURN 1]", run(repaired, new Object[] {"invertedTwice", "x", 1}));
+		assertEquals("null [body, more] [TAIL, RETURN 2]", run(repaired, new Object[] {"invertedTwice", "x", 2}));
+	}
+
+	@Test
+	void theBodysReturnKeepsTheBodysLocalsWhenItBecomesTheTail() throws Exception {
+		// A TAIL handler's @Local reads what is in scope at the last return: on vanilla, the body's hearts. The moved tail
+		// declares exactly what the body's return had, and the local table covers it there.
+		ClassNode node = read(Folded.class);
+		VanillaEarlyReturns.restore(node, rows());
+		MethodNode inverted = method(node, "inverted");
+		AbstractInsnNode tail = VanillaEarlyReturns.lastReturn(inverted);
+		int at = inverted.instructions.indexOf(tail);
+		org.objectweb.asm.tree.LocalVariableNode hearts = inverted.localVariables.stream()
+				.filter(l -> l.name.equals("hearts") && inverted.instructions.indexOf(l.start) < at && at < inverted.instructions.indexOf(l.end))
+				.findFirst().orElse(null);
+		assertNotNull(hearts, "the body's local is in scope at the tail");
+		// Read it there: the JVM's verifier accepts the load only if the tail's frame declares the slot an int.
+		InsnList read = new InsnList();
+		read.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, hearts.index));
+		read.add(new MethodInsnNode(Opcodes.INVOKESTATIC, Type(Probe.class), "local", "(I)V", false));
+		inverted.instructions.insertBefore(tail, read);
+		inverted.maxStack++;
+		Class<?> repaired = define(node, Folded.class.getName());
+		assertEquals("5 [body] [LOCAL 5]", run(repaired, new Object[] {"inverted", "abc"}));
+		assertEquals("0 [] []", run(repaired, new Object[] {"inverted", null}), "the guard's return reads nothing");
+	}
+
+	@Test
+	void aGotoAloneInItsBlockIsKeyedByTheBlockThatFallsIntoIt() throws Exception {
+		// Mob.burnUndead on NeoForge's base: the "broken" call falls into a goto the nested test's false also jumps to, so the
+		// goto's own block is empty. Keyed by that empty block it was "U|", which vanilla never has, and the path vanilla
+		// returns early from after "broken" stayed on the tail. Keyed by the block that falls in, it is vanilla's fall into
+		// its return 1.
+		MethodNode vanillaLone = method(read(Vanilla.class), "lone");
+		AbstractInsnNode early = VanillaEarlyReturns.returns(vanillaLone).get(1);
+		String fallIntoEarly = VanillaEarlyReturns.edges(vanillaLone).stream()
+				.filter(e -> e.kind() == VanillaEarlyReturns.Kind.FALL && e.target() == early).findFirst().orElseThrow().key();
+		VanillaEarlyReturns.Edge loneGoto = VanillaEarlyReturns.edges(method(read(Folded.class), "lone")).stream()
+				.filter(e -> e.kind() == VanillaEarlyReturns.Kind.GOTO).findFirst().orElseThrow();
+		assertEquals(fallIntoEarly, loneGoto.key(), "the goto is keyed as the fall it continues");
+
+		ClassNode node = read(Folded.class);
+		VanillaEarlyReturns.restore(node, rows());
+		Class<?> vanilla = define(probed(read(Vanilla.class)), Vanilla.class.getName());
+		Class<?> repaired = define(probed(node), Folded.class.getName());
+		assertEquals("null [damage, broken damage] [RETURN 1]", run(repaired, new Object[] {"lone", true, false, true, 5}));
+		assertEquals("null [ignite] [TAIL, RETURN 2]", run(repaired, new Object[] {"lone", true, true, false, 1}));
+		for (int bits = 0; bits < 8; bits++) {
+			for (int damage : new int[] {1, 5}) {
+				Object[] call = {"lone", (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, damage};
+				assertEquals(run(vanilla, call), run(repaired, call), describe(call));
+			}
+		}
+	}
+
+	@Test
+	void anInvertedBodyWhoseReturnVanillaDoesNotPlaceStaysAsItIs() {
+		// Without the key vanilla sent to its tail, nothing says which return is the body's: ambiguity loses, and the
+		// method keeps the base's shape (its tail on the guard's path, as today).
+		ClassNode node = read(Folded.class);
+		Map<String, Map<String, List<String>>> rows = rows();
+		String inverted = "inverted" + method(node, "inverted").desc;
+		Map<String, List<String>> noTail = new HashMap<>();
+		rows.get(inverted).forEach((key, labels) -> {
+			if (!labels.contains(VanillaEarlyReturns.TAIL)) noTail.put(key, labels);
+		});
+		rows.put(inverted, noTail);
+		VanillaEarlyReturns.restore(node, rows);
+		assertEquals(2, VanillaEarlyReturns.returns(method(node, "inverted")).size());
+		AbstractInsnNode tail = VanillaEarlyReturns.lastReturn(method(node, "inverted"));
+		assertEquals(Opcodes.ICONST_0, tail.getPrevious().getOpcode(), "the guard's return 0 is still the last");
+	}
+
 	// --- fixtures ---
 
 	/** The rows the census would write for the fixtures: every vanilla method's labels, keyed by the folded method. */
@@ -539,6 +750,12 @@ class VanillaEarlyReturnsTest {
 		for (int bits = 0; bits < 16; bits++) {
 			calls.add(new Object[] {"allowed", (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0});
 		}
+		for (Object x : new Object[] {null, "skip", "x", "abc"}) calls.add(new Object[] {"inverted", x});
+		for (int k : new int[] {-1, 0, 3}) calls.add(new Object[] {"invertedVoid", k});
+		for (Object x : new Object[] {null, "x"}) for (int k : new int[] {1, 2}) calls.add(new Object[] {"invertedTwice", x, k});
+		for (int bits = 0; bits < 8; bits++) {
+			for (int damage : new int[] {1, 5}) calls.add(new Object[] {"lone", (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, damage});
+		}
 		return calls;
 	}
 
@@ -550,6 +767,8 @@ class VanillaEarlyReturnsTest {
 			case "eitherPose", "same" -> call[0] + "(" + call[1] + ", " + call[2] + ")";
 			case "allowed" -> "allowed(" + call[1] + ", " + call[2] + ", " + call[3] + ", " + call[4] + ")";
 			case "fits" -> "fits(" + call[1].toString().length() + " chars, hash " + call[1].hashCode() + ")";
+			case "lone" -> "lone(" + call[1] + ", " + call[2] + ", " + call[3] + ", " + call[4] + ")";
+			case "invertedTwice" -> "invertedTwice(" + call[1] + ", " + call[2] + ")";
 			default -> call[0] + "(" + call[1] + ")";
 		};
 	}
@@ -577,6 +796,9 @@ class VanillaEarlyReturnsTest {
 				case "eitherPose", "same" -> invoke(cls, (String) call[0], call[1], call[2]);
 				case "allowed" -> invoke(cls, "allowed", call[1], call[2], call[3], call[4]);
 				case "fits" -> invoke(cls, "fits", call[1]);
+				case "inverted", "invertedVoid" -> invoke(cls, (String) call[0], call[1], log);
+				case "lone" -> invoke(cls, "lone", call[1], call[2], call[3], call[4], log);
+				case "invertedTwice" -> invoke(cls, "invertedTwice", call[1], call[2], log);
 				default -> throw new AssertionError(call[0]);
 			};
 		} catch (InvocationTargetException thrown) {

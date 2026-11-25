@@ -40,6 +40,12 @@ import net.forbric.kernel.util.ForbricLog;
  * becomes exactly those returns: a plain {@code RETURN} when nothing returned before them, else one {@code RETURN} per
  * ordinal. Fabric mods keep TAIL as it is: vanilla's meaning is the one they were compiled against.
  *
+ * <p>Where the recompiler had turned the body inside out, the folded body's tail was a guard's return and its body
+ * returned inline; {@link VanillaEarlyReturns} made the body's return the last again ({@link VanillaEarlyReturns.Split#migrated}).
+ * Such a mod's TAIL there ran only on the guard's path: it becomes {@code RETURN} at the guard's return (one ordinal, so a
+ * single {@code @At} carries it), and each {@code RETURN} ordinal names the return it named on the folded body
+ * ({@link VanillaEarlyReturns.Split#returnsFor}).
+ *
  * <p>Stands down — leaving the vanilla meaning, and saying so — when the injector's {@code at} is a single
  * annotation that cannot carry several ordinals, when the methods one injector selects were split differently (or one
  * of them not at all: the rewrite would land on its returns too), or when ordinals counted on a method named by name
@@ -90,7 +96,7 @@ public final class MixinNativeTail {
 						+ "TAIL keeps vanilla's meaning there", where);
 				continue;
 			}
-			if (sibling && split.inlineReturns() > 0) {
+			if (sibling && (split.inlineReturns() > 0 || split.migrated())) {
 				// Return ordinals counted on the method Mixin binds now would name nothing in its namesake, and an
 				// @Overwrite elsewhere can make Mixin bind the namesake instead. A plain RETURN is safe on either.
 				ForbricLog.warn("[Forbric/EarlyReturns] %s names its method by name alone, and the class has another of that "
@@ -112,22 +118,27 @@ public final class MixinNativeTail {
 		boolean many = at instanceof List<?>;
 		List<Object> out = new ArrayList<>();
 		boolean changed = false;
+		int returns = split.inlineReturns() + split.blocks() + 1;
 		for (AnnotationNode node : ats) {
 			String value = MixinFit.asString(MixinFit.value(node, "value"));
 			Object ordinal = MixinFit.value(node, "ordinal");
-			boolean oldTail = "TAIL".equals(value) || ("RETURN".equals(value) && Integer.valueOf(split.inlineReturns()).equals(ordinal));
-			if (!oldTail) {
+			// The returns of the restored body this point stood for on the folded one.
+			List<Integer> now;
+			if ("TAIL".equals(value)) now = split.tailReturns();
+			else if ("RETURN".equals(value) && ordinal instanceof Integer folded) now = split.returnsFor(folded);
+			else now = List.of();
+			if (now.isEmpty() || ("RETURN".equals(value) && now.equals(List.of(ordinal)))) {
 				out.add(node);
 				continue;
 			}
-			if (split.inlineReturns() == 0) {
-				// Nothing returns before the blocks: every return IS one the old tail stood for.
+			if (now.size() == returns) {
+				// Every return of the restored body IS one this point stood for.
 				AnnotationNode all = copy(node);
 				MixinPlayerWorldCallbackAdapter.set(all, "value", "RETURN");
 				MixinPlayerWorldCallbackAdapter.remove(all, "ordinal");
 				out.add(all);
-			} else if (many) {
-				for (int k = split.inlineReturns(); k <= split.inlineReturns() + split.blocks(); k++) {
+			} else if (now.size() == 1 || many) {
+				for (int k : now) {
 					AnnotationNode one = copy(node);
 					MixinPlayerWorldCallbackAdapter.set(one, "value", "RETURN");
 					MixinPlayerWorldCallbackAdapter.set(one, "ordinal", k);
@@ -135,7 +146,7 @@ public final class MixinNativeTail {
 				}
 			} else {
 				ForbricLog.warn("[Forbric/EarlyReturns] %s: a single @At cannot name the %d returns its TAIL ran at before "
-						+ "vanilla's early returns were restored; it keeps vanilla's meaning", where, split.blocks() + 1);
+						+ "vanilla's early returns were restored; it keeps vanilla's meaning", where, now.size());
 				out.add(node);
 				continue;
 			}
@@ -147,8 +158,14 @@ public final class MixinNativeTail {
 		} else {
 			MixinPlayerWorldCallbackAdapter.set(injector, "at", out.get(0));
 		}
-		ForbricLog.info("[Forbric/EarlyReturns] %s: its TAIL still runs at all %d return(s) the folded body sent there — "
-				+ "the paths vanilla returns early from included, as on its own loader", where, split.blocks() + 1);
+		if (split.migrated()) {
+			ForbricLog.info("[Forbric/EarlyReturns] %s: its TAIL still runs at the return the folded body ended with — the "
+					+ "guard's, now an early one — and its return ordinals name the returns they named there, as on its own "
+					+ "loader; the body's return is the last again", where);
+		} else {
+			ForbricLog.info("[Forbric/EarlyReturns] %s: its TAIL still runs at all %d return(s) the folded body sent there — "
+					+ "the paths vanilla returns early from included, as on its own loader", where, split.blocks() + 1);
+		}
 		return true;
 	}
 

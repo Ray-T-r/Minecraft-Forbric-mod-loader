@@ -135,6 +135,68 @@ class MixinNativeTailTest {
 	}
 
 	@Test
+	void aNeoForgeTailOnAnInvertedBodyStaysOnTheGuardsReturn() {
+		// inverted's folded body ended with the guard's return 0: that was its TAIL, on NeoForge too. Once the body's own
+		// return is the tail again, the guard's return is the first, and a NeoForge TAIL names it there.
+		ClassNode mixin = mixin("test/NeoInverted", Ecosystem.NEOFORGE, "inverted", List.of(at("TAIL", null)));
+		assertEquals(1, MixinNativeTail.adapt(mixin, repairedTargets()));
+		List<AnnotationNode> ats = MixinFit.atNodes(MixinFit.injectorOf(mixin.methods.get(0)));
+		assertEquals(1, ats.size());
+		assertEquals("RETURN", MixinFit.value(ats.get(0), "value"));
+		assertEquals(0, MixinFit.value(ats.get(0), "ordinal"), "the guard's return, now return 0 — never the body's");
+	}
+
+	@Test
+	void aSingleNeoForgeTailOnAnInvertedBodyNeedsOneOrdinal() {
+		// The guard's return is ONE return: a single @At carries it.
+		ClassNode mixin = mixin("test/NeoInvertedSingle", Ecosystem.NEOFORGE, "invertedVoid", null);
+		AnnotationNode injector = MixinFit.injectorOf(mixin.methods.get(0));
+		MixinPlayerWorldCallbackAdapter.set(injector, "at", at("TAIL", null));
+		assertEquals(1, MixinNativeTail.adapt(mixin, repairedTargets()));
+		AnnotationNode at = (AnnotationNode) MixinFit.value(injector, "at");
+		assertEquals("RETURN", MixinFit.value(at, "value"));
+		assertEquals(0, MixinFit.value(at, "ordinal"));
+	}
+
+	@Test
+	void aNeoForgeReturnOrdinalOnAnInvertedBodyFollowsItsReturn() {
+		// Folded: ordinal 0 was the body's return, ordinal 1 the guard's. Restored, the body's is last and the guard's first.
+		ClassNode mixin = mixin("test/NeoInvertedOrdinals", Ecosystem.NEOFORGE, "inverted", List.of(at("RETURN", 0), at("RETURN", 1)));
+		assertEquals(1, MixinNativeTail.adapt(mixin, repairedTargets()));
+		List<AnnotationNode> ats = MixinFit.atNodes(MixinFit.injectorOf(mixin.methods.get(0)));
+		assertEquals(List.of(1, 0), ats.stream().map(a -> MixinFit.value(a, "ordinal")).toList());
+	}
+
+	@Test
+	void aNeoForgeOrdinalOnABodyReturnThatGaveUpAPathNamesItsBlockAndTheTail() {
+		// invertedTwice, folded: return 0 was the body's — its own early path and its end both left there — and return 1
+		// the guard's. Restored: the guard's is 0, the body's early path has block 1, the body's end is the tail, 2.
+		ClassNode mixin = mixin("test/NeoTwice", Ecosystem.NEOFORGE, "invertedTwice", List.of(at("RETURN", 0), at("TAIL", null)));
+		assertEquals(1, MixinNativeTail.adapt(mixin, repairedTargets()));
+		List<AnnotationNode> ats = MixinFit.atNodes(MixinFit.injectorOf(mixin.methods.get(0)));
+		assertEquals(List.of(1, 2, 0), ats.stream().map(a -> MixinFit.value(a, "ordinal")).toList());
+	}
+
+	@Test
+	void theReturnOrdinalPassLeavesANeoForgeOrdinalOnAMovedTailToThisOne() {
+		// MixinReturnOrdinals runs first and maps a native LAST return to the current last: on NeoForge's folded body the
+		// last was the guard's, which is not the last any more. It stands down there, and this maps the ordinal exactly.
+		ClassNode mixin = mixin("test/NeoTwiceLast", Ecosystem.NEOFORGE, "invertedTwice", List.of(at("RETURN", 1)));
+		java.util.function.Function<String, ClassNode> targets = repairedTargets();
+		assertEquals(0, MixinReturnOrdinals.adapt(mixin, targets, (ecosystem, owner) -> FOLDED.equals(owner) ? read(FOLDED) : null));
+		assertEquals(1, MixinNativeTail.adapt(mixin, targets));
+		assertEquals(List.of(0), MixinFit.atNodes(MixinFit.injectorOf(mixin.methods.get(0))).stream()
+				.map(a -> MixinFit.value(a, "ordinal")).toList(), "the guard's return, as the folded body's last was");
+	}
+
+	@Test
+	void aFabricTailOnAnInvertedBodyKeepsVanillasMeaning() {
+		ClassNode mixin = mixin("test/FabricInverted", Ecosystem.FABRIC, "inverted", List.of(at("TAIL", null)));
+		assertEquals(0, MixinNativeTail.adapt(mixin, repairedTargets()));
+		assertEquals("TAIL", MixinFit.value(MixinFit.atNodes(MixinFit.injectorOf(mixin.methods.get(0))).get(0), "value"));
+	}
+
+	@Test
 	void aMethodThatWasNotSplitIsNotTouched() {
 		ClassNode mixin = mixin("test/NeoUnsplit", Ecosystem.NEOFORGE, "<init>()V", List.of(at("TAIL", null)));
 		assertEquals(0, MixinNativeTail.adapt(mixin, repairedTargets()));

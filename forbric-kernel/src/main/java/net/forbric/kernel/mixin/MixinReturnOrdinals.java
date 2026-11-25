@@ -10,6 +10,7 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import net.forbric.api.Ecosystem;
+import net.forbric.kernel.transform.VanillaEarlyReturns;
 import net.forbric.kernel.util.ForbricLog;
 
 /**
@@ -69,6 +70,11 @@ public final class MixinReturnOrdinals {
 			}
 			MethodNode before = MixinTargetSelectors.one(handler, original), after = MixinTargetSelectors.one(handler, current);
 			if (before == null || after == null || !(before.name + before.desc).equals(after.name + after.desc)) continue;
+			// A NeoForge mod counted the folded body's returns, whose LAST was a guard's where VanillaEarlyReturns made the
+			// body's own return the tail again: "the last is the last" does not hold there, and MixinNativeTail maps each
+			// of its ordinals to the return it named, from the record of that move.
+			VanillaEarlyReturns.Split reshaped = VanillaEarlyReturns.splitOf(current.name, after.name, after.desc);
+			if (ecosystem == Ecosystem.NEOFORGE && reshaped != null && reshaped.migrated()) continue;
 			int[] map = ReturnAlignment.map(original.name, before, current.name, after);
 			List<ReturnAlignment.Exit> exits = ReturnAlignment.exits(current.name, after);
 			if (map == null || exits == null) continue;
