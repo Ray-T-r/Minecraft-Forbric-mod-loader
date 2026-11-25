@@ -12,6 +12,11 @@ import java.util.function.UnaryOperator;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldNode;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
@@ -83,6 +88,34 @@ class BiomeInfoRebaseInjectorExecutionTest {
 					public class ModifiableBiomeInfo {
 						public record BiomeInfo(Biome.ClimateSettings climateSettings, BiomeSpecialEffects effects,
 								Object generationSettings, Object mobSpawnSettings) {
+							/** NeoForge's: copyOf takes the values into builders, and build() makes new records of them. */
+							public static final class Builder {
+								private Biome.ClimateSettings climate;
+								private BiomeSpecialEffects effects;
+								private final Object generation, spawns;
+
+								private Builder(BiomeInfo from) {
+									this.climate = from.climateSettings();
+									this.effects = from.effects();
+									this.generation = from.generationSettings();
+									this.spawns = from.mobSpawnSettings();
+								}
+
+								public static Builder copyOf(BiomeInfo info) {
+									return new Builder(info);
+								}
+
+								void modify(UnaryOperator<BiomeInfo> modifier) {
+									BiomeInfo next = modifier.apply(new BiomeInfo(climate, effects, generation, spawns));
+									this.climate = next.climateSettings();
+									this.effects = next.effects();
+								}
+
+								public BiomeInfo build() {
+									return new BiomeInfo(new Biome.ClimateSettings(climate.temperature(), climate.downfall()),
+											new BiomeSpecialEffects(effects.fogColor()), generation, spawns);
+								}
+							}
 						}
 
 						private final BiomeInfo originalBiomeInfo;
@@ -96,10 +129,13 @@ class BiomeInfoRebaseInjectorExecutionTest {
 							return originalBiomeInfo;
 						}
 
+						/** NeoForge's shape: the original into a builder, every modifier on the builder, one build() into the view. */
 						public boolean applyBiomeModifiers(Holder<Biome> biome, List<UnaryOperator<BiomeInfo>> modifiers, RegistryAccess access) {
-							BiomeInfo info = getOriginalBiomeInfo();
-							for (UnaryOperator<BiomeInfo> modifier : modifiers) info = modifier.apply(info);
-							this.modifiedBiomeInfo = info;
+							if (this.modifiedBiomeInfo != null) return true;
+							BiomeInfo original = getOriginalBiomeInfo();
+							BiomeInfo.Builder builder = BiomeInfo.Builder.copyOf(original);
+							for (UnaryOperator<BiomeInfo> modifier : modifiers) builder.modify(modifier);
+							this.modifiedBiomeInfo = builder.build();
 							return true;
 						}
 					}
@@ -167,5 +203,115 @@ class BiomeInfoRebaseInjectorExecutionTest {
 		byte[] bytes = compile(work).get(INFO.replace('.', '/'));
 		System.setProperty(BiomeInfoRebaseInjector.DIAGNOSTIC, "off");
 		assertSame(bytes, InjectorExecution.transform(new BiomeInfoRebaseInjector(), INFO, bytes, EnvType.SERVER));
+	}
+
+	/**
+	 * What the pass left alone is the biome's own climate and effects, so writing into them in place after the pass —
+	 * fabric-biome-api's classtweaker makes {@code BiomeSpecialEffects}' colours mutable, and its effect modifications
+	 * write into {@code getSpecialEffects()} — reaches the modified view, as it reaches the biome on Fabric. NeoForge's
+	 * build() copies every value whether a modifier changed it or not; a value a NeoForge modifier did change stays
+	 * NeoForge's.
+	 */
+	@Test void aValueThePassLeftAloneIsTheBiomesOwnSoAnInPlaceWriteReachesTheView(@TempDir Path work) throws Throwable {
+		Map<String, byte[]> original = compile(work);
+		// fabric-biome-api's classtweaker: the record's fields lose ACC_FINAL, so a mod writes them in place.
+		for (String record : List.of("net/minecraft/world/level/biome/BiomeSpecialEffects", "net/minecraft/world/level/biome/Biome$ClimateSettings")) {
+			original.put(record, mutable(original.get(record)));
+		}
+		String internal = INFO.replace('.', '/');
+		byte[] settled = InjectorExecution.transform(new BiomeInfoRebaseInjector(), INFO, original.get(internal), EnvType.SERVER);
+		Map<String, byte[]> classes = new HashMap<>(original);
+		classes.put(internal, settled);
+		ClassLoader loader = InjectorExecution.load(classes);
+		assertEquals("", InjectorExecution.verify(settled, loader));
+
+		Pass untouched = pass(loader, List.of());
+		assertSame(untouched.effects(), untouched.viewEffects(), "a value the pass left alone is the biome's own instance");
+		assertSame(untouched.climate(), untouched.viewClimate());
+		untouched.writeInPlace(0x123456, 0.1f);
+		assertEquals(0x123456, untouched.fogColor(), "an in-place write after the pass is in the view");
+		assertEquals(0.1f, untouched.downfall());
+
+		Pass fogged = pass(loader, List.of(fog(loader, 0x101010)));
+		assertNotSame(fogged.effects(), fogged.viewEffects(), "a value a NeoForge modifier changed is NeoForge's");
+		assertEquals(0x101010, fogged.fogColor());
+		assertSame(fogged.climate(), fogged.viewClimate(), "and the value it left alone is still the biome's own");
+		fogged.writeInPlace(0x123456, 0.1f);
+		assertEquals(0x101010, fogged.fogColor(), "the modifier's value stands");
+		assertEquals(0.1f, fogged.downfall());
+
+		Pass merged = pass(InjectorExecution.load(original), List.of());
+		merged.writeInPlace(0x123456, 0.1f);
+		assertEquals(0xC0D8FF, merged.fogColor(), "premise: as merged, the view holds a copy made at the pass and the write is lost");
+		assertEquals(0.4f, merged.downfall());
+
+		assertSame(settled, InjectorExecution.transform(new BiomeInfoRebaseInjector(), INFO, settled, EnvType.SERVER),
+				"an already settled pass is left alone");
+	}
+
+	/** One biome through the pass, with the raw climate and effects it was built with and the view the pass made. */
+	private record Pass(Object climate, Object effects, Object view) {
+		void writeInPlace(int fogColor, float downfall) throws ReflectiveOperationException {
+			field(effects, "fogColor").setInt(effects, fogColor);
+			field(climate, "downfall").setFloat(climate, downfall);
+		}
+
+		Object viewEffects() throws Throwable {
+			return InjectorExecution.invoke(view, "effects");
+		}
+
+		Object viewClimate() throws Throwable {
+			return InjectorExecution.invoke(view, "climateSettings");
+		}
+
+		int fogColor() throws Throwable {
+			return (int) InjectorExecution.invoke(viewEffects(), "fogColor");
+		}
+
+		float downfall() throws Throwable {
+			return (float) InjectorExecution.invoke(viewClimate(), "downfall");
+		}
+
+		private static java.lang.reflect.Field field(Object owner, String name) throws ReflectiveOperationException {
+			java.lang.reflect.Field field = owner.getClass().getDeclaredField(name);
+			field.setAccessible(true);
+			return field;
+		}
+	}
+
+	private static Pass pass(ClassLoader loader, List<UnaryOperator<Object>> modifiers) throws Throwable {
+		Object climate = InjectorExecution.construct(loader.loadClass(BIOME + "$ClimateSettings"), 0.8f, 0.4f);
+		Object effects = InjectorExecution.construct(loader.loadClass("net.minecraft.world.level.biome.BiomeSpecialEffects"), 0xC0D8FF);
+		Object biome = InjectorExecution.construct(loader.loadClass(BIOME), climate, effects);
+		Object original = InjectorExecution.construct(loader.loadClass(INFO + "$BiomeInfo"), climate, effects, "features", "spawns");
+		Object holder = InjectorExecution.construct(loader.loadClass("net.minecraft.core.Holder$Direct"), biome, "minecraft:plains");
+		Object modifiable = InjectorExecution.construct(loader.loadClass(INFO), original);
+		assertEquals(true, InjectorExecution.invoke(modifiable, "applyBiomeModifiers", holder, modifiers,
+				java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[] {loader.loadClass("net.minecraft.core.RegistryAccess")},
+						(proxy, method, args) -> null)));
+		return new Pass(climate, effects, modifiable.getClass().getField("modifiedBiomeInfo").get(modifiable));
+	}
+
+	/** A NeoForge modifier that sets the fog colour. */
+	private static UnaryOperator<Object> fog(ClassLoader loader, int color) {
+		return info -> {
+			try {
+				return InjectorExecution.construct(info.getClass(), InjectorExecution.invoke(info, "climateSettings"),
+						InjectorExecution.construct(loader.loadClass("net.minecraft.world.level.biome.BiomeSpecialEffects"), color),
+						InjectorExecution.invoke(info, "generationSettings"), InjectorExecution.invoke(info, "mobSpawnSettings"));
+			} catch (Throwable failed) {
+				throw new AssertionError(failed);
+			}
+		};
+	}
+
+	/** What a classtweaker "mutable" entry does: the instance fields lose ACC_FINAL. */
+	private static byte[] mutable(byte[] bytes) {
+		ClassNode node = new ClassNode();
+		new ClassReader(bytes).accept(node, 0);
+		for (FieldNode field : node.fields) if ((field.access & Opcodes.ACC_STATIC) == 0) field.access &= ~Opcodes.ACC_FINAL;
+		ClassWriter writer = new ClassWriter(0);
+		node.accept(writer);
+		return writer.toByteArray();
 	}
 }

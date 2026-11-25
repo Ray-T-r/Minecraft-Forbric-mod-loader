@@ -24,6 +24,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * fabric-content-registries' fluid behaviours as the fluid types NeoForge's entity code asks (KernelFluidTypes).
@@ -51,12 +52,18 @@ import net.minecraft.world.level.material.FluidState;
  * then applies it at {@code motionScale} without using it up; so the type pushes at scale zero: the current is there
  * for the behaviour, NeoForge adds none of it, and fabric-api applies it once. Its fall-distance modifier stays 1.
  *
+ * <p>Travel through the fluid is the behaviour's too. On Fabric, vanilla's {@code travelInFluid} sends a body in no water
+ * through {@code travelInLava}, and fabric-api wraps that call to hand the body to the behaviour of a fluid it touches
+ * instead ({@code LivingEntityMixin.travelInCustomFluid}). NeoForge's {@code travelInFluid} first asks each non-vanilla
+ * type it is in to {@code move} the body, then has a branch for water and one for lava only: fabric-api's wrapped
+ * call sits behind {@code isInLava()} and is never reached for a Fabric fluid, and a type that does not move the body
+ * held it still. So the type's {@code move} hands the body to the behaviour with the arguments that wrapped call gets —
+ * unless the body is in water as well, where Fabric's water branch comes first and NeoForge's still does.
+ *
  * <p>The types are not in NeoForge's fluid-type registry, and need not be: the trackers key them
  * by identity, the client's fluid extensions default for an unknown type, the description id is set rather than
  * derived from a registry name, and NeoForge's own {@code toString} prints "Unregistered FluidType" for one.
- * Not covered: travel through the fluid (NeoForge's {@code travelInFluid} asks only water's type, so no fluid type's
- * {@code move} is reached, and fabric-api's {@code travelInCustomFluid} anchor is gone — a body moves as through lava,
-	 * as it did before); a behaviour on a
+ * Not covered: a behaviour on a
  * tag holding a vanilla or NeoForge fluid (NeoForge answers those fluids; said once per tag, when the tag's fluids are
  * known the first time it is asked about — a question before tags are loaded, as a client's resource reload can ask,
  * says nothing); and a fluid in two behaviour tags (the first by tag name wins).
@@ -75,8 +82,9 @@ public final class KernelFabricFluidBehaviors {
 	private static volatile List<TagKey<Fluid>> ordered = List.of();
 	private static volatile int orderedFrom = -1;
 
-	/** fabric-content-registries' registry and the three behaviour questions a fluid type answers. */
-	record Handles(MethodHandle tracked, MethodHandle behavior, MethodHandle canSwim, MethodHandle canDrown, MethodHandle canBoat) {
+	/** fabric-content-registries' registry, the three behaviour questions a fluid type answers, and the travel it hands over. */
+	record Handles(MethodHandle tracked, MethodHandle behavior, MethodHandle canSwim, MethodHandle canDrown, MethodHandle canBoat,
+			MethodHandle travel) {
 	}
 
 	private KernelFabricFluidBehaviors() {
@@ -191,7 +199,9 @@ public final class KernelFabricFluidBehaviors {
 					lookup.findStatic(registry, "getFluidBehavior", MethodType.methodType(behaviour, TagKey.class)),
 					lookup.findVirtual(behaviour, "canSwimInFluid", MethodType.methodType(boolean.class, TagKey.class, Entity.class)),
 					lookup.findVirtual(behaviour, "canDrownInFluid", MethodType.methodType(boolean.class, TagKey.class, LivingEntity.class)),
-					lookup.findVirtual(behaviour, "canSupportBoat", MethodType.methodType(boolean.class, TagKey.class, Entity.class)));
+					lookup.findVirtual(behaviour, "canSupportBoat", MethodType.methodType(boolean.class, TagKey.class, Entity.class)),
+					lookup.findVirtual(behaviour, "travelInFluid", MethodType.methodType(void.class, TagKey.class, LivingEntity.class,
+							Vec3.class, double.class, boolean.class, double.class)));
 		} catch (ReflectiveOperationException | RuntimeException | LinkageError drifted) {
 			Caught.warn(drifted, "[Forbric/Fluid] fabric-content-registries' fluid behaviour API is not the one this was written for — "
 					+ "a Fabric mod's fluid behaviour is not applied, and its fluid acts as its tags say");
@@ -211,6 +221,25 @@ public final class KernelFabricFluidBehaviors {
 		} catch (Throwable t) {
 			throw rethrow(t);
 		}
+	}
+
+	/**
+	 * Hands {@code entity} to the behaviour of {@code tag} to move it through the fluid, as fabric-api's wrapped
+	 * {@code travelInLava} call does on Fabric: with the input and gravity NeoForge passes, whether the body was falling
+	 * and its height — what {@code travelInFluid} computed before asking any type, from a body nothing has moved since.
+	 * False, moving nothing, when there is no behaviour (switched off since). A mod's exception is the mod's.
+	 */
+	private static boolean travel(TagKey<Fluid> tag, LivingEntity entity, Vec3 input, double gravity) {
+		Handles h = handles();
+		if (h == null || !tracked(h).contains(tag)) return false;
+		boolean falling = entity.getDeltaMovement().y <= 0.0;
+		double oldY = entity.getY();
+		try {
+			h.travel().invoke(h.behavior().invoke(tag), tag, entity, input, gravity, falling, oldY);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+		return true;
 	}
 
 	private static RuntimeException rethrow(Throwable t) {
@@ -247,6 +276,15 @@ public final class KernelFabricFluidBehaviors {
 		@Override public boolean supportsBoating(AbstractBoat boat) {
 			Boolean nativeDefault=KernelFluidPredicateSeams.nativeDefault(this,boat);if(nativeDefault!=null)return nativeDefault;
 			return ask(Handles::canBoat, tag, boat);
+		}
+
+		/**
+		 * The behaviour moves the body, and NeoForge's water and lava branches are skipped — but not for a body in water
+		 * too: Fabric's water branch comes before the behaviour, and NeoForge's water branch, after this, is that one.
+		 */
+		@Override public boolean move(LivingEntity entity, Vec3 input, double gravity) {
+			if (entity.isInWater()) return false;
+			return travel(tag, entity, input, gravity);
 		}
 
 		/**

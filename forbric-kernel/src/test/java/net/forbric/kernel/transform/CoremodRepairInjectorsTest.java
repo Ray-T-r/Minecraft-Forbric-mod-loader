@@ -49,6 +49,14 @@ class CoremodRepairInjectorsTest {
 		AbstractInsnNode next = originalInfo.getNext();
 		assertTrue(next instanceof VarInsnNode load && load.var == 1, "the holder");
 		assertTrue(next.getNext() instanceof MethodInsnNode call && call.owner.equals(BiomeInfoRebaseInjector.RUNTIME) && call.name.equals("startFrom"));
+		// NeoForge's one store of the view takes what the pass built through settle: built() -> holder -> settle -> PUTFIELD.
+		FieldInsnNode store = find(apply, FieldInsnNode.class, f -> f.getOpcode() == Opcodes.PUTFIELD && f.name.equals(BiomeInfoRebaseInjector.MODIFIED));
+		assertNotNull(store, "NeoForge's pass stores its modified view");
+		assertTrue(store.getPrevious() instanceof MethodInsnNode call && call.owner.equals(BiomeInfoRebaseInjector.RUNTIME)
+				&& call.name.equals("settle") && call.desc.equals(BiomeInfoRebaseInjector.SETTLE), "settled right before the store");
+		assertTrue(store.getPrevious().getPrevious() instanceof VarInsnNode load && load.var == 1, "with the holder");
+		assertTrue(store.getPrevious().getPrevious().getPrevious() instanceof MethodInsnNode build && build.name.equals("build")
+				&& build.desc.equals("()L" + BiomeInfoRebaseInjector.INFO + ";"), "of what NeoForge's builder built");
 		new Analyzer<>(new BasicVerifier()).analyze(owner, apply);
 		assertSame(out, new BiomeInfoRebaseInjector().transform(BiomeInfoRebaseInjector.TARGET, out, null), "a second pass changes nothing");
 		System.setProperty(NativeCoremodParity.BIOME, "off");
