@@ -10,9 +10,12 @@ import net.forbric.kernel.boot.KernelLoadReport;
 import net.forbric.kernel.ui.CompatibilityDecision;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
+import com.mojang.realmsclient.client.RealmsClient;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.main.GameConfig;
+import net.minecraft.client.quickplay.QuickPlay;
 
 /** The only place late compatibility findings change client state: a normal render-thread tick. */
 public final class KernelCompatibilityPrompts {
@@ -30,6 +33,8 @@ public final class KernelCompatibilityPrompts {
 	/** Whether {@link #active} holds a question the launch could not ask in a window, so that refusing it stops the game. */
 	private static boolean activeForLaunch;
 	private static boolean stopping;
+	/** The launcher's quick play, held until the launch's own question has been answered; null when none is held. */
+	private static Runnable heldQuickPlay;
 
 	private KernelCompatibilityPrompts() { }
 
@@ -92,6 +97,35 @@ public final class KernelCompatibilityPrompts {
 		}
 	}
 
+	/**
+	 * Called first thing in {@code QuickPlay.connect} ({@code CompatibilityPromptTickInjector}), which the game calls for a
+	 * launcher's {@code --quickPlaySingleplayer}, {@code --quickPlayMultiplayer} or {@code --quickPlayRealms} as soon as
+	 * it has loaded -- before the first tick this class asks at.
+	 *
+	 * <p>While a question the launch handed to the game is unanswered, the connection is held and the player is put on
+	 * the title, where {@link #tick} asks it: Continue then makes exactly this connection, and Quit stops the game with
+	 * no world loaded, as Quit in the launch's window would have. With nothing open the game's own body runs untouched.
+	 *
+	 * @return true when the connection was taken over, so the game's own body must not run now
+	 */
+	public static boolean connectWhenAnswered(Minecraft minecraft, GameConfig.QuickPlayVariant variant, RealmsClient realms) {
+		if (!CompatibilityDecision.launchQuestionsOpen()) return false;
+		heldQuickPlay = () -> QuickPlay.connect(minecraft, variant, realms);
+		ForbricLog.info("[Forbric/Compatibility] the launcher's quick play waits on the title screen until the launch's "
+				+ "own question has been answered there");
+		minecraft.gui.setScreen(new TitleScreen());
+		return true;
+	}
+
+	/** Makes the held quick play connection once nothing the launch asked about is left unanswered. */
+	private static void releaseQuickPlay() {
+		Runnable held = heldQuickPlay;
+		if (held == null || CompatibilityDecision.launchQuestionsOpen()) return;
+		heldQuickPlay = null;
+		ForbricLog.info("[Forbric/Compatibility] the launch's question was answered; making the launcher's quick play connection");
+		held.run();
+	}
+
 	private static void askAgain() {
 		boolean again = false;
 		for (CompatibilityFinding f : CompatibilityFindings.confirmedRequired()) again |= DECLINED.remove(f.key());
@@ -118,9 +152,11 @@ public final class KernelCompatibilityPrompts {
 		if (continued) {
 			CompatibilityDecision.acknowledge(answered);
 			minecraft.gui.setScreen(restore);
+			releaseQuickPlay();
 			return;
 		}
 		if (forLaunch) {
+			heldQuickPlay = null;
 			stopNormally(minecraft, "continuation was not approved for " + answered.size()
 					+ " required feature loss(es) the launch asked about in the game");
 			return;

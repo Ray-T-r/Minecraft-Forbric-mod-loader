@@ -268,6 +268,66 @@ class KernelCompatibilityPromptsTest {
 	}
 
 	/**
+	 * A launcher's quick play (a world, a server or a realm opened as soon as the game has loaded) runs before the first
+	 * tick the prompt hangs on. While the launch's own question is open it is held -- the player is on the title, where
+	 * the question is asked -- and Continue makes exactly that connection, once, after the title is back.
+	 */
+	@Test void aQuickPlayWaitsForTheLaunchsQuestionAndContinueMakesItsConnectionOnce() throws Exception {
+		try (Fixture fixture = fixture()) {
+			loseFeature(); launchCouldNotAsk();
+			assertTrue(fixture.quickPlay(), "held: the launch's question is open");
+			assertEquals(List.of("screen:TitleScreen"), fixture.events(), "the title, and no connection yet");
+			fixture.tick();
+			assertEquals("KernelCompatibilityScreen", fixture.screen().getClass().getSimpleName());
+			fixture.answer(true);
+			assertEquals(List.of("screen:TitleScreen", "screen:KernelCompatibilityScreen", "screen:TitleScreen", "connect"),
+					fixture.events(), "the title comes back, then the launcher's connection is made");
+			fixture.tick(); fixture.tick();
+			assertEquals(1, fixture.events().stream().filter("connect"::equals).count(), "once");
+			assertTrue(CompatibilityDecision.check(false), "and the Continue was the consent");
+		}
+	}
+
+	@Test void quittingTheLaunchsQuestionStopsTheGameAndNeverMakesTheHeldConnection() throws Exception {
+		try (Fixture fixture = fixture()) {
+			loseFeature(); launchCouldNotAsk();
+			assertTrue(fixture.quickPlay());
+			fixture.tick(); fixture.answer(false); fixture.tick();
+			assertEquals(List.of("screen:TitleScreen", "screen:KernelCompatibilityScreen", "stop"), fixture.events(),
+					"no world was opened, so there is nothing to save");
+			assertTrue(CompatibilityDecision.launchStopRequested());
+		}
+	}
+
+	@Test void aQuickPlayWaitsUntilEveryPageOfTheLaunchsQuestionIsAnswered() throws Exception {
+		try (Fixture fixture = fixture()) {
+			// Six: one page of four (KernelCompatibilityPrompts.PAGE), then two.
+			for (int i = 0; i < 6; i++) {
+				CompatibilityFindings.record(new CompatibilityFinding("lost" + i, "demo", "Feature " + i, "test",
+						CompatibilityFinding.Confidence.CONFIRMED, true, "not delivered", List.of("observed")));
+			}
+			launchCouldNotAsk();
+			assertTrue(fixture.quickPlay());
+			fixture.tick(); fixture.answer(true);
+			assertFalse(fixture.events().contains("connect"), "two of the launch's losses are still unanswered");
+			fixture.tick();
+			assertEquals("KernelCompatibilityScreen", fixture.screen().getClass().getSimpleName());
+			fixture.answer(true);
+			assertEquals("connect", fixture.events().getLast());
+		}
+	}
+
+	/** Nothing the launch asks about: the game's own quick play runs untouched, and a later loss is asked in the world. */
+	@Test void aQuickPlayIsNotHeldWithoutAnOpenLaunchQuestion() throws Exception {
+		try (Fixture fixture = fixture()) {
+			assertFalse(fixture.quickPlay());
+			loseFeature();
+			assertFalse(fixture.quickPlay(), "a loss nobody handed to the game is not the launch's question");
+			assertEquals(List.of(), fixture.events());
+		}
+	}
+
+	/**
 	 * The screen takes its words from {@code DialogLang.ofSystem()}: with no {@code -Dforbric.dialogLanguage}, the
 	 * system language decides its title, its message and both buttons. Chinese routine runs are gone (D88b), so this is
 	 * where the in-game screen's Chinese is held -- literally, not through the table it is read from, so a zh table
@@ -361,6 +421,23 @@ class KernelCompatibilityPromptsTest {
 				Map.entry("net/minecraft/network/chat/MutableComponent.java", "package net.minecraft.network.chat; public class MutableComponent implements Component { public final String text; public MutableComponent(String text) { this.text = text; } }"),
 				Map.entry("net/minecraft/client/gui/screens/DeathScreen.java", "package net.minecraft.client.gui.screens; public class DeathScreen extends Screen {}"),
 				Map.entry("net/minecraft/client/gui/screens/DisconnectedScreen.java", "package net.minecraft.client.gui.screens; public class DisconnectedScreen extends Screen {}"),
+				Map.entry("net/minecraft/client/main/GameConfig.java", """
+					package net.minecraft.client.main;
+					public class GameConfig {
+					 public interface QuickPlayVariant { }
+					 public record QuickPlayMultiplayerData(String serverAddress) implements QuickPlayVariant { }
+					}
+					"""),
+				Map.entry("com/mojang/realmsclient/client/RealmsClient.java", "package com.mojang.realmsclient.client; public class RealmsClient {}"),
+				Map.entry("net/minecraft/client/quickplay/QuickPlay.java", """
+					package net.minecraft.client.quickplay;
+					public class QuickPlay {
+					 public static void connect(net.minecraft.client.Minecraft minecraft, net.minecraft.client.main.GameConfig.QuickPlayVariant variant,
+					   com.mojang.realmsclient.client.RealmsClient realms) {
+					  net.minecraft.client.Minecraft.events.add("connect");
+					 }
+					}
+					"""),
 				Map.entry("it/unimi/dsi/fastutil/booleans/BooleanConsumer.java", "package it.unimi.dsi.fastutil.booleans; public interface BooleanConsumer { void accept(boolean yes); }"));
 		Path classes = tmp.resolve("classes"); Files.createDirectories(classes);
 		List<String> args = new ArrayList<>(List.of("-d", classes.toString()));
@@ -381,6 +458,18 @@ class KernelCompatibilityPromptsTest {
 			minecraft = type.getConstructor().newInstance(); gui = type.getField("gui").get(minecraft);
 		}
 		void tick() throws Exception { loader.loadClass("net.forbric.kernel.runtime.KernelCompatibilityPrompts").getMethod("tick", type).invoke(null, minecraft); }
+		/**
+		 * What the guard at the head of {@code QuickPlay.connect} asks, for a launcher's {@code --quickPlayMultiplayer}:
+		 * true when it took the connection over, so the game's own body does not run now.
+		 */
+		boolean quickPlay() throws Exception {
+			Class<?> variant = loader.loadClass("net.minecraft.client.main.GameConfig$QuickPlayVariant");
+			Class<?> realms = loader.loadClass("com.mojang.realmsclient.client.RealmsClient");
+			Object multiplayer = loader.loadClass("net.minecraft.client.main.GameConfig$QuickPlayMultiplayerData")
+					.getConstructor(String.class).newInstance("localhost");
+			return (boolean) loader.loadClass("net.forbric.kernel.runtime.KernelCompatibilityPrompts")
+					.getMethod("connectWhenAnswered", type, variant, realms).invoke(null, minecraft, multiplayer, null);
+		}
 		Object screen() throws Exception { return gui.getClass().getMethod("screen").invoke(gui); }
 		void answer(boolean yes) throws Exception { loader.loadClass("net.minecraft.client.gui.screens.ConfirmScreen").getMethod("respond", boolean.class).invoke(screen(), yes); }
 		void setScreen(String simpleName) throws Exception {

@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.*;
 
 class CompatibilityPromptTickInjectorTest {
@@ -46,6 +47,26 @@ class CompatibilityPromptTickInjectorTest {
 		assertTrue(net.forbric.kernel.boot.KernelRuntimeClasses.all().containsKey(OWNER.replace('/', '.')));
 	}
 
+	/**
+	 * The launch's first decision moves a question no window could ask into the game even when the launcher asked for a
+	 * world at once -- only because the game's quick play will wait for it. The boot tells the decision whether it will,
+	 * by the transformer's own test, before it decides.
+	 */
+	@Test void bootLooksWhetherTheQuickPlayCanWaitBeforeItDecides() throws Exception {
+		ClassNode boot = parse(Files.readAllBytes(Path.of("build/classes/java/main/net/forbric/kernel/boot/KernelBoot.class")));
+		MethodNode launch = boot.methods.stream().filter(m -> m.name.equals("launch")).findFirst().orElseThrow();
+		int looked = -1, noted = -1, decision = -1, step = 0;
+		for (AbstractInsnNode instruction : launch.instructions) {
+			if (instruction instanceof MethodInsnNode call) {
+				if (call.owner.equals(Type.getInternalName(CompatibilityPromptTickInjector.class)) && call.name.equals("holdsQuickPlay")) looked = step;
+				if (call.owner.equals("net/forbric/kernel/ui/CompatibilityDecision") && call.name.equals("noteQuickPlayWaits")) noted = step;
+				if (call.owner.equals("net/forbric/kernel/ui/CompatibilityDecision") && call.name.equals("requireContinuation")) decision = step;
+			}
+			step++;
+		}
+		assertTrue(looked >= 0 && noted > looked && decision > noted, "looked " + looked + ", noted " + noted + ", decided " + decision);
+	}
+
 	@Test void gameUiCallsExistOnTheActualMinecraft262Base() throws Exception {
 		Path game = TestFixtures.stagedBase();
 		TestFixtures.requireFile(Fixture.STAGED, game, "staged game absent");
@@ -59,6 +80,18 @@ class CompatibilityPromptTickInjectorTest {
 			ClassNode confirm = parse(zip.getInputStream(zip.getEntry("net/minecraft/client/gui/screens/ConfirmScreen.class")).readAllBytes());
 			assertTrue(confirm.methods.stream().anyMatch(m -> m.name.equals("<init>") && m.desc.equals(
 					"(Lit/unimi/dsi/fastutil/booleans/BooleanConsumer;Lnet/minecraft/network/chat/Component;Lnet/minecraft/network/chat/Component;Lnet/minecraft/network/chat/Component;Lnet/minecraft/network/chat/Component;)V")));
+			// The launcher's quick play: the game's initial screens call the one entry the transformer guards, and the boot's
+			// look at the class finds it, so a launch that opens a world at once is asked in the game rather than refused.
+			String connect = "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/client/main/GameConfig$QuickPlayVariant;Lcom/mojang/realmsclient/client/RealmsClient;)V";
+			assertTrue(gui.methods.stream().anyMatch(m -> java.util.stream.StreamSupport.stream(m.instructions.spliterator(), false)
+					.anyMatch(i -> i instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESTATIC
+							&& call.owner.equals("net/minecraft/client/quickplay/QuickPlay") && call.name.equals("connect") && call.desc.equals(connect))),
+					"Gui starts the launcher's quick play through QuickPlay.connect");
+			byte[] quickPlay = zip.getInputStream(zip.getEntry("net/minecraft/client/quickplay/QuickPlay.class")).readAllBytes();
+			assertTrue(CompatibilityPromptTickInjector.holdsQuickPlay(parse(quickPlay)));
+			byte[] held = new CompatibilityPromptTickInjector().transform(CompatibilityPromptTickInjector.QUICK_PLAY, quickPlay, null);
+			assertNotSame(quickPlay, held);
+			assertEquals(1, calls(parse(held), OWNER, "connectWhenAnswered"));
 		}
 	}
 

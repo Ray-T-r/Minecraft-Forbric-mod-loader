@@ -198,12 +198,17 @@ class CompatibilityDecisionTest {
 	/**
 	 * A mixin whose anchors miss on another mod's class, recorded the way the guest adapter records it: the break
 	 * for the dependency window's non-blocking mixin section, and its SUSPECTED twin under MixinCompatibility's own
-	 * id, {@code mixin:<config>:<package>.<mixin>}. The break names the mixin as its config lists it, relative to
-	 * the package, so a match on {@code ":" + mixin} never found the twin and the window listed the same mixin
-	 * twice, once as a break and once as a note.
+	 * id, {@code mixin:<config>:<package>.<mixin>}.
+	 *
+	 * <p>The break is a preflight suspicion -- the adapter says so itself: application has not been observed, and only
+	 * an observed loss may ask the player to continue or quit. Alone it used to open the fail-open notice, whose Quit
+	 * then stopped the launch (issue #61: jeioptimizer beside a JEI its preflight could not read). It now opens no
+	 * window; the log, load-report.txt and the Mods screen still name it. A window opened for something that IS a fact
+	 * -- an unmet dependency, a confirmed loss -- still carries it in its mixin section, and the break names the mixin
+	 * as its config lists it, relative to the package, so its own suspicion is not listed a second time in the details.
 	 */
 	@Test
-	void aForeignMixinBreakAloneOpensTheNoticeAndItsOwnSuspicionIsNotListedAgain() throws Exception {
+	void aForeignMixinBreakAloneOpensNoWindowThatCouldStopTheLaunch() throws Exception {
 		String config = "mixins.iris.compat.sodium.json";
 		Class<?> breaks = Class.forName("net.forbric.kernel.mixin.ForeignMixinBreaks");
 		java.lang.reflect.Method forget = breaks.getDeclaredMethod("reset");
@@ -231,12 +236,32 @@ class CompatibilityDecisionTest {
 			assertEquals(List.of("iris:MixinRenderRegionManager"),
 					held.mixins().stream().map(m -> m.owner() + ":" + m.mixin()).toList(), "the audit holds the break");
 			Recorded windows = new Recorded();
-			assertTrue(CompatibilityDecision.decide(List.of(), CompatibilityDecision.Policy.ASK, true, true, held, windows));
-			assertEquals(1, windows.notices.size(), "a foreign break alone opens the one fail-open notice");
+			windows.noticeAnswer = false; // what a click on Quit would have answered, had a window opened
+			assertTrue(CompatibilityDecision.decide(List.of(), CompatibilityDecision.Policy.ASK, true, true, held, windows),
+					"a suspicion cannot stop the launch");
+			assertEquals(List.of(), windows.notices, "a foreign break alone opens no window");
+			assertEquals(List.of(), windows.confirmations, "and nothing is asked: a suspicion needs no answer");
+			CompatibilityFinding loss = arbitrationOf("forbricdepcanary", "forbricnosuchmod");
+			assertTrue(CompatibilityDecision.decide(List.of(loss), CompatibilityDecision.Policy.CONTINUE, true, true, held, windows));
+			assertEquals(List.of(), windows.notices, "nor when an explicit continue policy has already answered everything else");
+
+			// A window opened for an unmet dependency -- a fact -- keeps its Quit and still shows the break.
+			DependencyDialog.Notice both = new DependencyDialog.Notice(missingDependency().rows(), held.mixins());
+			assertFalse(CompatibilityDecision.decide(List.of(), CompatibilityDecision.Policy.ASK, true, true, both, windows),
+					"quitting the dependency notice is still the player's stop");
+			assertEquals(1, windows.notices.size());
+			assertEquals(held.mixins(), windows.notices.getFirst().mixins(), "the break reaches the window's mixin section");
 			assertEquals(List.of("1/2 anchors resolve"),
 					windows.noticeDetails.getFirst().stream().map(DependencyReport.CompatibilityRow::detail).toList(),
 					"the break's own suspicion is not listed a second time in the details");
-			assertEquals(List.of(), windows.confirmations, "and nothing is asked: a suspicion needs no answer");
+
+			// And so does the confirmation a confirmed required loss opens.
+			CompatibilityDecision.reset();
+			windows.answer = DependencyDialogMain.CONTINUE;
+			assertTrue(CompatibilityDecision.decide(List.of(loss), CompatibilityDecision.Policy.ASK, true, true, held, windows));
+			assertEquals(1, windows.confirmations.size());
+			assertEquals(held.mixins(), windows.confirmations.getFirst().mixins());
+			assertEquals(1, windows.notices.size(), "folded into the confirmation, not a window of its own");
 		} finally {
 			forget.invoke(null);
 			net.forbric.kernel.mixin.MixinConfigOwners.publish(List.of());
@@ -325,16 +350,46 @@ class CompatibilityDecisionTest {
 	}
 
 	/**
-	 * A launcher's "open this world on start" leaves no moment to ask in the game before the world is loaded and saved,
-	 * so a question no window could ask is not moved there: the launch is refused, as before, and says why.
+	 * A launcher's "open this world on start" -- {@code --quickPlaySingleplayer}, {@code --quickPlayMultiplayer},
+	 * {@code --quickPlayRealms} -- used to refuse every launch whose question no window could ask: the game ran its
+	 * quick play as soon as it had loaded, before the first tick the prompt hangs on, so the world would have been
+	 * loaded and saved before anyone was asked. The game's quick play now waits for the answer ({@code
+	 * CompatibilityPromptTickInjector} holds {@code QuickPlay.connect} while a launch question is open), so the
+	 * question goes to the game exactly as it does without quick play.
 	 */
 	@Test
-	void aLaunchThatOpensAWorldAtOnceIsNotHandedToTheGame() {
+	void aLaunchThatOpensAWorldAtOnceIsAskedInTheGameWhileItsQuickPlayWaits() {
+		CompatibilityFinding loss = arbitrationOf("forbricdepcanary", "forbricnosuchmod");
+		System.clearProperty(DependencyDialog.SWITCH);
+		Recorded windows = new Recorded();
+		windows.answer = DependencyDialogMain.UNSHOWN;
+		for (String[] args : List.of(new String[] {"--username", "x", "--quickPlaySingleplayer", "New World"},
+				new String[] {"--quickPlayMultiplayer=localhost"}, new String[] {"--quickPlayRealms", "1234"})) {
+			for (boolean display : new boolean[] {true, false}) {
+				CompatibilityDecision.reset();
+				CompatibilityDecision.noteGameArguments(args);
+				CompatibilityDecision.noteQuickPlayWaits(true);
+				assertFalse(CompatibilityDecision.launchQuestionsOpen());
+				assertTrue(CompatibilityDecision.decide(List.of(loss), CompatibilityDecision.Policy.ASK, display, true,
+						DependencyDialog.Notice.EMPTY, windows), String.join(" ", args) + (display ? "" : ", no window at all"));
+				assertTrue(CompatibilityDecision.askedInGameForTheLaunch(loss), "asked in the game, and nothing approved");
+				assertTrue(CompatibilityDecision.launchQuestionsOpen(), "which is what the quick play waits on");
+			}
+		}
+	}
+
+	/**
+	 * Where the hold cannot land on this game, the quick play would still run before the game could ask: the launch is
+	 * refused, as before, and says why.
+	 */
+	@Test
+	void aLaunchThatOpensAWorldAtOnceIsNotHandedToTheGameWhereItsQuickPlayCannotWait() {
 		CompatibilityFinding loss = arbitrationOf("forbricdepcanary", "forbricnosuchmod");
 		System.clearProperty(DependencyDialog.SWITCH);
 		Recorded windows = new Recorded();
 		windows.answer = DependencyDialogMain.UNSHOWN;
 		CompatibilityDecision.noteGameArguments(new String[] {"--username", "x", "--quickPlaySingleplayer", "New World"});
+		CompatibilityDecision.noteQuickPlayWaits(false);
 		assertFalse(CompatibilityDecision.decide(List.of(loss), CompatibilityDecision.Policy.ASK, true, true, DependencyDialog.Notice.EMPTY, windows));
 		assertFalse(CompatibilityDecision.askedInGameForTheLaunch(loss));
 		assertFalse(CompatibilityDecision.decide(List.of(loss), CompatibilityDecision.Policy.ASK, false, true, DependencyDialog.Notice.EMPTY, windows),
@@ -345,7 +400,9 @@ class CompatibilityDecisionTest {
 		assertTrue(CompatibilityDecision.decide(List.of(loss), CompatibilityDecision.Policy.ASK, true, true, DependencyDialog.Notice.EMPTY, windows));
 		CompatibilityDecision.reset();
 		CompatibilityDecision.noteGameArguments(new String[] {"--quickPlayMultiplayer=localhost"});
-		assertFalse(CompatibilityDecision.decide(List.of(loss), CompatibilityDecision.Policy.ASK, true, true, DependencyDialog.Notice.EMPTY, windows));
+		assertFalse(CompatibilityDecision.decide(List.of(loss), CompatibilityDecision.Policy.ASK, true, true, DependencyDialog.Notice.EMPTY, windows),
+				"a boot that has not looked counts as one that cannot wait");
+		assertFalse(CompatibilityDecision.launchQuestionsOpen());
 	}
 
 	/** {@code -Dforbric.dependencyDialog=off} is "no window, nobody to ask": it fails closed on a headless client too. */
