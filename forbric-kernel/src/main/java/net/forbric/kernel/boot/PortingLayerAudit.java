@@ -54,6 +54,15 @@ import org.objectweb.asm.tree.MethodNode;
  * supertypes — because that is exactly the surface a shadowed class's compiled callers depend on; bodies differ
  * freely and legitimately. Of the 54 shadow classes in ForgeConfigAPIPort, 46 match the carrier exactly.
  *
+ * <p>What losing to the carrier also costs, and this audit cannot repair: a class of the port's own that only its
+ * shadowed copies call never runs either. ForgeConfigAPIPort's own config file is read and written by one such class,
+ * called from nowhere but its copies of {@code ConfigTracker} and {@code ConfigurationScreen$TranslationChecker}, so that
+ * file is never written. Running those copies would take relocating one mod's classes (recognising the mod) or letting
+ * them replace NeoForge's real {@code ConfigTracker} (breaking every NeoForge mod's config); neither is a structural
+ * repair. The FML options those copies stand for are the carrier's: its {@code ConfigTracker} reads
+ * {@code disableConfigWatcher} and {@code defaultConfigPath} from {@code config/fml.toml}, which the kernel reads as
+ * FML's launch does ({@code PassiveSeeder.seedNeoForgePaths}).
+ *
  * <p>It REPORTS and never refuses, which is the same policy {@code DependencyAudit} states: one bad jar must not
  * cost a player every other mod. {@code -Dforbric.portingLayerAudit=off} silences it.
  */

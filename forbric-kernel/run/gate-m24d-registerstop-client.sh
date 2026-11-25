@@ -32,9 +32,10 @@
 # handler, before Minecraft is constructed (listener, try, construct, datapackreg), asserts the report drew on NeoForge's
 # early window (the kernel's line, the window's renderer up, no osascript message
 # box among the client's children, the client's main thread in NeoForge's ErrorDisplay.fatal, on macOS with Quartz the
-# client's own window under NeoForge's title on screen, no config/fml.toml written); a check that cannot run says so on a
-# SKIP line. A stop reported from inside Minecraft.<init> (common, clientnetwork: KernelNeoClientStop at
-# ClientModLoader.finish) has the game's own window open: natively NeoForge takes that window over and draws the same
+# client's own window under NeoForge's title on screen, config/fml.toml written by NeoForge and not given
+# earlyWindowControl=false); a check that cannot run says so on a SKIP line. A stop reported from inside
+# Minecraft.<init> (common, clientnetwork: KernelNeoClientStop at ClientModLoader.finish) has the game's own window open:
+# natively NeoForge takes that window over and draws the same
 # screen on it; the kernel opens no second window there (NeoFatalErrorWindow's IN_GAME, lane DLG review B1) and NeoForge
 # takes its message-box fallback, which these phases assert (the kernel's IN_GAME line, no early window opened). Drawing
 # the screen on the game's own window, as natively, is an open item. The fabric phase's Main handler ("Initializing game")
@@ -45,9 +46,10 @@
 # its review) stopped datapackreg after the Fabric main in "Initializing game", and its fabric line printed "%s".
 # The early-window checks are red on the kernel at 421c53cc (FORBRIC_BOOT_JAR at its jar): NeoForge's osascript box, no
 # kernel line, no renderer (35/8, lane DLG, before the main-thread check). The fml.toml check is red on a kernel whose window
-# setup keeps FML's in-memory config in place (41/2). The main-thread check (ErrorDisplay.fatal) and the rest of the
-# early-window checks are red with -Dforbric.fatalErrorWindow=off in FORBRIC_JVM (NeoForge's fallback); the control's "no
-# fatal-error window was opened" is red on a kernel that opens the window at every boot. The in-game checks of common and
+# setup keeps FML's in-memory config in place (41/2), and on one that never reads the file (2838fc16: no fml.toml at
+# all). The main-thread check (ErrorDisplay.fatal) and the rest of the early-window checks are red with
+# -Dforbric.fatalErrorWindow=off in FORBRIC_JVM (NeoForge's fallback); the control's "no fatal-error window was opened"
+# is red on a kernel that opens the window at every boot. The in-game checks of common and
 # clientnetwork are red on a kernel whose NeoFatalErrorWindow never answers IN_GAME (merger wave 2d).
 # GATE-PARALLEL: rundirs=client-registerstop mem=3000
 set -uo pipefail
@@ -236,12 +238,16 @@ early_window_report() { # early_window_report <log> <mode> — the report drew N
   else
     echo "[kernel] SKIP $mode: the running-client checks (message-box child, main thread in ErrorDisplay.fatal, on-screen window) — the client did not sit in the report (exit: $(cat "$log.exit" 2>/dev/null))"
   fi
-  # The window's own setup writes its size into FML's config, which would save the kernel's in-memory one
-  # (earlyWindowControl=false) to config/fml.toml, where a native NeoForge launch of this folder would read it.
-  if [ -e "$CLI/config/fml.toml" ]; then
-    echo "[kernel] FAIL $mode: config/fml.toml was written (the kernel's in-memory FML config leaked to disk)"; FAIL=1
+  # The window's own setup writes its size into FML's config, which would save the kernel's in-memory answer
+  # (earlyWindowControl=false) to config/fml.toml, where the next launch of this folder, Forbric's or native NeoForge's,
+  # would read it. The file itself is NeoForge's: FMLConfig.load writes what it read at every launch, here (stage wipes
+  # the folder) NeoForge's defaults.
+  if [ ! -f "$CLI/config/fml.toml" ]; then
+    echo "[kernel] FAIL $mode: no config/fml.toml (NeoForge's FML config was never read)"; FAIL=1
+  elif grep -aqE '^[[:space:]]*earlyWindowControl[[:space:]]*=[[:space:]]*false' "$CLI/config/fml.toml"; then
+    echo "[kernel] FAIL $mode: config/fml.toml says earlyWindowControl = false (the kernel's in-memory FML config leaked to disk)"; FAIL=1
   else
-    echo "[kernel] PASS $mode: no config/fml.toml was written"
+    echo "[kernel] PASS $mode: config/fml.toml keeps NeoForge's earlyWindowControl (the kernel's in-memory answer was not saved)"
   fi
 }
 
