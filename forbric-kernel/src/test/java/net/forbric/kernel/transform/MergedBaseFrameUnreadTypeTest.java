@@ -436,6 +436,62 @@ class MergedBaseFrameUnreadTypeTest {
 	}
 
 	// ---------------------------------------------------------------------------------------------------------------
+	// Mixin classes: read, never defined
+	// ---------------------------------------------------------------------------------------------------------------
+
+	/**
+	 * The shape of {@link #aDeclaredTypeWithNoClassFileStillReports}, in a class that is a mixin: a parameter of an optional
+	 * mod's absent interface, branches that replace it with implementations of it, a join frame that declares it. Mixin
+	 * never lets the game define a mixin class (only an accessor's or invoker's interface), and the code it merges into a
+	 * target has its frames computed anew there, so this class's own frames are never verified: there is nothing whose
+	 * repair could matter, and nothing to report. The kernel's adapters read such a class all the time.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = {"shape/", "other/names/deep/"})
+	void aMixinClassIsNeverVerifiedSoItsUnprovableFramesAreNoReport(String p) throws Exception {
+		World world = new World(p);
+		byte[] plain = pick(p + "PickDMixin", p + "gone/Decl", OBJ, false, p + "A", p + "B");
+		byte[] mixin = asMixin(plain, p + "Target");
+		long before = Caught.errorCount();
+		assertSame(mixin, judge(world.recomputer(), mixin), "the class comes back as it went in");
+		assertEquals(before, Caught.errorCount(), "nothing is caught: " + Caught.failureSites());
+	}
+
+	/** The same bytes without the annotation: the report of a class that will be defined stays. */
+	@ExpectCaught("cannot prove a frame repair for")
+	@ParameterizedTest
+	@ValueSource(strings = {"shape/", "other/names/deep/"})
+	void theSameClassWithoutTheMixinAnnotationStillReports(String p) throws Exception {
+		World world = new World(p);
+		assertReports(world, pick(p + "PickDMixin", p + "gone/Decl", OBJ, false, p + "A", p + "B"), p + "gone/");
+	}
+
+	/** An accessor or invoker mixin is an interface Mixin does let the game load: its frames are judged as any class's. */
+	@ExpectCaught("cannot prove a frame repair for")
+	@ParameterizedTest
+	@ValueSource(strings = {"shape/", "other/names/deep/"})
+	void anInterfaceMixinIsStillJudged(String p) throws Exception {
+		World world = new World(p);
+		ClassWriter writer = new ClassWriter(0);
+		writer.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT, p + "AccessorD", null, OBJ, null);
+		pickMethod(writer, p + "gone/Decl", OBJ, false, p + "A", p + "B");
+		writer.visitEnd();
+		assertReports(world, asMixin(writer.toByteArray(), p + "Target"), p + "gone/");
+	}
+
+	/** {@code bytes} with {@code @Mixin(target)} on the class, as Mixin's annotation is kept: in the class file, invisibly. */
+	private static byte[] asMixin(byte[] bytes, String target) {
+		org.objectweb.asm.tree.ClassNode node = new org.objectweb.asm.tree.ClassNode();
+		new ClassReader(bytes).accept(node, 0);
+		org.objectweb.asm.tree.AnnotationNode mixin = new org.objectweb.asm.tree.AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		mixin.values = List.of("value", List.of(org.objectweb.asm.Type.getObjectType(target)));
+		node.invisibleAnnotations = new ArrayList<>(List.of(mixin));
+		ClassWriter writer = new ClassWriter(0);
+		node.accept(writer);
+		return writer.toByteArray();
+	}
+
+	// ---------------------------------------------------------------------------------------------------------------
 	// Repairs, order, the contract of the public join, and judgments running at once
 	// ---------------------------------------------------------------------------------------------------------------
 

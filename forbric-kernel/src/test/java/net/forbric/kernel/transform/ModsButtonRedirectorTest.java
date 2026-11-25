@@ -439,19 +439,88 @@ class ModsButtonRedirectorTest {
 	}
 
 	@Test
-	void aClassThatCarriesTheLabelButBuildsNoScreenIsNotToldItOpensTheUnifiedList() {
+	void aClassThatCarriesTheLabelButBuildsNoScreenIsLeftAsItIs() {
 		// The failure this asserts against is one the tree has already had: TitleScreen carried the label while
 		// the real construction had moved into NeoForge's own ModsButton widget, and the redirector printed
 		// "now opens the unified list" with "0 construction site(s) re-pointed" in the same sentence. A
 		// relabelled button that still opens one family's list is worse than an untouched one, because it now
-		// tells the player something untrue.
+		// tells the player something untrue -- so a class that re-points nothing is not relabelled at all.
 		byte[] labelOnly = labelOnlyClass();
 
-		String log = capture(() -> assertNotNull(transform("forbric/test/LabelOnly", labelOnly)));
+		String log = capture(() -> assertSame(labelOnly, transform("forbric/test/LabelOnly", labelOnly)));
 
 		assertFalse(log.contains("now opens the unified list"),
 				"nothing re-pointed, so the button does not open the unified list: " + log);
-		assertTrue(log.contains("NO construction site"), "and the report has to say which half is missing: " + log);
+		assertFalse(log.contains("[Forbric/WARN]"), "and a label left as it is has nothing to warn about: " + log);
+	}
+
+	/**
+	 * A mod's own list button that borrows NeoForge's icon (Better ModList's "neo icon" style: a {@code SpriteIconButton}
+	 * with {@code neoforge:icon/neo_logo} whose press opens the mod's own screen) is not the button this redirects. Wearing
+	 * the kernel's icon it would claim to open the unified list while it still opens that mod's.
+	 */
+	@Test
+	void aButtonThatBorrowsTheIconButOpensItsOwnScreenKeepsTheIcon() {
+		byte[] own = ownListButtonClass();
+		assertTrue(ModsButtonRedirector.carriesAMarker(own), "premise: the borrowed icon is a marker");
+
+		String log = capture(() -> assertSame(own, transform("forbric/test/OwnListButton", own)));
+
+		List<String> constants = constants(parse(own));
+		assertTrue(constants.contains(ModsButtonRedirector.FML_SPRITE_NAMESPACE) && constants.contains(ModsButtonRedirector.FML_SPRITE_PATH));
+		assertFalse(log.contains("[Forbric/WARN]"), log);
+	}
+
+	/**
+	 * {@code static Object add(Screen parent)}: {@code neoforge:icon/neo_logo} as the sprite, and a press lambda that opens
+	 * {@code new forbric/test/OwnScreen(parent)} -- a screen of the mod's own, not a family's mod list.
+	 */
+	private static byte[] ownListButtonClass() {
+		String owner = "forbric/test/OwnListButton", screen = "net/minecraft/client/gui/screens/Screen";
+		String identifier = "net/minecraft/resources/Identifier", press = "net/minecraft/client/gui/components/Button$OnPress";
+		org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, owner, null, "java/lang/Object", null);
+		org.objectweb.asm.MethodVisitor add = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "add",
+				"(L" + screen + ";)Ljava/lang/Object;", null, null);
+		add.visitCode();
+		add.visitLdcInsn(ModsButtonRedirector.FML_SPRITE_NAMESPACE);
+		add.visitLdcInsn(ModsButtonRedirector.FML_SPRITE_PATH);
+		add.visitMethodInsn(Opcodes.INVOKESTATIC, identifier, "fromNamespaceAndPath",
+				"(Ljava/lang/String;Ljava/lang/String;)L" + identifier + ";", false);
+		add.visitVarInsn(Opcodes.ALOAD, 0);
+		add.visitInvokeDynamicInsn("onPress", "(L" + screen + ";)L" + press + ";",
+				new org.objectweb.asm.Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/LambdaMetafactory", "metafactory",
+						"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+								+ "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+								+ "Ljava/lang/invoke/CallSite;", false),
+				org.objectweb.asm.Type.getType("(Lnet/minecraft/client/gui/components/Button;)V"),
+				new org.objectweb.asm.Handle(Opcodes.H_INVOKESTATIC, owner, "lambda$add$0",
+						"(L" + screen + ";Lnet/minecraft/client/gui/components/Button;)V", false),
+				org.objectweb.asm.Type.getType("(Lnet/minecraft/client/gui/components/Button;)V"));
+		add.visitMethodInsn(Opcodes.INVOKESTATIC, owner, "build", "(L" + identifier + ";L" + press + ";)Ljava/lang/Object;", false);
+		add.visitInsn(Opcodes.ARETURN);
+		add.visitMaxs(0, 0);
+		add.visitEnd();
+		org.objectweb.asm.MethodVisitor build = cw.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "build",
+				"(L" + identifier + ";L" + press + ";)Ljava/lang/Object;", null, null);
+		build.visitCode();
+		build.visitInsn(Opcodes.ACONST_NULL);
+		build.visitInsn(Opcodes.ARETURN);
+		build.visitMaxs(0, 0);
+		build.visitEnd();
+		org.objectweb.asm.MethodVisitor lambda = cw.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+				"lambda$add$0", "(L" + screen + ";Lnet/minecraft/client/gui/components/Button;)V", null, null);
+		lambda.visitCode();
+		lambda.visitTypeInsn(Opcodes.NEW, "forbric/test/OwnScreen");
+		lambda.visitInsn(Opcodes.DUP);
+		lambda.visitVarInsn(Opcodes.ALOAD, 0);
+		lambda.visitMethodInsn(Opcodes.INVOKESPECIAL, "forbric/test/OwnScreen", "<init>", "(L" + screen + ";)V", false);
+		lambda.visitInsn(Opcodes.POP);
+		lambda.visitInsn(Opcodes.RETURN);
+		lambda.visitMaxs(0, 0);
+		lambda.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
 	}
 
 	@Test

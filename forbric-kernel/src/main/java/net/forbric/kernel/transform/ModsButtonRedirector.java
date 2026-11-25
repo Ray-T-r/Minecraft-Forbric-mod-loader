@@ -520,31 +520,36 @@ public final class ModsButtonRedirector implements ClassTransformer {
 					}
 				}
 			}
-			int renamed = renameTheButton(node);
-			renamed += reskinTheButton(node);
+			// The label and the icon say what the button opens, so they change only in a class that was re-pointed. A class
+			// that carries them and builds no family's list here -- a mod's own list button wearing NeoForge's icon, whose
+			// press opens that mod's screen -- keeps them: relabelled, it would claim the unified list while opening its own.
+			int renamed = 0;
+			if (redirected > 0) {
+				renamed = renameTheButton(node);
+				renamed += reskinTheButton(node);
+			} else if (ForbricLog.debugEnabled()) {
+				ForbricLog.debug("[Forbric/ModsButton] %s carries the mods button's label or icon but builds no family's mod "
+						+ "list here; left as it is", internal);
+			}
 			if (redirected == 0 && renamed == 0 && dropped == 0) return classBytes;
 			ClassWriter writer = new ClassWriter(0);
 			node.accept(writer);
-			if (redirected == 0 && renamed == 0) return writer.toByteArray();
+			if (redirected == 0) return writer.toByteArray();
 			// The two halves are reported separately because they are separate claims, and conflating them is
 			// how this line came to say something false. "Opens the unified list" is true only when a
 			// construction site was re-pointed; a class that carries the label but builds its screen elsewhere --
 			// which is exactly what TitleScreen did once, while the real construction had moved to NeoForge's own
 			// ModsButton widget -- got the same sentence with a zero in it. A relabelled button that still opens
-			// one family's list is worse than an unchanged one: it tells the player something untrue.
-			if (redirected > 0 && renamed > 0) {
+			// one family's list is worse than an unchanged one: it tells the player something untrue, which is why
+			// such a class is no longer relabelled at all (above).
+			if (renamed > 0) {
 				ForbricLog.info("[Forbric/ModsButton] %s's mods button now opens the unified list and says so (%d "
 						+ "construction site(s) re-pointed, %d label(s)+icon(s) changed) — each family's own screen "
 						+ "lists only its own family, which on this instance is never the whole answer", internal,
 						redirected, renamed);
-			} else if (redirected > 0) {
+			} else {
 				ForbricLog.info("[Forbric/ModsButton] %s's mods button now opens the unified list (%d construction "
 						+ "site(s) re-pointed); its label is set elsewhere", internal, redirected);
-			} else {
-				ForbricLog.warn("[Forbric/ModsButton] relabelled %s's mods button (%d label(s)+icon(s)) but found "
-						+ "NO construction site to re-point — if the button is built in this class at all, it "
-						+ "still opens one family's list under a label that now claims otherwise", internal,
-						renamed);
 			}
 			return writer.toByteArray();
 		} catch (RuntimeException e) {
