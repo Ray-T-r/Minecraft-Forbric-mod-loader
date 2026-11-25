@@ -200,13 +200,17 @@ public final class HopperFabricStorageInjector implements ClassTransformer {
 		}
 		return changed;
 	}
-	/** The fallback call, given the contract key and the host class it stands down for: same arguments first, same result. */
+	/**
+	 * The fallback call, given the contract key and the host class it stands down for: same arguments first, same result.
+	 * The key is noted as having this fallback, so a callback refused over a changed contract is reported as handed to it.
+	 */
 	private static void ownedBy(MethodNode method,MethodInsnNode call,String contract,String host,String name,String desc){
 		InsnList owner=new InsnList();
 		owner.add(new org.objectweb.asm.tree.LdcInsnNode(contract));
 		owner.add(new org.objectweb.asm.tree.LdcInsnNode(org.objectweb.asm.Type.getObjectType(host)));
 		method.instructions.insertBefore(call,owner);
 		call.name=name;call.desc=desc;
+		net.forbric.kernel.boot.KernelCompositeCallbacks.noteFallback(contract,host);
 	}
 	private static boolean argument(AbstractInsnNode instruction,int slot){return instruction instanceof VarInsnNode load&&load.getOpcode()==Opcodes.ALOAD&&load.var==slot;}
 	private static AbstractInsnNode previous(AbstractInsnNode instruction){if(instruction==null)return null;for(var before=instruction.getPrevious();before!=null;before=before.getPrevious())if(before.getOpcode()>=0)return before;return null;}

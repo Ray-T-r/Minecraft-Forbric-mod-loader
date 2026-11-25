@@ -26,7 +26,8 @@
 #      storage, refused faces, locked hoppers and vanilla chests hold.
 #   4. bridge-off — -Dforbric.transferBridge=off, STRICT: every case passes, the slotted one now through Fabric too.
 #   5. lithium — positive with lithium-neoforge from client-merged-pack, whose own hopper mixins land on the same methods
-#      and redirect the lookup: every case passes and nothing fails to verify.
+#      and redirect the lookup: every case passes and nothing fails to verify. The refused callback is reported as handed
+#      to the fallback (INFO, naming the helper lithium changed), not as a warning that nothing does the work.
 # GATE-PARALLEL: rundirs=server-hopper-m52 mem=2000
 set -uo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/lib.sh"
@@ -106,7 +107,7 @@ resolved positive
 check "positive: the hopper's fallback seam is in place" 'Hopper\] HopperBlockEntity.ejectItems and suckInItems ask Fabric' "$RESULTS/positive.log"
 check "positive: both fallbacks stand down for fabric-transfer's own callbacks" 'Forbric/Mixin\] net.minecraft.world.level.block.entity.HopperBlockEntity stands down 2 older fallback' "$RESULTS/positive.log"
 check_absent "positive: fabric-transfer's own callbacks moved every item, the fallback none" "Hopper\] a hopper .* Fabric storage .* through Fabric's own lookup" "$RESULTS/positive.log"
-check_absent "positive: fabric-transfer's callbacks were never refused" 'composite lookup final contract is unavailable or changed' "$RESULTS/positive.log"
+check_absent "positive: fabric-transfer's callbacks were never refused" 'composite lookup final contract (is unavailable or changed|refused the source callback)' "$RESULTS/positive.log"
 check_absent "positive: no verifier error" 'VerifyError|Exception stopping' "$RESULTS/positive.log"
 
 step "2. fallback: fabric-transfer's callbacks left where they cannot attach, the kernel's fallback alone"
@@ -141,6 +142,8 @@ else
   # lithium redirects the lookup inside getSourceContainerOrHandler, so fabric-transfer's extract callback is refused
   # at its call (its helper body changed) and the fallback, asking the same question, extracts instead.
   check "lithium: where fabric-transfer's callback is refused, the fallback extracts" "Hopper\] a hopper extracted from Fabric storage .* through Fabric's own lookup" "$RESULTS/lithium.log"
+  check_absent "lithium: the refused callback is not warned about" 'composite lookup final contract is unavailable or changed' "$RESULTS/lithium.log"
+  check "lithium: the refused callback is handed to the host's fallback" 'composite lookup final contract refused the source callback .* kernel fallback in its host' "$RESULTS/lithium.log"
   check_absent "lithium: no verifier error" 'VerifyError|Exception stopping' "$RESULTS/lithium.log"
 fi
 
