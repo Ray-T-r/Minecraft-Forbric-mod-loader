@@ -42,6 +42,13 @@ import net.forbric.kernel.transform.BlockSoundQueryInjector;
  * run must say exactly that: both frames composed in vanilla's order, the passed state honoured, only the step method the
  * selectors name, the captures read at their proven slots. With {@code -Dforbric.entitySoundCallbacks=off} the wraps bind
  * nothing on the merged classes and the run says something else.
+ *
+ * <p>A second run takes three more mods, each written with another kind of injector at these sounds: one wraps the
+ * PLAYBACK — vanilla's {@code this.playSound(...)}, which NeoForge moved into the block's default sound methods together
+ * with the query — of both the step and the landing, capturing the state and changing the sound and volume it passes on;
+ * one modifies the queried group's value ({@code @ModifyExpressionValue}) with the step's position captured; one redirects
+ * the query in the combination and muffled steps and at the landing ({@code @Redirect}), the landing's y captured. The
+ * merged run must make vanilla's sounds again, and switched off it must not.
  */
 class EntitySoundCallbackParityWeaveTest {
 	private static final Path SOURCES = Path.of("src/test/resources/weave/soundparity");
@@ -51,6 +58,17 @@ class EntitySoundCallbackParityWeaveTest {
 			new WeaveHarness.Config("echoes.mixins.json", "echoes", Ecosystem.FABRIC),
 			new WeaveHarness.Config("chime.mixins.json", "chime", Ecosystem.FABRIC),
 			new WeaveHarness.Config("thud.mixins.json", "thud", Ecosystem.FABRIC));
+	/** The playback wraps, the value modifier and the redirects: other kinds of injector at the same sounds. */
+	private static final List<WeaveHarness.Config> KINDS = List.of(
+			new WeaveHarness.Config("hush.mixins.json", "hush", Ecosystem.FABRIC),
+			new WeaveHarness.Config("snow.mixins.json", "snow", Ecosystem.FABRIC),
+			new WeaveHarness.Config("source.mixins.json", "source", Ecosystem.FABRIC));
+	/**
+	 * Vanilla with those: the step's group modified then its sound marked and doubled by the playback wrap; the combination
+	 * and muffled steps answered by the redirect and played unwrapped; the landing redirected at y 69, then marked felt.
+	 */
+	private static final String KINDS_VANILLA = WeaveHarnessMain.DONE
+			+ " stone+snow64~plain 0.3, cloth+snow64~felt 0.3, stone+source 0.15, cloth+source 0.05, cloth+source@69~felt 0.5";
 	/** Either nesting of the two step wraps; vanilla decides which, and the merged run must agree with it. */
 	private static final List<String> VANILLA_ORDERS = List.of(
 			WeaveHarnessMain.DONE + " stone+chime64+echo 0.15, wool+chime64+echo 0.15, stone 0.15, cloth 0.05, cloth@3,-6 0.5",
@@ -58,12 +76,13 @@ class EntitySoundCallbackParityWeaveTest {
 
 	@TempDir static Path work;
 	private static Path merged;
-	private static WeaveHarness.Result vanillaRun, mergedRun, offRun;
+	private static WeaveHarness.Result vanillaRun, mergedRun, offRun, kindsVanillaRun, kindsMergedRun, kindsOffRun;
 
 	@BeforeAll static void weave() throws Exception {
 		List<Path> common = sources("common"), mods = sources("mods");
 		Map<String, Path> configs = new LinkedHashMap<>();
 		for (WeaveHarness.Config config : CONFIGS) configs.put(config.name(), SOURCES.resolve("mods").resolve(config.name()));
+		for (WeaveHarness.Config config : KINDS) configs.put(config.name(), SOURCES.resolve("mods").resolve(config.name()));
 		List<Path> vanillaSources = new ArrayList<>(common);
 		vanillaSources.addAll(sources("vanilla"));
 		vanillaSources.addAll(mods);
@@ -88,13 +107,17 @@ class EntitySoundCallbackParityWeaveTest {
 		// The kernel's game-side hooks the adapted code reaches; the boot-side scope resolves from source, not packed.
 		mergedSources.add(Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelWrapOperations.java"));
 		mergedSources.add(Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelBlockSoundQuery.java"));
+		mergedSources.add(Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelBlockSoundPlayback.java"));
 		merged = WeaveHarness.fixture(work, "soundparity-merged", mergedSources, mergedResources,
 				List.of("-g", "-sourcepath", "src/main/java", "-implicit:none"));
 		PreMixinFixture.transform(merged, BlockSoundQueryInjector.TARGET, new BlockSoundQueryInjector(), EnvType.SERVER);
 
-		vanillaRun = run(vanilla, "vanilla", Map.of());
-		mergedRun = run(merged, "merged", Map.of());
-		offRun = run(merged, "merged-off", Map.of(MixinEntitySoundCallbackAdapter.PROPERTY, "off"));
+		vanillaRun = run(vanilla, "vanilla", CONFIGS, Map.of());
+		mergedRun = run(merged, "merged", CONFIGS, Map.of());
+		offRun = run(merged, "merged-off", CONFIGS, Map.of(MixinEntitySoundCallbackAdapter.PROPERTY, "off"));
+		kindsVanillaRun = run(vanilla, "kinds-vanilla", KINDS, Map.of());
+		kindsMergedRun = run(merged, "kinds-merged", KINDS, Map.of());
+		kindsOffRun = run(merged, "kinds-merged-off", KINDS, Map.of(MixinEntitySoundCallbackAdapter.PROPERTY, "off"));
 	}
 
 	@Test void vanillaNestsBothStepWrapsAndLandsWithTheCapturedCoordinates() {
@@ -120,6 +143,28 @@ class EntitySoundCallbackParityWeaveTest {
 		assertNotEquals(probeLine(vanillaRun), probeLine(offRun), offRun.describe());
 		assertEquals(List.of("chime", "echoes", "thud"), losses(offRun).stream().map(WeaveHarness.Finding::modId).sorted().toList(),
 				offRun.describe());
+	}
+
+	@Test void vanillaPlaysEveryKindOfInjectorAtTheSounds() {
+		assertTrue(kindsVanillaRun.printedLine(KINDS_VANILLA), kindsVanillaRun.describe());
+		assertEquals(List.of(), losses(kindsVanillaRun), kindsVanillaRun.describe());
+	}
+
+	/** The playback wraps, the value modifier and the redirects land where NeoForge plays and asks: vanilla's sounds again. */
+	@Test void theMergedGameMakesVanillasSoundsForEveryKindOfInjector() throws Exception {
+		assertEquals(probeLine(kindsVanillaRun), probeLine(kindsMergedRun), kindsMergedRun.describe());
+		assertEquals(List.of(), losses(kindsMergedRun), "findings " + kindsMergedRun.findings() + "\n" + kindsMergedRun.describe());
+		WeaveHarness.assertWovenAndVerified(kindsMergedRun, ENTITY, merged);
+		WeaveHarness.assertWovenAndVerified(kindsMergedRun, LIVING, merged);
+		assertEquals(List.of("playStepSound"), hostsCalling(kindsMergedRun, ENTITY, List.of("hush", "snow")));
+		assertEquals(List.of("playCombinationStepSounds", "playMuffledStepSound"), hostsCalling(kindsMergedRun, ENTITY, List.of("source")));
+		assertEquals(List.of("playBlockFallSound"), hostsCalling(kindsMergedRun, LIVING, List.of("hush", "source")));
+	}
+
+	@Test void switchedOffEveryKindOfInjectorIsLost() {
+		assertNotEquals(probeLine(kindsVanillaRun), probeLine(kindsOffRun), kindsOffRun.describe());
+		assertEquals(List.of("hush", "snow", "source"), losses(kindsOffRun).stream().map(WeaveHarness.Finding::modId).distinct().sorted().toList(),
+				kindsOffRun.describe());
 	}
 
 	private static String probeLine(WeaveHarness.Result run) {
@@ -154,7 +199,7 @@ class EntitySoundCallbackParityWeaveTest {
 		}
 	}
 
-	private static WeaveHarness.Result run(Path fixture, String label, Map<String, String> properties) throws Exception {
-		return WeaveHarness.run(work, label, fixture, CONFIGS, List.of(), EnvType.SERVER, "fixture.soundparity.Probe", "probe", properties);
+	private static WeaveHarness.Result run(Path fixture, String label, List<WeaveHarness.Config> configs, Map<String, String> properties) throws Exception {
+		return WeaveHarness.run(work, label, fixture, configs, List.of(), EnvType.SERVER, "fixture.soundparity.Probe", "probe", properties);
 	}
 }

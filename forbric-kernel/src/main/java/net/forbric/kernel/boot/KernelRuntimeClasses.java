@@ -327,6 +327,7 @@ public final class KernelRuntimeClasses {
 		CLASSES.put("net.forbric.kernel.runtime.KernelClientReloadNames", new Entry(Origin.COMPILED, List.of()));
 		CLASSES.put("net.forbric.kernel.runtime.KernelServerReloadNames", new Entry(Origin.COMPILED, List.of()));
 		CLASSES.put("net.forbric.kernel.runtime.KernelBlockSoundQuery", new Entry(Origin.COMPILED, List.of()));
+		CLASSES.put("net.forbric.kernel.runtime.KernelBlockSoundPlayback", new Entry(Origin.COMPILED, List.of()));
 		CLASSES.put("net.forbric.kernel.runtime.KernelHudContextQuery", new Entry(Origin.COMPILED, List.of()));
 		// A write to a frozen built-in registry before Fabric's registry freeze point (FabricRegistryWindow), asked from
 		// MappedRegistry.validateWrite; its descriptor names only Object.

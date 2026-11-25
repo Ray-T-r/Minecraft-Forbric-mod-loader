@@ -1,0 +1,1 @@
+{"required": true, "package": "net.hush.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["StepHushMixin", "FallHushMixin"], "injectors": {"defaultRequire": 1}}

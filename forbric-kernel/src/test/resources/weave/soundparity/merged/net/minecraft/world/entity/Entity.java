@@ -1,6 +1,7 @@
 package net.minecraft.world.entity;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.sounds.SoundEvent;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -39,6 +40,11 @@ public class Entity {
 		this.z = z;
 	}
 
+	/** Plays a sound at the entity: the level records it with its volume. */
+	public void playSound(SoundEvent sound, float volume, float pitch) {
+		level.sounds.add(sound.name() + " " + volume);
+	}
+
 	protected void playStepSound(BlockPos pos, BlockState state) {
 		state.playStepSound(this.level(), pos, this, 0.15F, 1.0F);
 	}
@@ -55,6 +61,11 @@ public class Entity {
 	/** A sound the platform did not move: both shapes ask the state here themselves. */
 	protected void playPlaceSound(BlockState state) {
 		this.level().playSound(this, null, state.getSoundType(), 1.0F, 1.0F);
+	}
+
+	/** A sound the entity plays on itself on both shapes: the platform moved nothing here. */
+	protected void playAmbientSound() {
+		this.playSound(new SoundEvent("ambient"), 1.0F, 1.0F);
 	}
 
 	/** One step onto {@code state}, as movement makes it. */

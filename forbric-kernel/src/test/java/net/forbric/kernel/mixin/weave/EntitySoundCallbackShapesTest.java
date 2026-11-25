@@ -32,6 +32,12 @@ import net.forbric.kernel.mixin.MixinEntitySoundCallbackAdapter;
  * listed in any order — each moved onto the playback call of exactly the method its selector names, each capture reading
  * the slot proved to hold the same value. And what it leaves byte-for-byte alone: the same wrap in a method the platform
  * did not move, a wrap written for a method that never played a sound, and a capture the vanilla body cannot resolve.
+ *
+ * <p>The same for the other kinds of injector at these sounds: a {@code @ModifyExpressionValue} or {@code @Redirect} of the
+ * query, and a {@code @WrapOperation} of the playback vanilla made on the entity itself ({@code this.playSound}), which
+ * NeoForge's block plays inside its own sound method. Each becomes a wrap of the native playback call in the methods its
+ * selector names; a playback wrap where the platform still plays on the entity, or one asking for {@code @Share}d state,
+ * is left as written.
  */
 class EntitySoundCallbackShapesTest {
 	private static final Path SOURCES = Path.of("src/test/resources/weave/soundparity");
@@ -103,6 +109,80 @@ class EntitySoundCallbackShapesTest {
 		byte[] before = bytes(node);
 		assertEquals(0, MixinEntitySoundCallbackAdapter.adapt(node, MERGED, NATIVE));
 		assertArrayEquals(before, bytes(node));
+	}
+
+	/** A value modifier and a redirect of the query: each a wrap of the playback in exactly the methods its selector names. */
+	@Test void queryValueModifiersAndRedirectsMoveOntoThePlaybackTheirSelectorsName() throws Exception {
+		Map<String, Object[]> expected = Map.of(
+				"org/example/snow/mixin/StepSnowMixin", new Object[] {STEP, List.of("playStepSound(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V")},
+				"org/example/source/mixin/StepSourceMixin", new Object[] {STEP, List.of(
+						"playCombinationStepSounds(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;)V",
+						"playMuffledStepSound(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;)V")},
+				"org/example/source/mixin/FallSourceMixin", new Object[] {FALL, List.of("playBlockFallSound()V")});
+		for (var entry : expected.entrySet()) {
+			ClassNode node = read(merged, entry.getKey());
+			assertEquals(1, MixinEntitySoundCallbackAdapter.adapt(node, MERGED, NATIVE), entry.getKey());
+			MethodNode wrapper = injector(node);
+			assertEquals(entry.getValue()[0], target(wrapper), entry.getKey());
+			assertEquals(entry.getValue()[1], value(wrapper, "method"), entry.getKey());
+			assertEquals(0, node.methods.stream().filter(m -> m.visibleAnnotations != null && m.visibleAnnotations.stream()
+					.anyMatch(a -> a.desc.endsWith("/ModifyExpressionValue;") || a.desc.endsWith("/Redirect;"))).count(), entry.getKey() + ": the original injector is gone");
+			verify(node);
+			assertEquals(0, MixinEntitySoundCallbackAdapter.adapt(node, MERGED, NATIVE), entry.getKey() + " idempotence");
+		}
+	}
+
+	/**
+	 * Wraps of vanilla's {@code this.playSound(...)}: onto the playback call, each capture at the slot proved to hold it — the
+	 * step's state argument (slot 2), the landing's one state local (slot 5 in the merged body, past NeoForge's BlockPos).
+	 */
+	@Test void playbackWrapsMoveOntoThePlaybackCallWithTheirCaptures() throws Exception {
+		Map<String, Object[]> expected = Map.of(
+				"net/hush/mixin/StepHushMixin", new Object[] {STEP, "playStepSound(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V", 2},
+				"net/hush/mixin/FallHushMixin", new Object[] {FALL, "playBlockFallSound()V", 5});
+		for (var entry : expected.entrySet()) {
+			ClassNode node = read(merged, entry.getKey());
+			assertEquals(1, MixinEntitySoundCallbackAdapter.adapt(node, MERGED, NATIVE), entry.getKey());
+			MethodNode wrapper = injector(node);
+			assertEquals(entry.getValue()[0], target(wrapper), entry.getKey());
+			assertEquals(List.of(entry.getValue()[1]), value(wrapper, "method"), entry.getKey());
+			assertEquals(List.of(entry.getValue()[2]), localSlots(wrapper), entry.getKey());
+			verify(node);
+			assertEquals(0, MixinEntitySoundCallbackAdapter.adapt(node, MERGED, NATIVE), entry.getKey() + " idempotence");
+		}
+	}
+
+	@Test void playbackLookAlikesAreLeftExactlyAsWritten() throws Exception {
+		for (String mixin : List.of(
+				"org/example/ambient/mixin/AmbientMixin",        // the platform still plays this one on the entity: it binds as written
+				"org/example/shared/mixin/SharedStepMixin")) {  // @Share state a frame opened elsewhere cannot serve
+			ClassNode node = read(merged, mixin);
+			byte[] before = bytes(node);
+			assertEquals(0, MixinEntitySoundCallbackAdapter.adapt(node, MERGED, NATIVE), mixin);
+			assertArrayEquals(before, bytes(node), mixin);
+		}
+	}
+
+	private static final String STEP = "Lnet/minecraft/world/level/block/state/BlockState;playStepSound(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/Entity;FF)V";
+	private static final String FALL = "Lnet/minecraft/world/level/block/state/BlockState;playFallSound(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/LivingEntity;)V";
+
+	/** The wrap's one point's target. */
+	private static Object target(MethodNode wrapper) {
+		Object at = value(wrapper, "at");
+		AnnotationNode point = (AnnotationNode) (at instanceof List<?> list ? list.getFirst() : at);
+		for (int i = 0; i + 1 < point.values.size(); i += 2) if (point.values.get(i).equals("target")) return point.values.get(i + 1);
+		return null;
+	}
+
+	/** The slots of the wrap's {@code @Local} captures, in parameter order. */
+	private static List<Integer> localSlots(MethodNode wrapper) {
+		List<Integer> slots = new ArrayList<>();
+		if (wrapper.invisibleParameterAnnotations == null) return slots;
+		for (List<AnnotationNode> annotations : wrapper.invisibleParameterAnnotations) {
+			if (annotations == null) continue;
+			for (AnnotationNode annotation : annotations) if (annotation.desc.equals(LOCAL)) slots.add((Integer) annotation.values.get(1));
+		}
+		return slots;
 	}
 
 	private static MethodNode injector(ClassNode node) {
