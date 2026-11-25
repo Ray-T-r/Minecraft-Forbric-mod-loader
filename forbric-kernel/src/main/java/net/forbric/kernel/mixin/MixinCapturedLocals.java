@@ -109,6 +109,29 @@ public final class MixinCapturedLocals {
 		AbstractInsnNode nativePoint = nativePoints.getFirst();
 		AbstractInsnNode mergedPoint = mergedPoint(at, originalOwner, before, nativePoint, currentOwner, after);
 		if (mergedPoint == null) return null;
+		Map<Integer, Integer> result = captured(handler, originalOwner.name, before, nativePoint, currentOwner.name, after, mergedPoint);
+		Frame<SourceValue>[] mergedFrames = result == null ? null : sources(currentOwner.name, after);
+		if (mergedFrames == null) return null;
+		int mergedAt = after.instructions.indexOf(mergedPoint);
+		// Where the current body lists the same locals in front, the capture still matches as written: nothing to change.
+		Frame<SourceValue> mergedFrame = mergedFrames[mergedAt];
+		List<Integer> listed = new ArrayList<>();
+		for (int slot = firstLocal(after); mergedFrame != null && slot < mergedFrame.getLocals() && listed.size() < result.size(); slot++) {
+			SourceValue held = mergedFrame.getLocal(slot);
+			if (held != null && !held.insns.isEmpty() && inScope(after, slot, mergedAt)) listed.add(slot);
+		}
+		if (listed.equals(new ArrayList<>(result.values()))) return null;
+		return result;
+	}
+
+	/**
+	 * Handler parameter → current slot for every parameter the handler captures the old way (after its callback, up to its
+	 * first sugared one), read at {@code nativePoint} of {@code before} and found, by the expression each holds there, at
+	 * {@code mergedPoint} of {@code after} — a point the caller has proved stands for the native one. Null when the handler
+	 * captures nothing or any captured parameter is not proved.
+	 */
+	static Map<Integer, Integer> captured(MethodNode handler, String originalOwner, MethodNode before, AbstractInsnNode nativePoint, String currentOwner,
+			MethodNode after, AbstractInsnNode mergedPoint) {
 		Type[] params = Type.getArgumentTypes(handler.desc);
 		int callback = -1;
 		for (int p = 0; p < params.length; p++) {
@@ -122,11 +145,12 @@ public final class MixinCapturedLocals {
 			captured.add(p);
 		}
 		if (captured.isEmpty()) return null;
-		Map<Integer, NativeCallChanges.Expr> was = NativeCallChanges.localsAt(originalOwner.name, before, nativePoint);
-		Map<Integer, NativeCallChanges.Expr> now = NativeCallChanges.localsAt(currentOwner.name, after, mergedPoint);
-		Frame<SourceValue>[] nativeFrames = sources(originalOwner.name, before), mergedFrames = sources(currentOwner.name, after);
-		if (was == null || now == null || nativeFrames == null || mergedFrames == null) return null;
+		Map<Integer, NativeCallChanges.Expr> was = NativeCallChanges.localsAt(originalOwner, before, nativePoint);
+		Map<Integer, NativeCallChanges.Expr> now = NativeCallChanges.localsAt(currentOwner, after, mergedPoint);
+		Frame<SourceValue>[] nativeFrames = sources(originalOwner, before);
+		if (was == null || now == null || nativeFrames == null) return null;
 		int nativeAt = before.instructions.indexOf(nativePoint), mergedAt = after.instructions.indexOf(mergedPoint);
+		if (nativeAt < 0 || mergedAt < 0) return null;
 		// The locals Mixin lists at the native point: every slot past the arguments holding a value there and in scope, in
 		// slot order (the second half of a long or double holds none). Each of the ones captured must have an expression.
 		Frame<SourceValue> nativeFrame = nativeFrames[nativeAt];
@@ -156,14 +180,6 @@ public final class MixinCapturedLocals {
 			if (result.containsValue(found)) return null;
 			result.put(parameter, found);
 		}
-		// Where the current body lists the same locals in front, the capture still matches as written: nothing to change.
-		Frame<SourceValue> mergedFrame = mergedFrames[mergedAt];
-		List<Integer> listed = new ArrayList<>();
-		for (int slot = firstLocal(after); mergedFrame != null && slot < mergedFrame.getLocals() && listed.size() < captured.size(); slot++) {
-			SourceValue held = mergedFrame.getLocal(slot);
-			if (held != null && !held.insns.isEmpty() && inScope(after, slot, mergedAt)) listed.add(slot);
-		}
-		if (listed.equals(new ArrayList<>(result.values()))) return null;
 		return result;
 	}
 

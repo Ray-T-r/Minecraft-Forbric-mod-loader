@@ -1,0 +1,1 @@
+{"required": true, "package": "io.chisel.split.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["PickMixin"], "injectors": {"defaultRequire": 1}}
