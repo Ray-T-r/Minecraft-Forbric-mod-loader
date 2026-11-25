@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.function.Function;
 
 import net.forbric.kernel.util.Caught;
+import net.forbric.kernel.util.ForbricLog;
 
 /**
  * Runs one NeoForge mod-loading phase the way NeoForge's {@code ModLoader.dispatchParallelTask} runs it: every mod on
@@ -65,6 +66,19 @@ import net.forbric.kernel.util.Caught;
  * leaves in the found order, cannot deadlock the phase. With dependency ordering off ({@code -Dforbric.modOrder=name})
  * the mods run one after another in the given order, on the same workers.
  *
+ * <p><b>While Fabric's registry window is open</b> ({@link FabricRegistryWindow}: Fabric mods installed, Fabric's registry
+ * freeze point not reached) a phase runs its mods one after another instead: each task waits for the one before it, in
+ * the given (dependency) order, on the same workers, each with its own mod active. In that window a write to a frozen
+ * built-in registry reopens it on whichever thread writes, and {@code MappedRegistry} takes no two writers at once — the
+ * next id is {@code byId.size()}, its maps are unsynchronised. Natively the two never meet: NeoForge's registries are
+ * frozen while its phases run in parallel, and Fabric runs every entrypoint on one thread. Here a NeoForge constructor
+ * that wakes a Fabric class writing from its initialiser, next to another doing the same, broke the registry (measured:
+ * two writers of 50 000 {@code minecraft:custom_stat} entries each left 26 665 duplicate ids and 12 931 entries missing,
+ * and the server stopped on a holder with no value). One after another is a schedule native NeoForge produces too, with a
+ * pool of one thread. In practice that is mod construction and {@code FMLConstructModEvent}; the setup, IMC and
+ * load-complete phases come after the freeze point and stay parallel. {@code -Dforbric.registryWindowSerialPhases=off}
+ * keeps every phase parallel.
+ *
  * <p><b>What it does not change.</b> A mod's failure is not handled here: the body's throw is handed back to the caller,
  * per mod and in the given order, and the caller decides what a failure means exactly as it did when it ran the body
  * itself. A mod whose dependency failed still runs, as before (natively it is skipped, because natively the boot stops).
@@ -74,6 +88,8 @@ import net.forbric.kernel.util.Caught;
  */
 public final class NeoParallelDispatch {
 	private static final String WORK_MANAGER = "net.neoforged.fml.ModWorkManager";
+	/** {@code -Dforbric.registryWindowSerialPhases=off}: a phase that starts while Fabric's registry window is open stays parallel. */
+	public static final String SERIAL_SWITCH = "forbric.registryWindowSerialPhases";
 
 	private NeoParallelDispatch() {
 	}
@@ -108,6 +124,9 @@ public final class NeoParallelDispatch {
 	 * <p>Items may share an id (two {@code @Mod} classes of one mod): they run one after another in the given order, and a
 	 * mod waiting for that id waits for the last of them.
 	 *
+	 * <p>A phase that starts while Fabric's registry window is open runs one after another, as with {@code after} null
+	 * (see the class comment).
+	 *
 	 * @param executor where the bodies run; {@code null} runs them here, in order
 	 * @param items    the mods, in the order the phase walks them (dependency order)
 	 * @param after    {@code after.get(x)}: the ids that must not start before {@code x} has finished
@@ -121,7 +140,8 @@ public final class NeoParallelDispatch {
 		Executor where = executor != null ? executor : Runnable::run;
 		List<String> ids = new ArrayList<>(items.size());
 		for (T item : items) ids.add(idOf.apply(item));
-		Map<String, Set<String>> waits = after == null ? null : waitsFor(ids, after);
+		Map<String, Set<String>> waits = after == null || oneWriterAtATime(executor, new HashSet<>(ids).size())
+				? null : waitsFor(ids, after);
 
 		Map<String, CompletableFuture<Void>> latest = new HashMap<>();
 		List<CompletableFuture<Void>> all = new ArrayList<>(items.size());
@@ -177,6 +197,23 @@ public final class NeoParallelDispatch {
 			failures.add(cause);
 		}
 		return failures;
+	}
+
+	/**
+	 * Whether a phase that would run its mods side by side runs them one after another instead, because Fabric's registry
+	 * window is open (see the class comment); says so when it does. Not for a phase that is one after another anyway: no
+	 * pool, or a single mod.
+	 */
+	private static boolean oneWriterAtATime(Executor executor, int mods) {
+		if (executor == null || mods < 2 || !FabricRegistryWindow.isOpen()) return false;
+		String setting = System.getProperty(SERIAL_SWITCH, "on");
+		if ("off".equalsIgnoreCase(setting) || "false".equalsIgnoreCase(setting)) return false;
+		ForbricLog.info("[Forbric/Lifecycle] %d NeoForge mod(s) take this phase one after another, in dependency order, on the "
+				+ "modloading-worker pool: Fabric's registry window is open — the built-in registries stay writable until "
+				+ "Fabric's registry freeze point, from whichever worker writes — and MappedRegistry takes no two writers at "
+				+ "once; a NeoForge pool of one thread schedules it the same way (-D%s=off runs them side by side)", mods,
+				SERIAL_SWITCH);
+		return true;
 	}
 
 	/**
