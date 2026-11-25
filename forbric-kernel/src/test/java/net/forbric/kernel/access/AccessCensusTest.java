@@ -185,4 +185,25 @@ class AccessCensusTest {
 		assertEquals(false, AccessCensus.retypedByAnEcosystem(List.of("Lnet/minecraftforge/common/util/ClearableLazy;")),
 				"no class of this instance is MinecraftForge's");
 	}
+
+	/**
+	 * A Fabric widener's method line naming a method vanilla declares and NeoForge's game does not (a fabric row of the
+	 * native-only census: vanilla's six-argument item-group constructor) is told apart from a line stale on every loader:
+	 * its own loader widens it. Not a field line, not a transformer line, not a method the census does not list.
+	 */
+	@Test
+	void aWidenerLineNamingAVanillaMethodTheBaseLacksIsNotStaleOnANativeLoader() {
+		String tab = "net/minecraft/world/item/CreativeModeTab";
+		String vanilla = "(Lnet/minecraft/world/item/CreativeModeTab$Row;ILnet/minecraft/world/item/CreativeModeTab$Type;"
+				+ "Lnet/minecraft/network/chat/Component;Ljava/util/function/Supplier;"
+				+ "Lnet/minecraft/world/item/CreativeModeTab$DisplayItemsGenerator;)V";
+		assertTrue(AccessCensus.namesVanillaMethodTheBaseLacks(new AccessCensus.Unmatched("AW", "groups.jar",
+				"method " + tab + " <init> " + vanilla, false, true)));
+		assertEquals(false, AccessCensus.namesVanillaMethodTheBaseLacks(new AccessCensus.Unmatched("AW", "groups.jar",
+				"method " + tab + " <init> (I)V", false, true)), "a method vanilla does not declare either");
+		assertEquals(false, AccessCensus.namesVanillaMethodTheBaseLacks(new AccessCensus.Unmatched("AW", "groups.jar",
+				"field " + tab + " <init> " + vanilla, false, true)), "a field line");
+		assertEquals(false, AccessCensus.namesVanillaMethodTheBaseLacks(new AccessCensus.Unmatched("AT", "groups.jar",
+				"method " + tab + " <init> " + vanilla, false, true)), "a NeoForge mod's transformer is written against NeoForge's game");
+	}
 }

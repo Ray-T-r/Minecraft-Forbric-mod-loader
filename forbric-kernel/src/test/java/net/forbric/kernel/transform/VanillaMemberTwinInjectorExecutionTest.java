@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -172,6 +173,95 @@ class VanillaMemberTwinInjectorExecutionTest {
 			assertSame(lacking, InjectorExecution.transform(twins, name, lacking, EnvType.CLIENT), name + " with the switch off");
 		}
 		assertEquals(0, twins.twinsAdded());
+	}
+
+	private static final String POOL = "net.minecraft.world.level.storage.loot.Pool";
+	/** Census rows over a stand-in: a constructor and a static method NeoForge re-signed by appending emptyables only. */
+	private static final List<String> CENSUS = List.of(
+			"net/minecraft/world/level/storage/loot/Pool#<init>(Ljava/util/List;I)V -> (Ljava/util/List;ILjava/util/Optional;)V private",
+			"net/minecraft/world/level/storage/loot/Pool#describe(I)Ljava/lang/String; -> "
+					+ "(ILjava/util/OptionalInt;Ljava/util/OptionalLong;Ljava/util/OptionalDouble;)Ljava/lang/String; public static");
+
+	/**
+	 * A census row's twin, run: vanilla's constructor builds through NeoForge's with {@code this(…)}, and an appended
+	 * {@code Optional} arrives as its {@code empty()} — NeoForge's {@code orElse} on it would throw on a null — as do an
+	 * appended {@code OptionalInt}, {@code OptionalLong} and {@code OptionalDouble} of a static method. NeoForge's field
+	 * initialiser and its own constructor body run once.
+	 */
+	@Test
+	void aCensusRowsTwinHandsEachAppendedOptionalItsEmpty(@TempDir Path work) throws Throwable {
+		Map<String, byte[]> vanilla = InjectorExecution.compile(work.resolve("vanilla"), Map.of(POOL, """
+				package net.minecraft.world.level.storage.loot;
+				public class Pool {
+					private final java.util.List<String> entries;
+					private Pool(java.util.List<String> entries, int rolls) { this.entries = entries; }
+					public static String describe(int rolls) { return "vanilla " + rolls; }
+				}
+				"""));
+		Map<String, byte[]> genuine = InjectorExecution.compile(work.resolve("genuine"), Map.of(POOL, """
+				package net.minecraft.world.level.storage.loot;
+				public class Pool {
+					public static int built;
+					private final java.util.List<String> entries;
+					private final int rolls;
+					private final String name;
+					private final StringBuilder initialised = new StringBuilder("field initialiser ran");
+					private Pool(java.util.List<String> entries, int rolls, java.util.Optional<String> name) {
+						this.entries = entries;
+						this.rolls = rolls;
+						this.name = name.orElse(null);
+						built++;
+					}
+					public static String describe(int rolls, java.util.OptionalInt bonus, java.util.OptionalLong seed,
+							java.util.OptionalDouble weight) {
+						return rolls + ":" + bonus.isPresent() + seed.isPresent() + weight.isPresent();
+					}
+				}
+				"""));
+		List<VanillaMemberTwinInjector.Row> rows = VanillaMemberTwinInjector.parseCensus(CENSUS);
+		assertEquals(2, rows.size(), rows.toString());
+		VanillaMemberTwinInjector twins = new VanillaMemberTwinInjector(owner -> node(vanilla.get(owner)), rows);
+		String internal = POOL.replace('.', '/');
+		byte[] twinned = InjectorExecution.transform(twins, POOL, genuine.get(internal), EnvType.CLIENT);
+		assertNotSame(genuine.get(internal), twinned, "the twins landed");
+		assertEquals(2, twins.twinsAdded());
+		ClassLoader loader = InjectorExecution.load(Map.of(internal, twinned));
+		assertEquals("", InjectorExecution.verify(twinned, loader));
+
+		Class<?> pool = loader.loadClass(POOL);
+		java.lang.reflect.Constructor<?> constructor = pool.getDeclaredConstructor(List.class, int.class);
+		assertTrue(java.lang.reflect.Modifier.isPrivate(constructor.getModifiers()), "vanilla's access");
+		constructor.setAccessible(true);
+		Object built = constructor.newInstance(List.of("entry"), 3);
+		assertEquals(1, InjectorExecution.getStatic(pool, "built"), "NeoForge's constructor ran once");
+		assertEquals(List.of("entry"), field(built, "entries"));
+		assertEquals(3, field(built, "rolls"));
+		assertNull(field(built, "name"), "an empty Optional, not a null that orElse would throw on");
+		assertEquals("field initialiser ran", String.valueOf(field(built, "initialised")));
+		assertEquals("4:falsefalsefalse", InjectorExecution.invokeStatic(pool, "describe", 4), "each appended Optional* is empty");
+	}
+
+	/** Only an appended {@code Optional} has a value meaning "not given": a census line appending anything else is no row. */
+	@Test
+	void aCensusLineAppendingAnythingButAnOptionalIsNoRow() {
+		assertEquals(List.of(), VanillaMemberTwinInjector.parseCensus(List.of(
+				"# a comment",
+				"a/B#m(I)V -> (IZ)V public",
+				"a/B#m(I)V -> (ILjava/util/Optional;Z)V public",
+				"a/B#m(I)V -> (Ljava/util/Optional;I)V public",
+				"a/B#m(I)I -> (ILjava/util/Optional;)V public",
+				"a/B#m(I)V -> (I)V public",
+				"not a row")));
+		VanillaMemberTwinInjector.Row row = VanillaMemberTwinInjector.parseCensus(List.of(
+				"a/B#<init>(I)V -> (ILjava/util/OptionalLong;)V protected")).getFirst();
+		assertEquals(new VanillaMemberTwinInjector.Row("a/B", VanillaMemberTwinInjector.Kind.DELEGATE, "<init>", "(I)V",
+				"(ILjava/util/OptionalLong;)V", org.objectweb.asm.Opcodes.ACC_PROTECTED, row.consumers()), row);
+	}
+
+	private static Object field(Object instance, String name) throws ReflectiveOperationException {
+		java.lang.reflect.Field field = instance.getClass().getDeclaredField(name);
+		field.setAccessible(true);
+		return field.get(instance);
 	}
 
 	private static Map<String, byte[]> compile(Path work, Map<String, String> classes) throws Exception {

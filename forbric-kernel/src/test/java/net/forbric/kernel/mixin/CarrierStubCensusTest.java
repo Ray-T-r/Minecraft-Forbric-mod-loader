@@ -130,6 +130,10 @@ class CarrierStubCensusTest {
 		// over NeoForge's widened overload, which NeoForge's own class has alone, as a body. A NeoForge mod's name-only
 		// selector ran there; read post-twin it would say stub, and such a selector would bind the twin.
 		assertRow(rows, "net/minecraft/world/item/AxeItem#evaluateNewBlockState(", "neo=overload-body");
+		// No constructor heads a row: a twin constructor forwards with this(…), which delegation() reads as a construction,
+		// so MixinStubRebind moves no injector off one (VanillaMemberTwinInjector's census twin of LootPool's five-argument
+		// constructor among them). A Fabric injector on vanilla's constructor binds the twin itself, after NeoForge's body ran.
+		assertTrue(rows.stream().noneMatch(r -> r.contains("#<init>(")), rows.toString());
 		// MinecraftForge's stubs are not NeoForge's: NeoForge kept PackDetector's and MultiPartModel's signatures as bodies.
 		for (String gone : List.of("net/minecraft/server/packs/repository/PackDetector#detectPackResources(",
 				"net/minecraft/client/renderer/block/dispatch/multipart/MultiPartModel#collectParts(")) {

@@ -371,6 +371,16 @@ public final class NativeAbsentTargets {
 	}
 
 	/**
+	 * Whether the shipped table lists {@code owner.name desc} as a method vanilla's own game — the Fabric platform's —
+	 * declares and the base's class does not: what a mod compiled against vanilla can name and NeoForge's game lacks. Only
+	 * the table is asked; whether this launch's base is the one it was derived from is the caller's to check.
+	 */
+	public static boolean vanillaOnly(String owner, String name, String desc) {
+		Rows rows = shipped().of(Ecosystem.FABRIC);
+		return rows != null && owner != null && name != null && desc != null && rows.lists(owner, name, desc);
+	}
+
+	/**
 	 * Whether native Mixin would drop this injector without a word on the mod's own platform too: its selectors all
 	 * name methods that platform's {@code owner} does not declare, and nothing makes it count.
 	 *

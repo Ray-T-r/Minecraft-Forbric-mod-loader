@@ -152,22 +152,28 @@ public final class AccessCensus {
 			restored = RESTORED.size();
 		}
 		ForbricLog.info("[Forbric/Access] replayed %d previously unmatched directive(s) on restored members", restored);
-		int at = 0, retyped = 0, unjudged = 0;
+		int at = 0, retyped = 0, unjudged = 0, vanillaLost = 0;
 		for (Unmatched u : all) {
 			if ("AT".equals(u.kind())) at++;
 			if (u.retyped()) retyped++;
 			else if (u.namePresent()) unjudged++;
+			if (!u.retyped() && namesVanillaMethodTheBaseLacks(u)) vanillaLost++;
 		}
 		ForbricLog.info("[Forbric/Access] %d directive(s) matched nothing across %d transformed class(es) (%d AT, %d AW): "
 				+ "%d re-typed by an ecosystem, %d with the name present under another descriptor this Minecraft ships "
 				+ "(an overload it lacks, or the game's own drift — not judged), %d stale on this Minecraft as on a "
-				+ "native loader", all.size(), transformed,
-				at, all.size() - at, retyped, unjudged, all.size() - retyped - unjudged);
+				+ "native loader%s", all.size(), transformed,
+				at, all.size() - at, retyped, unjudged, all.size() - retyped - unjudged, vanillaLost == 0 ? ""
+						: "; " + vanillaLost + " of them name a vanilla method NeoForge's game dropped or re-signed, which a "
+								+ "native Fabric loader would widen");
 		for (Unmatched u : all) {
 			boolean carrier = u.source().startsWith("carrier:");
 			if (!u.retyped()) {
 				ForbricLog.info("[Forbric/Access] %s directive from %s names a member this Minecraft does not have (%s): %s%s",
-						u.kind(), u.source(), u.namePresent()
+						u.kind(), u.source(), namesVanillaMethodTheBaseLacks(u)
+								? "NeoForge's game dropped or re-signed vanilla's method, which native Fabric's game declares, so "
+										+ "a native Fabric loader widens it and this one cannot"
+								: u.namePresent()
 								? "the name is there under another descriptor this Minecraft ships, so a native "
 										+ "loader ignores the line the same way"
 								: "stale, ignored here as on a native loader", u.directive(),
@@ -183,6 +189,18 @@ public final class AccessCensus {
 						? "transformer" : "widener") + " names " + u.directive() + ", which an ecosystem re-typed");
 			}
 		}
+	}
+
+	/**
+	 * Whether {@code u} is an access widener's method line naming a method vanilla declares and NeoForge's game does not
+	 * (the native-only census's Fabric rows): a Fabric mod's widener is written against vanilla, so on its own loader the
+	 * line meets the method — not a stale line a native loader ignores too.
+	 */
+	static boolean namesVanillaMethodTheBaseLacks(Unmatched u) {
+		if (!"AW".equals(u.kind())) return false;
+		String[] words = u.directive().strip().split("\\s+");
+		return words.length == 4 && "method".equals(words[0])
+				&& net.forbric.kernel.mixin.NativeAbsentTargets.vanillaOnly(words[1], words[2], words[3]);
 	}
 
 	/** Package-private, for the tests. */

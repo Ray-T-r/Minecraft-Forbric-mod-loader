@@ -92,22 +92,85 @@ class VanillaMemberTwinInjectorTest {
 			// Loads in a JVM, frames and all, from the bytes the writer produced.
 			new ClassReader(out).accept(new org.objectweb.asm.util.CheckClassAdapter(new ClassWriter(0), false), 0);
 		}
-		assertEquals(VanillaMemberTwinInjector.ROWS.size(), twins.twinsAdded());
+		assertEquals(VanillaMemberTwinInjector.rows().size(), twins.twinsAdded());
 	}
 
-	/** A delegate is vanilla's signature forwarding to NeoForge's overload, its own arguments in place, nulls for the rest. */
+	/**
+	 * A delegate is vanilla's signature forwarding to NeoForge's overload, its own arguments in place, {@code empty()} for an
+	 * appended {@code Optional} and nulls for the rest — the census's rows among them, and a constructor through
+	 * {@code this(…)}.
+	 */
 	@Test void theDelegatesForwardToNeoForgesLiveOverloads() {
 		Function<String, byte[]> genuine = reader(GENUINE);
 		VanillaMemberTwinInjector twins = new VanillaMemberTwinInjector(vanilla());
-		for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.ROWS) {
+		assertTrue(VanillaMemberTwinInjector.rows().stream().anyMatch(r -> r.name().equals("<init>")
+				&& VanillaMemberTwinInjector.appendsOnlyEmptyables(r.desc(), r.live())), "premise: the census has a constructor row");
+		for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.rows()) {
 			if (row.kind() != VanillaMemberTwinInjector.Kind.DELEGATE) continue;
 			ClassNode after = node(twins.transform(row.owner().replace('/', '.'), genuine.apply(row.owner() + ".class"), null));
 			MethodNode stub = VanillaMemberTwinInjector.method(after, row.name(), row.desc());
 			List<MethodInsnNode> calls = new ArrayList<>();
 			for (AbstractInsnNode insn : stub.instructions) if (insn instanceof MethodInsnNode call) calls.add(call);
-			assertEquals(1, calls.size(), row.name());
-			assertEquals(row.owner(), calls.getFirst().owner);
-			assertEquals(row.live(), calls.getFirst().desc);
+			MethodInsnNode forward = calls.getLast();
+			assertEquals(row.owner(), forward.owner, row.name());
+			assertEquals(row.name(), forward.name);
+			assertEquals(row.live(), forward.desc);
+			if (row.name().equals("<init>")) assertEquals(Opcodes.INVOKESPECIAL, forward.getOpcode(), "a constructor forwards with this(…)");
+			// What NeoForge's overload takes beyond vanilla's own arguments, in order.
+			List<Type> appended = new ArrayList<>(List.of(Type.getArgumentTypes(row.live())));
+			for (Type own : Type.getArgumentTypes(row.desc())) appended.remove(own);
+			List<String> empties = new ArrayList<>();
+			for (Type type : appended) if (VanillaMemberTwinInjector.EMPTYABLE.contains(type.getDescriptor())) empties.add(type.getInternalName());
+			List<String> made = calls.subList(0, calls.size() - 1).stream().map(c -> c.owner + "." + c.name + c.desc).toList();
+			assertEquals(empties.stream().map(t -> t + ".empty()L" + t + ";").toList(), made,
+					row.name() + ": every Optional it appends is handed its empty(), nothing else is called");
+		}
+	}
+
+	/**
+	 * A vanilla constructor NeoForge re-signed by appending an {@code Optional}: {@code LootPool}'s five-argument one, which
+	 * the genuine base declares only with a sixth {@code Optional<String>} (and unwraps it with {@code orElse}, so a null
+	 * there is a NullPointerException). On the base's own class the injector gives vanilla's constructor back, with
+	 * vanilla's access, as {@code this(…)} with vanilla's five arguments and {@code Optional.empty()}, and the class still
+	 * verifies against the genuine game, its carrier and Minecraft's libraries. As shipped the class has no such constructor:
+	 * a vanilla-compiled {@code new LootPool(…)} is a NoSuchMethodError. (Running it needs the game bootstrapped — the
+	 * class's static initialiser builds registry codecs — so VanillaMemberTwinInjectorExecutionTest runs the same shape on a
+	 * stand-in.)
+	 */
+	@Test void vanillasConstructorOfAnOptionalAppendingOverloadIsGivenBackOnTheGenuineBase() throws Exception {
+		String pool = "net/minecraft/world/level/storage/loot/LootPool";
+		String numbers = "Lnet/minecraft/world/level/storage/loot/providers/number/NumberProvider;";
+		String vanillas = "(Ljava/util/List;Ljava/util/List;Ljava/util/List;" + numbers + numbers + ")V";
+		String neoforges = "(Ljava/util/List;Ljava/util/List;Ljava/util/List;" + numbers + numbers + "Ljava/util/Optional;)V";
+		byte[] raw = reader(GENUINE).apply(pool + ".class");
+		assertNull(VanillaMemberTwinInjector.method(node(raw), "<init>", vanillas), "premise: the genuine base lacks it");
+		assertNotNull(VanillaMemberTwinInjector.method(node(raw), "<init>", neoforges), "premise: NeoForge's overload is there");
+
+		byte[] twinned = new VanillaMemberTwinInjector(vanilla()).transform(pool.replace('/', '.'), raw, null);
+		MethodNode twin = VanillaMemberTwinInjector.method(node(twinned), "<init>", vanillas);
+		assertNotNull(twin, "vanilla's constructor is given back");
+		assertEquals(Opcodes.ACC_PRIVATE, twin.access & (Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED | Opcodes.ACC_PRIVATE),
+				"with vanilla's access (an access widener's replay widens it as on Fabric)");
+		List<String> body = new ArrayList<>();
+		for (AbstractInsnNode insn : twin.instructions) {
+			if (insn.getOpcode() < 0) continue;
+			String op = org.objectweb.asm.util.Printer.OPCODES[insn.getOpcode()];
+			if (insn instanceof org.objectweb.asm.tree.VarInsnNode load) body.add(op + " " + load.var);
+			else if (insn instanceof MethodInsnNode call) body.add(op + " " + call.owner + "." + call.name + call.desc);
+			else body.add(op);
+		}
+		assertEquals(List.of("ALOAD 0", "ALOAD 1", "ALOAD 2", "ALOAD 3", "ALOAD 4", "ALOAD 5",
+				"INVOKESTATIC java/util/Optional.empty()Ljava/util/Optional;", "INVOKESPECIAL " + pool + ".<init>" + neoforges,
+				"RETURN"), body, "this(the five arguments, Optional.empty())");
+
+		List<java.net.URL> urls = new ArrayList<>();
+		for (Path jar : List.of(GENUINE, NEO_RUNTIME)) urls.add(jar.toUri().toURL());
+		for (Path jar : net.forbric.kernel.linkcheck.game.GameLinkCheck.launchLibraries(TestFixtures.minecraftDir())) {
+			urls.add(jar.toUri().toURL());
+		}
+		try (java.net.URLClassLoader game = new java.net.URLClassLoader(urls.toArray(new java.net.URL[0]),
+				ClassLoader.getPlatformClassLoader())) {
+			assertEquals("", InjectorExecution.verify(twinned, game), "the class verifies against the genuine game");
 		}
 	}
 
@@ -173,7 +236,7 @@ class VanillaMemberTwinInjectorTest {
 		};
 		assertNull(gameResources.apply("META-INF/forbric/native-reference/FABRIC/index.tsv"),
 				"premise: neither the genuine base nor its carrier embeds a FABRIC index");
-		List<VanillaMemberTwinInjector.Row> copied = VanillaMemberTwinInjector.ROWS.stream()
+		List<VanillaMemberTwinInjector.Row> copied = VanillaMemberTwinInjector.rows().stream()
 				.filter(row -> row.kind() == VanillaMemberTwinInjector.Kind.VANILLA_BODY).toList();
 		assertEquals(5, copied.size(), "premise: five rows copy vanilla's body");
 		Path sidecar = TestFixtures.vanillaReference(GENUINE);
@@ -190,7 +253,7 @@ class VanillaMemberTwinInjectorTest {
 				MethodNode original = VanillaMemberTwinInjector.method(vanillaJar.apply(row.owner()), row.name(), row.desc());
 				assertEquals(opcodes(original), opcodes(copy), row.name() + " is vanilla's own body");
 			}
-			assertEquals(VanillaMemberTwinInjector.ROWS.size(), twins.twinsAdded(), "and every other row with them");
+			assertEquals(VanillaMemberTwinInjector.rows().size(), twins.twinsAdded(), "and every other row with them");
 			ClassNode funnelled = node(twins.transform(payload.replace('/', '.'), genuine.apply(payload + ".class"), null));
 			assertTrue(PayloadCodecFunnelInjector.repair(funnelled), "the funnel finds vanilla's codec overload");
 
@@ -230,7 +293,7 @@ class VanillaMemberTwinInjectorTest {
 		mixins.put("fabric-rendering GuiRendererMixin", fabricApiClass("fabric-rendering-v1", "net/fabricmc/fabric/mixin/client/rendering/GuiRendererMixin"));
 		mixins.put("fabric-rendering HudMixin", fabricApiClass("fabric-rendering-v1", "net/fabricmc/fabric/mixin/client/rendering/HudMixin"));
 		mixins.put("fixture AxeItem HEAD", headMixin(VanillaMemberTwinInjector.AXE, "evaluateNewBlockState",
-				VanillaMemberTwinInjector.ROWS.stream().filter(r -> r.owner().equals(VanillaMemberTwinInjector.AXE)).findFirst().orElseThrow().desc(), false));
+				VanillaMemberTwinInjector.rows().stream().filter(r -> r.owner().equals(VanillaMemberTwinInjector.AXE)).findFirst().orElseThrow().desc(), false));
 		mixins.put("fixture CustomPacketPayload$1 constructor RETURN", headMixin(VanillaMemberTwinInjector.PAYLOAD_CODEC, "<init>",
 				"(Ljava/util/Map;Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$FallbackProvider;)V", true));
 		mixins.put("fixture ParticleResources.getProviders HEAD", headMixin(VanillaMemberTwinInjector.PARTICLE_RESOURCES, "getProviders",
@@ -285,7 +348,7 @@ class VanillaMemberTwinInjectorTest {
 				continue;
 			}
 			for (String miss : with.unresolved()) {
-				for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.ROWS) {
+				for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.rows()) {
 					if (row.name().equals("<init>")) continue;
 					assertFalse(miss.contains(row.name()), "still unresolved on a twinned member: " + miss + "\n" + report);
 				}
@@ -382,12 +445,12 @@ class VanillaMemberTwinInjectorTest {
 
 	private static Set<String> owners() {
 		Set<String> owners = new LinkedHashSet<>();
-		for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.ROWS) owners.add(row.owner());
+		for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.rows()) owners.add(row.owner());
 		return owners;
 	}
 
 	private static List<VanillaMemberTwinInjector.Row> rows(String owner) {
-		return VanillaMemberTwinInjector.ROWS.stream().filter(r -> r.owner().equals(owner)).toList();
+		return VanillaMemberTwinInjector.rows().stream().filter(r -> r.owner().equals(owner)).toList();
 	}
 
 	private static boolean declares(ClassNode node, VanillaMemberTwinInjector.Row row) {

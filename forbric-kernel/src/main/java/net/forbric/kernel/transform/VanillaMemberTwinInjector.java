@@ -64,9 +64,16 @@ import net.forbric.kernel.util.ForbricLog;
  *       {@code giveTheVanillaParticleMapAViewOfTheLiveOne}. Both repairs need the vanilla member to exist, which is why
  *       this is registered before that transformer;</li>
  *   <li>DELEGATE — vanilla's signature as a pure stub that forwards to NeoForge's widened overload of the same name,
- *       its own arguments where the types match and null, zero or false for what NeoForge appended. Exactly the shape
- *       the old merged base had for {@code AxeItem.evaluateNewBlockState}, so the {@code carrier-stubs.txt} row MixinStubRebind
- *       moves Fabric injectors along keeps working; a vanilla-compiled caller gets NeoForge's live body;</li>
+ *       its own arguments where the types match, {@code empty()} for an {@code Optional}, {@code OptionalInt},
+ *       {@code OptionalLong} or {@code OptionalDouble} NeoForge appended and null, zero or false for anything else it
+ *       appended; a constructor forwards with {@code this(…)}. Exactly the shape the old merged base had for
+ *       {@code AxeItem.evaluateNewBlockState}, so the {@code carrier-stubs.txt} row MixinStubRebind moves Fabric injectors
+ *       along keeps working; a vanilla-compiled caller gets NeoForge's live body. Besides the hand-written rows, every row
+ *       of the census {@code vanilla-delegate-twins.txt} is one: a vanilla method the base lacks whose one same-named,
+ *       same-shaped overload there takes vanilla's parameters followed by {@code Optional}s alone — the only appended
+ *       parameter whose "not given" value is known, so the stub is vanilla's call and nothing else
+ *       ({@code VanillaDelegateTwinCensusTest} derives it from the base and vanilla, today {@code LootPool}'s
+ *       five-argument constructor);</li>
  *   <li>VANILLA_BODY — vanilla's own method, copied from the vanilla reference ({@code native-reference/FABRIC}, the
  *       hash-pinned vanilla classes the kernel already resolves Fabric mixins against) where the consumers anchor
  *       INSIDE vanilla's body: fabric-rendering's seven {@code @WrapOperation}s on
@@ -82,14 +89,15 @@ import net.forbric.kernel.util.ForbricLog;
  * Not twinned, on purpose: {@code collectParts} (NeoForge's default method already bridges it), {@code dumpValue}
  * (datagen only), {@code ItemStack.hurtAndBreak}/{@code processDurabilityChange} with a {@code ServerPlayer} (NeoForge
  * declares both itself, as stubs onto its {@code LivingEntity} overloads — a stub-table question, not a missing member),
- * {@code LootPool}'s five-argument constructor (no consumer in any corpus) and {@code RegistryDataLoader}'s four-argument
- * loader (FabricRegistryLoaderMixinAdapter decides where those injectors go, and its lambda names decide where
- * fabric-registry-sync's name-only {@code lambda$load$0} selectors bind).
+ * and {@code RegistryDataLoader}'s four-argument loader (FabricRegistryLoaderMixinAdapter decides where those injectors
+ * go, and its lambda names decide where fabric-registry-sync's name-only {@code lambda$load$0} selectors bind).
  *
  * <p>Every anchor is a HEDGE: on today's carriers nothing is missing, so nothing lands. {@code -Dforbric.vanillaMemberTwins=off}.
  */
 public final class VanillaMemberTwinInjector implements ClassTransformer {
 	public static final String PROPERTY = "forbric.vanillaMemberTwins";
+	/** The census of vanilla methods NeoForge re-signed by appending only {@code Optional}s (VanillaDelegateTwinCensusTest). */
+	static final String CENSUS = "/net/forbric/kernel/transform/vanilla-delegate-twins.txt";
 
 	enum Kind { FIELD, DELEGATE, VANILLA_BODY }
 
@@ -149,7 +157,112 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 					"(" + AXE_ARGS + "Lnet/minecraft/world/item/context/UseOnContext;)Ljava/util/Optional;", Opcodes.ACC_PRIVATE,
 					"Fabric injectors on vanilla's overload, which MixinStubRebind moves onto NeoForge's body"));
 
+	/** The appended parameter types whose {@code empty()} is the "not given" a census row forwards. */
+	static final Set<String> EMPTYABLE = Set.of("Ljava/util/Optional;", "Ljava/util/OptionalInt;", "Ljava/util/OptionalLong;",
+			"Ljava/util/OptionalDouble;");
+	private static final String CENSUS_CONSUMERS = "vanilla-compiled callers; NeoForge appended only Optional parameters";
+
+	private static volatile List<Row> census;
+
+	/** The hand-written rows and the census's, as the injector KernelBoot registers handles them. */
+	static List<Row> rows() {
+		List<Row> all = new ArrayList<>(ROWS);
+		all.addAll(census());
+		return List.copyOf(all);
+	}
+
+	/** The census's rows, read once; a missing or unreadable census adds none and says so. */
+	static List<Row> census() {
+		List<Row> loaded = census;
+		if (loaded != null) return loaded;
+		List<String> lines;
+		try (java.io.InputStream in = VanillaMemberTwinInjector.class.getResourceAsStream(CENSUS)) {
+			if (in == null) {
+				ForbricLog.warn("[Forbric/VanillaTwins] %s is missing — no vanilla method NeoForge re-signed with Optional "
+						+ "parameters gets its forwarding twin", CENSUS);
+				census = loaded = List.of();
+				return loaded;
+			}
+			lines = List.of(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).split("\n"));
+		} catch (java.io.IOException unreadable) {
+			net.forbric.kernel.util.Caught.warn(unreadable, "[Forbric/VanillaTwins] could not read %s — no vanilla method "
+					+ "NeoForge re-signed with Optional parameters gets its forwarding twin", CENSUS);
+			census = loaded = List.of();
+			return loaded;
+		}
+		census = loaded = parseCensus(lines);
+		return loaded;
+	}
+
+	/**
+	 * The census's lines as DELEGATE rows: {@code <owner>#<name><desc> -> <overload desc> [access words]}. A line whose
+	 * overload does not take vanilla's parameters followed by {@link #EMPTYABLE} ones alone, with vanilla's return type,
+	 * is not a row (the stub would have to guess an argument); comments, blanks and lines of no known shape are skipped.
+	 */
+	static List<Row> parseCensus(List<String> lines) {
+		List<Row> out = new ArrayList<>();
+		for (String raw : lines) {
+			String line = raw.strip();
+			if (line.isEmpty() || line.startsWith("#")) continue;
+			int arrow = line.indexOf(" -> "), hash = line.indexOf('#'), paren = line.indexOf('(');
+			if (arrow < 0 || hash <= 0 || paren < hash || paren > arrow) continue;
+			String[] right = line.substring(arrow + 4).strip().split("\\s+");
+			String owner = line.substring(0, hash), name = line.substring(hash + 1, paren), desc = line.substring(paren, arrow);
+			if (!appendsOnlyEmptyables(desc, right[0])) {
+				ForbricLog.warn("[Forbric/VanillaTwins] %s: %s%s -> %s appends a parameter with no empty value — no twin",
+						CENSUS, owner, name + desc, right[0]);
+				continue;
+			}
+			int access = 0;
+			for (int i = 1; i < right.length; i++) access |= accessFlag(right[i]);
+			out.add(new Row(owner, Kind.DELEGATE, name, desc, right[0], access, CENSUS_CONSUMERS));
+		}
+		return List.copyOf(out);
+	}
+
+	/** {@code live} takes {@code desc}'s parameters followed by at least one more, each {@link #EMPTYABLE}, and returns the same. */
+	static boolean appendsOnlyEmptyables(String desc, String live) {
+		try {
+			if (!Type.getReturnType(desc).equals(Type.getReturnType(live))) return false;
+			Type[] own = Type.getArgumentTypes(desc), wider = Type.getArgumentTypes(live);
+			if (wider.length <= own.length) return false;
+			for (int i = 0; i < own.length; i++) if (!own[i].equals(wider[i])) return false;
+			for (int i = own.length; i < wider.length; i++) if (!EMPTYABLE.contains(wider[i].getDescriptor())) return false;
+			return true;
+		} catch (RuntimeException malformed) {
+			net.forbric.kernel.util.Caught.expected(malformed);   // not a descriptor: no overload the rule admits
+			return false;
+		}
+	}
+
+	private static int accessFlag(String word) {
+		return switch (word) {
+			case "public" -> Opcodes.ACC_PUBLIC;
+			case "protected" -> Opcodes.ACC_PROTECTED;
+			case "private" -> Opcodes.ACC_PRIVATE;
+			case "static" -> Opcodes.ACC_STATIC;
+			case "final" -> Opcodes.ACC_FINAL;
+			case "synchronized" -> Opcodes.ACC_SYNCHRONIZED;
+			case "varargs" -> Opcodes.ACC_VARARGS;
+			default -> 0;
+		};
+	}
+
+	/**
+	 * Whether a row of the injector KernelBoot registers adds vanilla's method {@code owner.name desc} where a class lacks
+	 * it: a vanilla-compiled call of it then links. Asked by the boot audit of such calls.
+	 */
+	public static boolean twinsMethod(String owner, String name, String desc) {
+		for (Row row : rows()) {
+			if (row.kind() != Kind.FIELD && row.owner().equals(owner) && row.name().equals(name) && row.desc().equals(desc)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private final Function<String, ClassNode> vanilla;
+	private final List<Row> rows;
 	private final Set<String> missingReferences = java.util.concurrent.ConcurrentHashMap.newKeySet();
 	/** Bumped from transform(), which concurrent class loading may run on several threads at once. */
 	private final java.util.concurrent.atomic.AtomicInteger twins = new java.util.concurrent.atomic.AtomicInteger();
@@ -182,7 +295,13 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 	 *                no reference for it; asked only for a row that copies vanilla's declaration
 	 */
 	public VanillaMemberTwinInjector(Function<String, ClassNode> vanilla) {
+		this(vanilla, rows());
+	}
+
+	/** Over {@code rows} instead of {@link #rows()}: a test's own stand-in game. */
+	VanillaMemberTwinInjector(Function<String, ClassNode> vanilla, List<Row> rows) {
 		this.vanilla = vanilla;
+		this.rows = List.copyOf(rows);
 	}
 
 	public static boolean enabled() {
@@ -198,7 +317,7 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 	public AnchorSet anchors() {
 		if (!enabled()) return AnchorSet.scanned("switched off by -D" + PROPERTY);
 		Map<String, List<String>> byOwner = new java.util.LinkedHashMap<>();
-		for (Row row : ROWS) byOwner.computeIfAbsent(row.owner(), o -> new ArrayList<>()).add(row.consumers());
+		for (Row row : rows) byOwner.computeIfAbsent(row.owner(), o -> new ArrayList<>()).add(row.consumers());
 		List<AnchorSet.Anchor> anchors = new ArrayList<>();
 		for (var entry : byOwner.entrySet()) {
 			anchors.add(new AnchorSet.Anchor(entry.getKey().replace('/', '.'), AnchorSet.Severity.HEDGE,
@@ -212,7 +331,7 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 		if (!enabled() || bytes == null || bytes.length == 0 || className == null) return bytes;
 		String internal = className.replace('.', '/');
 		List<Row> rows = new ArrayList<>();
-		for (Row row : ROWS) if (row.owner().equals(internal)) rows.add(row);
+		for (Row row : this.rows) if (row.owner().equals(internal)) rows.add(row);
 		if (rows.isEmpty()) return bytes;
 
 		ClassNode node = new ClassNode();
@@ -410,7 +529,14 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 		return out.toString();
 	}
 
+	/**
+	 * What the stub hands for a parameter vanilla's signature has no place for: an {@link #EMPTYABLE} type's
+	 * {@code empty()} — null there would be a NullPointerException in the first {@code orElse} — else null, zero or false.
+	 */
 	private static AbstractInsnNode defaultValue(Type type) {
+		if (EMPTYABLE.contains(type.getDescriptor())) {
+			return new MethodInsnNode(Opcodes.INVOKESTATIC, type.getInternalName(), "empty", "()" + type.getDescriptor(), false);
+		}
 		return switch (type.getSort()) {
 			case Type.BOOLEAN, Type.BYTE, Type.CHAR, Type.SHORT, Type.INT -> new InsnNode(Opcodes.ICONST_0);
 			case Type.LONG -> new InsnNode(Opcodes.LCONST_0);
@@ -437,6 +563,6 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 
 	/** How many twins the injector has rows for: what {@link #twinsAdded} reaches once every row has landed. */
 	public static int rowCount() {
-		return ROWS.size();
+		return rows().size();
 	}
 }
