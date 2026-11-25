@@ -91,8 +91,9 @@ import net.forbric.kernel.util.ForbricLog;
  * before arbitration, on what a nested mod needs from the platform.
  *
  * <p>{@code -Dforbric.nestedRequirements=off} loads every nested Fabric mod again;
- * {@code -Dforbric.nestedRequirements=off:<id>,<id>} keeps only those ids out of the rule (the kernel does not read
- * Fabric's {@code config/fabric_loader_dependencies.json}, so this is the per-mod override).
+ * {@code -Dforbric.nestedRequirements=off:<id>,<id>} keeps only those ids out of the rule. Fabric's own per-mod override,
+ * {@code config/fabric_loader_dependencies.json}, applies here as it does natively: the metadata this rule reads already
+ * carries it ({@link FabricMetadataOverrides}).
  */
 public final class NestedFabricRequirements {
 	public static final String SWITCH = "forbric.nestedRequirements";

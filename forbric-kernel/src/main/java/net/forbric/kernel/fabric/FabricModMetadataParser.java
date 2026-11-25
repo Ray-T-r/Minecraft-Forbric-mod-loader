@@ -61,11 +61,26 @@ public final class FabricModMetadataParser {
 	private FabricModMetadataParser() {
 	}
 
+	/**
+	 * The metadata as this boot sees it: what the {@code fabric.mod.json} declares with Fabric Loader's override tables
+	 * applied ({@link FabricMetadataOverrides}), as Fabric Loader's own parser applies them.
+	 */
 	public static KernelModMetadata read(InputStream in) {
 		return read(new InputStreamReader(in, StandardCharsets.UTF_8));
 	}
 
+	/** See {@link #read(InputStream)}. */
 	public static KernelModMetadata read(Reader reader) {
+		return FabricMetadataOverrides.apply(readDeclared(reader));
+	}
+
+	/** Exactly what the {@code fabric.mod.json} declares, no override applied. */
+	public static KernelModMetadata readDeclared(InputStream in) {
+		return readDeclared(new InputStreamReader(in, StandardCharsets.UTF_8));
+	}
+
+	/** See {@link #readDeclared(InputStream)}. */
+	public static KernelModMetadata readDeclared(Reader reader) {
 		UnmodifiableConfig json = JsonFormat.fancyInstance().createParser().parse(reader);
 
 		String id = string(json, "id");
