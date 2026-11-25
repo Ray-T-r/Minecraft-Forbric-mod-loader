@@ -18,13 +18,24 @@ public final class KernelTagSourceContracts {
 	public record FieldShape(String owner,String name,String descriptor,int flags,boolean finalImmaterial){
 		public FieldShape(String owner,String name,String descriptor,int flags){this(owner,name,descriptor,flags,false);}
 	}
+	/**
+	 * {@code freshTrackers}: the live constructor makes no tracker of its own (NeoForge's fills its map by fluid type, lazily),
+	 * so the copied native constructor body makes the view's, one per constructor tag; otherwise it takes over the trackers
+	 * the live constructor made for its tags, and the view stands only while each of them is there.
+	 */
 	public record Schema(String owner,String mapField,String readyField,String tracker,String tag,
 			MethodContract update,List<MethodContract>definitions,List<MethodContract>vectorMethods,
-			Map<String,Integer>accessFlags,List<FieldShape>fields,MethodContract fluidQuery,MethodContract fluidTypeGetter){
+			Map<String,Integer>accessFlags,List<FieldShape>fields,MethodContract fluidQuery,MethodContract fluidTypeGetter,boolean freshTrackers){
 		public Schema{definitions=List.copyOf(definitions);vectorMethods=List.copyOf(vectorMethods);accessFlags=Map.copyOf(accessFlags);fields=List.copyOf(fields);}
+		/** A view that takes over the live constructor's trackers. */
+		public Schema(String owner,String mapField,String readyField,String tracker,String tag,MethodContract update,List<MethodContract>definitions,
+				List<MethodContract>vectorMethods,Map<String,Integer>accessFlags,List<FieldShape>fields,MethodContract fluidQuery,MethodContract fluidTypeGetter){
+			this(owner,mapField,readyField,tracker,tag,update,definitions,vectorMethods,accessFlags,fields,fluidQuery,fluidTypeGetter,false);
+		}
 	}
 	private static final Map<String,Schema>SCHEMAS=new ConcurrentHashMap<>();
-	private static final Set<String>DIAGNOSTICS=ConcurrentHashMap.newKeySet();
+	private static final Set<String>DIAGNOSTICS=ConcurrentHashMap.newKeySet(),BESIDE=ConcurrentHashMap.newKeySet();
+	private static final Map<String,Set<String>>FIELD_KEYS=new ConcurrentHashMap<>();
 	private KernelTagSourceContracts(){ }
 	public static void register(String key,Schema schema){Schema old=SCHEMAS.putIfAbsent(key,schema);if(old!=null&&!old.equals(schema))throw new Caught.Invariant("Ambiguous native source tag schema "+key);}
 	public static Schema schema(String key){return SCHEMAS.get(key);}
@@ -35,7 +46,13 @@ public final class KernelTagSourceContracts {
 			ClassLoader loader=receiver.getClass().getClassLoader();Class<?>owner=Class.forName(schema.owner().replace('/','.'),false,loader);
 			Field map=owner.getDeclaredField(schema.mapField()),ready=owner.getDeclaredField(schema.readyField());
 			if(!owner.isInstance(receiver)||!Modifier.isFinal(map.getModifiers())||Modifier.isStatic(map.getModifiers())||map.getType()!=Map.class||ready.getType()!=boolean.class||Modifier.isStatic(ready.getModifiers()))return decline(receiver,key,"source fields are unavailable or changed",false);
-			if(!DefinedMethodContracts.validates(receiver,schema.update()))return decline(receiver,key,"native update dispatch/final hash is unavailable or changed",false);
+			// The native update as registered, or as registered beside observing callbacks other mixins wove into it -- the kernel's
+			// carrier adapters move Fabric mods' callbacks on the vanilla update exactly there. A handler that writes a field the
+			// copied source touches, or calls into a tracker, is not proved harmless to it and keeps the view declined.
+			List<DefinedMethodContracts.Observer>beside=DefinedMethodContracts.validatesBeside(receiver,schema.update());
+			if(beside==null){List<String>merged=DefinedMethodContracts.mergedCalls(receiver,schema.update());return decline(receiver,key,"native update dispatch/final hash is unavailable or changed"+(merged.isEmpty()?"":"; it calls handlers other mixins merged: "+String.join(", ",merged)),false);}
+			for(DefinedMethodContracts.Observer observer:beside){String touched=touches(key,schema,observer);if(touched!=null)return decline(receiver,key,"native update calls "+observer.id()+", which "+touched,false);}
+			if(!beside.isEmpty()&&BESIDE.add(key))ForbricLog.info("[Forbric/Mixin] source tag view stands beside %d observing callback(s) other mixins wove into the native update: %s (source=%s)",beside.size(),String.join(", ",beside.stream().map(DefinedMethodContracts.Observer::id).toList()),key);
 			for(MethodContract method:schema.definitions()){
 				Class<?>declaration=Class.forName(method.owner(),false,loader);if(!DefinedMethodContracts.observed(declaration.getClassLoader(),method))return decline(receiver,key,"final source dependency is unavailable or changed: "+method.owner()+"."+method.name()+method.descriptor(),false);
 				Integer expected=schema.accessFlags().get(method.owner()+"#"+method.name()+method.descriptor());if(expected!=null&&!sameAccess(declaration,method,expected))return decline(receiver,key,"source method synchronization/native/static flags changed: "+method.owner()+"."+method.name()+method.descriptor(),false);
@@ -46,6 +63,15 @@ public final class KernelTagSourceContracts {
 			}
 			return true;
 		}catch(ReflectiveOperationException|RuntimeException|LinkageError unknown){Caught.warn(unknown,"[Forbric/Mixin] source tag view was not updated; native type queries retained: source field/definition proof is unavailable (source=%s)",key);return false;}
+	}
+	/** What an observing callback's handler does to the view's own state: writes a field the copied source touches, or calls into a tracker; null for neither. */
+	private static String touches(String key,Schema schema,DefinedMethodContracts.Observer observer){
+		// Asked at every update: the schema's field names are spelled once.
+		Set<String>fields=FIELD_KEYS.computeIfAbsent(key,k->{Set<String>names=new HashSet<>();for(FieldShape field:schema.fields())names.add(field.owner()+"."+field.name());return Set.copyOf(names);});
+		for(String write:observer.writes())if(fields.contains(write))return "writes "+write;
+		String tracker=schema.tracker();
+		for(String call:observer.calls())if(call.length()>tracker.length()&&call.startsWith(tracker)&&call.charAt(tracker.length())=='.')return "calls "+call;
+		return null;
 	}
 	/**
 	 * Whether a field the copied source reads or writes still means to it what it meant natively.
@@ -88,5 +114,5 @@ public final class KernelTagSourceContracts {
 	public static boolean decline(Object receiver,String key,String reason,boolean concrete){String id=key+":"+(receiver==null?"null":receiver.getClass().getName()+"@"+System.identityHashCode(receiver.getClass().getClassLoader()))+":"+reason;
 		if(DIAGNOSTICS.add(id)){String text="[Forbric/Mixin] source tag view was not updated; native type queries retained: "+reason+" (source="+key+")";if(concrete)ForbricLog.info(text);else ForbricLog.warn(text);}return false;
 	}
-	public static void resetForTests(){SCHEMAS.clear();DIAGNOSTICS.clear();}
+	public static void resetForTests(){SCHEMAS.clear();DIAGNOSTICS.clear();BESIDE.clear();FIELD_KEYS.clear();}
 }

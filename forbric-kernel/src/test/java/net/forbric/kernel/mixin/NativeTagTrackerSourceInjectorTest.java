@@ -45,8 +45,14 @@ class NativeTagTrackerSourceInjectorTest {
 		ClassLoader loader=load(Map.of(OWNER,output));assertEquals("",InjectorExecution.verify(output,loader));
 		assertSame(original,InjectorExecution.transform(new NativeTagTrackerSourceInjector(name->null,input.classes()),OWNER.replace('/','.'),original,EnvType.SERVER));System.setProperty(NativeTagTrackerSourceInjector.PROPERTY,"off");assertSame(original,InjectorExecution.transform(injector,OWNER.replace('/','.'),original,EnvType.SERVER));
 	}
+	/**
+	 * Where the live constructor makes a native tracker per tag itself and keys it by the tag -- the merged base's shape,
+	 * here the actual class with its native constructor body (NeoForge's own makes none: see the next test) -- the view
+	 * takes over exactly those trackers, in order, and leaves none of them behind.
+	 */
 	@Test void theActualConstructorExtractionKeepsOrderAndReusesEveryAllocatedTracker(@TempDir Path work)throws Throwable{
-		Inputs input=inputs();byte[]output=InjectorExecution.transform(new NativeTagTrackerSourceInjector(input.original(),input.classes()),OWNER.replace('/','.'),bytes(input.classes().apply(OWNER)),EnvType.SERVER);
+		Inputs input=inputs();Function<String,ClassNode>prebuilt=prebuilding(input);assertTrue(makes(prebuilt.apply(OWNER),TRACKER),"premise: this constructor makes the trackers");
+		byte[]output=InjectorExecution.transform(new NativeTagTrackerSourceInjector(input.original(),prebuilt),OWNER.replace('/','.'),bytes(prebuilt.apply(OWNER)),EnvType.SERVER);
 		Map<String,byte[]>classes=new HashMap<>(InjectorExecution.compile(work,Map.of("net.forbric.kernel.runtime.KernelFabricFluidBehaviors","package net.forbric.kernel.runtime;public class KernelFabricFluidBehaviors{public static boolean enabled(){return true;}public static boolean ownsNeoType(net.neoforged.neoforge.fluids.FluidType type){return false;}}"),dependencies()));
 		classes.put(OWNER,output);classes.put(TRACKER,bytes(input.classes().apply(TRACKER)));classes.put("net/forbric/kernel/runtime/KernelFabricTagViews",resource("net/forbric/kernel/runtime/KernelFabricTagViews.class"));ClassLoader loader=load(classes);
 		Class<?>controller=loader.loadClass(OWNER.replace('/','.')),tracker=loader.loadClass(TRACKER.replace('/','.'));DefinedMethodContracts.observe(loader,controller.getName(),output);DefinedMethodContracts.observe(loader,tracker.getName(),classes.get(TRACKER));
@@ -89,12 +95,12 @@ class NativeTagTrackerSourceInjectorTest {
 		Object unsafe;Class<?>unsafeClass=Class.forName("sun.misc.Unsafe");Field singleton=unsafeClass.getDeclaredField("theUnsafe");singleton.setAccessible(true);unsafe=singleton.get(null);Object interaction=unsafeClass.getMethod("allocateInstance",Class.class).invoke(unsafe,controller);
 		assertTrue(KernelTagSourceContracts.validates(interaction,key),"the window proof makes the stripped flag immaterial");
 		List<KernelTagSourceContracts.FieldShape>unproved=new ArrayList<>();for(var shape:schema.fields())unproved.add(new KernelTagSourceContracts.FieldShape(shape.owner(),shape.name(),shape.descriptor(),shape.flags()));
-		KernelTagSourceContracts.register(key+":unproved",new KernelTagSourceContracts.Schema(schema.owner(),schema.mapField(),schema.readyField(),schema.tracker(),schema.tag(),schema.update(),schema.definitions(),schema.vectorMethods(),schema.accessFlags(),unproved,schema.fluidQuery(),schema.fluidTypeGetter()));
+		KernelTagSourceContracts.register(key+":unproved",new KernelTagSourceContracts.Schema(schema.owner(),schema.mapField(),schema.readyField(),schema.tracker(),schema.tag(),schema.update(),schema.definitions(),schema.vectorMethods(),schema.accessFlags(),unproved,schema.fluidQuery(),schema.fluidTypeGetter(),schema.freshTrackers()));
 		assertFalse(KernelTagSourceContracts.validates(interaction,key+":unproved"),"without the proof a stripped final still declines");
 		// The other direction is never immaterial: a field that BECAME final would forbid a copied write.
 		List<KernelTagSourceContracts.FieldShape>hardened=new ArrayList<>();for(var shape:schema.fields())hardened.add(shape.finalImmaterial()?new KernelTagSourceContracts.FieldShape(shape.owner(),shape.name(),shape.descriptor(),shape.flags()&~Opcodes.ACC_FINAL,true):shape);
 		classes.put(vector,bytes(input.classes().apply(vector)));ClassLoader finalLoader=load(classes);Class<?>finalController=finalLoader.loadClass(OWNER.replace('/','.'));DefinedMethodContracts.observe(finalLoader,finalController.getName(),output);DefinedMethodContracts.observe(finalLoader,TRACKER.replace('/','.'),classes.get(TRACKER));DefinedMethodContracts.observe(finalLoader,vector.replace('/','.'),classes.get(vector));
-		KernelTagSourceContracts.register(key+":hardened",new KernelTagSourceContracts.Schema(schema.owner(),schema.mapField(),schema.readyField(),schema.tracker(),schema.tag(),schema.update(),schema.definitions(),schema.vectorMethods(),schema.accessFlags(),hardened,schema.fluidQuery(),schema.fluidTypeGetter()));
+		KernelTagSourceContracts.register(key+":hardened",new KernelTagSourceContracts.Schema(schema.owner(),schema.mapField(),schema.readyField(),schema.tracker(),schema.tag(),schema.update(),schema.definitions(),schema.vectorMethods(),schema.accessFlags(),hardened,schema.fluidQuery(),schema.fluidTypeGetter(),schema.freshTrackers()));
 		Object finalInteraction=unsafeClass.getMethod("allocateInstance",Class.class).invoke(unsafe,finalController);
 		assertTrue(KernelTagSourceContracts.validates(finalInteraction,key),"premise: the native vector passes as before");
 		assertFalse(KernelTagSourceContracts.validates(finalInteraction,key+":hardened"),"a field final at run time but not natively declines");
@@ -141,6 +147,115 @@ class NativeTagTrackerSourceInjectorTest {
 		current=input.classes().apply(OWNER);template=NativeTagMetricTemplate.derive(source,current,TRACKER,"metric");assertNotNull(template);for(var instruction:template.current().instructions)if(instruction instanceof FieldInsnNode field&&field.owner.equals(TRACKER)&&field.desc.equals("Z")&&field.getOpcode()==Opcodes.PUTFIELD){for(var before=instruction.getPrevious();before!=null;before=before.getPrevious())if(before instanceof JumpInsnNode branch&&branch.getOpcode()==Opcodes.IF_ICMPNE){branch.setOpcode(Opcodes.IF_ICMPEQ);break;}break;}
 		assertNull(NativeTagMetricTemplate.derive(source,current,TRACKER,"metric"));
 	}
+	/** The same, through the real constructor: the trackers it made are the view's, and its own map keeps none of them. */
+	@Test void aConstructorThatMakesTagTrackersHandsThemToTheView(@TempDir Path work)throws Throwable{
+		Inputs input=inputs();Function<String,ClassNode>prebuilt=prebuilding(input);
+		byte[]output=InjectorExecution.transform(new NativeTagTrackerSourceInjector(input.original(),prebuilt),OWNER.replace('/','.'),bytes(prebuilt.apply(OWNER)),EnvType.SERVER);
+		ClassLoader loader=viewLoader(work,input,output,bytes(input.classes().apply(TRACKER)));Class<?>controller=loader.loadClass(OWNER.replace('/','.')),tracker=loader.loadClass(TRACKER.replace('/','.'));
+		Object first=tag(loader,"alpha"),second=tag(loader,"beta");Object interaction=controller.getConstructor(Set.class).newInstance(new LinkedHashSet<>(List.of(second,first)));
+		Map<?,?>view=(Map<?,?>)source(interaction,"Map");assertNotNull(view);assertEquals(List.of(second,first),new ArrayList<>(view.keySet()));for(Object made:view.values())assertSame(tracker,made.getClass());
+		assertTrue(((Map<?,?>)field(interaction,"trackerByFluid")).isEmpty(),"every tracker the constructor made moved to the view");
+	}
+	/** The actual classes, the controller's {@code (Set)} constructor replaced by its native body, which makes and keys a tracker per tag. */
+	private static Function<String,ClassNode>prebuilding(Inputs input){return name->{ClassNode node=input.classes().apply(name);if(!name.equals(OWNER))return node;
+		MethodNode live=node.methods.stream().filter(m->m.name.equals("<init>")&&m.desc.equals("(Ljava/util/Set;)V")).findFirst().orElseThrow(),nativeBody=input.original().apply(OWNER).methods.stream().filter(m->m.name.equals("<init>")&&m.desc.equals("(Ljava/util/Set;)V")).findFirst().orElseThrow();
+		live.instructions=nativeBody.instructions;live.tryCatchBlocks=nativeBody.tryCatchBlocks;live.localVariables=nativeBody.localVariables;live.maxLocals=nativeBody.maxLocals;live.maxStack=nativeBody.maxStack;return node;};}
+	/**
+	 * NeoForge's constructor makes no tracker: its map fills by fluid type, lazily, as update meets cells. A view that only
+	 * took over the trackers the live constructor had made was therefore never built on this base -- every entity's source
+	 * map stayed null, its ready flag false, and the first entity logged "missing constructor tag tracker". Built by the
+	 * real constructor, the view holds one native tracker per constructor tag, in the tags' order, made by the copied native
+	 * constructor body; the first begin readies it; and NeoForge's own map is left to NeoForge's code, so no tag is tracked
+	 * by a tracker of each.
+	 */
+	@Test void theRealConstructorBuildsTheViewWhenItMakesNoTrackerItself(@TempDir Path work)throws Throwable{
+		Inputs input=inputs();ClassNode live=input.classes().apply(OWNER);
+		assertFalse(makes(live,TRACKER),"premise: the live constructor makes no tracker");
+		byte[]output=InjectorExecution.transform(new NativeTagTrackerSourceInjector(input.original(),input.classes()),OWNER.replace('/','.'),bytes(live),EnvType.SERVER);
+		ClassLoader loader=viewLoader(work,input,output,bytes(input.classes().apply(TRACKER)));Class<?>controller=loader.loadClass(OWNER.replace('/','.')),tracker=loader.loadClass(TRACKER.replace('/','.'));
+		Object first=tag(loader,"alpha"),second=tag(loader,"beta");
+		Object interaction=controller.getConstructor(Set.class).newInstance(new LinkedHashSet<>(List.of(second,first)));
+		Map<?,?>view=(Map<?,?>)source(interaction,"Map");
+		assertNotNull(view,"the real constructor builds the source view");
+		assertEquals(List.of(second,first),new ArrayList<>(view.keySet()),"one tracker per constructor tag, in the tags' order");
+		for(Object made:view.values())assertSame(tracker,made.getClass());assertNotSame(view.get(first),view.get(second));
+		assertTrue(((Map<?,?>)field(interaction,"trackerByFluid")).isEmpty(),"NeoForge's type map is filled by NeoForge's code only");
+		assertEquals(false,source(interaction,"Ready"));
+		Method begin=Arrays.stream(controller.getDeclaredMethods()).filter(m->m.getName().endsWith("Begin")&&m.getParameterCount()==0).findFirst().orElseThrow();begin.setAccessible(true);begin.invoke(interaction);
+		assertEquals(true,source(interaction,"Ready"),"the first update's begin readies the view");
+	}
+	/**
+	 * Another mod's mixin that only observes {@code update} -- a non-cancellable {@code @Inject} at its tail, or at a call
+	 * inside the cell loop with the cell's tracker captured, each handed a null CallbackInfo, as Mixin weaves them --
+	 * changes the final bytes the view's contract pins, and the kernel's own carrier adapters move exactly such callbacks
+	 * from the vanilla stub into this method. The view stays proved beside them; one that writes or calls into the trackers'
+	 * state, one handed a cancellable CallbackInfo, or a change that is no callback at all still declines it.
+	 */
+	@Test void anObservingCallbackInTheNativeUpdateLeavesTheViewStanding(@TempDir Path work)throws Throwable{
+		Inputs input=inputs();byte[]output=InjectorExecution.transform(new NativeTagTrackerSourceInjector(input.original(),input.classes()),OWNER.replace('/','.'),bytes(input.classes().apply(OWNER)),EnvType.SERVER);
+		String key=key(parse(output));assertNotNull(key);
+		Map<String,Boolean>validates=new LinkedHashMap<>();
+		validates.put("as transformed",validatesWoven(work.resolve("plain"),input,output,key));
+		validates.put("tail and cell observers",validatesWoven(work.resolve("observers"),input,observed(output,false,Opcodes.ICONST_0,false,false),key));
+		validates.put("a cell observer writing its tracker",validatesWoven(work.resolve("writes"),input,observed(output,true,Opcodes.ICONST_0,false,false),key));
+		validates.put("a cell observer calling its tracker",validatesWoven(work.resolve("calls"),input,observed(output,false,Opcodes.ICONST_0,true,false),key));
+		validates.put("a cancellable tail callback",validatesWoven(work.resolve("cancellable"),input,observed(output,false,Opcodes.ICONST_1,false,false),key));
+		validates.put("a changed body beside the observers",validatesWoven(work.resolve("changed"),input,observed(output,false,Opcodes.ICONST_0,false,true),key));
+		assertEquals(Map.of("as transformed",true,"tail and cell observers",true,"a cell observer writing its tracker",false,"a cell observer calling its tracker",false,"a cancellable tail callback",false,"a changed body beside the observers",false),validates);
+	}
+	private static final String MERGED="Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;",INFO="org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
+	/**
+	 * {@code output} with two callbacks woven into its update the way Mixin weaves a non-cancellable {@code @Inject}: one at
+	 * the tail, one before the cell's {@code accumulateCurrent} with the cell's tracker captured. The cell handler reads the
+	 * tracker's height; {@code writes} makes it write it, {@code calls} makes it reset the tracker instead. {@code cancellable}
+	 * is the constant the tail CallbackInfo is made with ({@code ICONST_0}: made not cancellable, as a null one would be);
+	 * {@code changed} adds a call that is no callback beside them.
+	 */
+	private static byte[]observed(byte[]transformed,boolean writes,int cancellable,boolean calls,boolean changed)throws Exception{
+		ClassNode node=parse(transformed);MethodNode update=node.methods.stream().filter(m->m.name.equals("update")&&m.desc.equals("(Lnet/minecraft/world/entity/Entity;Ljava/util/function/Predicate;)V")).findFirst().orElseThrow();
+		String entity="Lnet/minecraft/world/entity/Entity;Ljava/util/function/Predicate;L"+INFO+";";
+		MethodNode tail=handler("handler$zza000$probe$splash","("+entity+")V","probe.mixin.SplashMixin");
+		node.fields.add(new FieldNode(Opcodes.ACC_PRIVATE,"probe$splashes","I",null,null));
+		tail.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));tail.instructions.add(new InsnNode(Opcodes.DUP));tail.instructions.add(new FieldInsnNode(Opcodes.GETFIELD,OWNER,"probe$splashes","I"));tail.instructions.add(new InsnNode(Opcodes.ICONST_1));tail.instructions.add(new InsnNode(Opcodes.IADD));tail.instructions.add(new FieldInsnNode(Opcodes.PUTFIELD,OWNER,"probe$splashes","I"));tail.instructions.add(new InsnNode(Opcodes.RETURN));
+		MethodNode cell=handler("handler$zzb000$probe$height","("+entity+"L"+TRACKER+";)V","probe.mixin.HeightMixin");
+		cell.instructions.add(new VarInsnNode(Opcodes.ALOAD,4));
+		if(calls)cell.instructions.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL,TRACKER,"reset","()V",false));
+		else if(writes){cell.instructions.add(new InsnNode(Opcodes.DCONST_0));cell.instructions.add(new FieldInsnNode(Opcodes.PUTFIELD,TRACKER,"height","D"));}
+		else{cell.instructions.add(new FieldInsnNode(Opcodes.GETFIELD,TRACKER,"height","D"));cell.instructions.add(new InsnNode(Opcodes.POP2));}
+		cell.instructions.add(new InsnNode(Opcodes.RETURN));node.methods.add(tail);node.methods.add(cell);
+		MethodInsnNode accumulate=null;for(var i:update.instructions)if(i instanceof MethodInsnNode call&&call.owner.equals(TRACKER)&&call.name.equals("accumulateCurrent"))accumulate=call;
+		AbstractInsnNode receiver=accumulate.getPrevious();while(receiver.getOpcode()<0)receiver=receiver.getPrevious();receiver=receiver.getPrevious();while(receiver.getOpcode()<0)receiver=receiver.getPrevious();int trackerSlot=((VarInsnNode)receiver).var;
+		InsnList inCell=new InsnList();for(int slot:new int[]{0,1,2})inCell.add(new VarInsnNode(Opcodes.ALOAD,slot));inCell.add(new InsnNode(Opcodes.ACONST_NULL));inCell.add(new VarInsnNode(Opcodes.ALOAD,trackerSlot));inCell.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,OWNER,cell.name,cell.desc,false));update.instructions.insertBefore(accumulate,inCell);
+		AbstractInsnNode last=update.instructions.getLast();while(last.getOpcode()!=Opcodes.RETURN)last=last.getPrevious();
+		InsnList atTail=new InsnList();for(int slot:new int[]{0,1,2})atTail.add(new VarInsnNode(Opcodes.ALOAD,slot));
+		if(cancellable==Opcodes.ICONST_0)atTail.add(new InsnNode(Opcodes.ACONST_NULL));else{atTail.add(new TypeInsnNode(Opcodes.NEW,INFO));atTail.add(new InsnNode(Opcodes.DUP));atTail.add(new LdcInsnNode("update"));atTail.add(new InsnNode(cancellable));atTail.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,INFO,"<init>","(Ljava/lang/String;Z)V",false));}
+		atTail.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,OWNER,tail.name,tail.desc,false));update.instructions.insertBefore(last,atTail);
+		if(changed){InsnList other=new InsnList();other.add(new MethodInsnNode(Opcodes.INVOKESTATIC,"java/lang/Thread","onSpinWait","()V",false));update.instructions.insertBefore(last,other);}
+		return frames(node);
+	}
+	private static MethodNode handler(String name,String desc,String mixin){MethodNode handler=new MethodNode(Opcodes.ACC_PRIVATE,name,desc,null,null);AnnotationNode merged=new AnnotationNode(MERGED);merged.values=new ArrayList<>(List.of("mixin",mixin,"priority",1000,"sessionId","probe"));handler.visibleAnnotations=new ArrayList<>(List.of(merged));return handler;}
+	/** Whether a {@code transformed} controller, defined as woven, keeps its view: observed as the game's loader observes it. */
+	private boolean validatesWoven(Path work,Inputs input,byte[]controller,String key)throws Throwable{
+		ClassLoader loader=viewLoader(Files.createDirectories(work),input,controller,bytes(input.classes().apply(TRACKER)));assertEquals("",InjectorExecution.verify(controller,loader));
+		Class<?>type=loader.loadClass(OWNER.replace('/','.'));Class<?>unsafeClass=Class.forName("sun.misc.Unsafe");Field singleton=unsafeClass.getDeclaredField("theUnsafe");singleton.setAccessible(true);
+		Object interaction=unsafeClass.getMethod("allocateInstance",Class.class).invoke(singleton.get(null),type);
+		return KernelTagSourceContracts.validates(interaction,key);
+	}
+	private static String key(ClassNode emitted){String key=null;for(MethodNode method:emitted.methods)if(method.name.endsWith("Extract"))for(var instruction:method.instructions)if(instruction instanceof LdcInsnNode ldc&&ldc.cst instanceof String value)key=value;return key;}
+	private static byte[]frames(ClassNode node)throws Exception{try(URLClassLoader staged=new URLClassLoader(StagedGameClassLoader.urls().toArray(URL[]::new),NativeTagTrackerSourceInjectorTest.class.getClassLoader())){ClassWriter writer=new ClassWriter(ClassWriter.COMPUTE_FRAMES|ClassWriter.COMPUTE_MAXS){@Override protected ClassLoader getClassLoader(){return staged;}};node.accept(writer);return writer.toByteArray();}}
+	private static final String BEHAVIORS="package net.forbric.kernel.runtime;public class KernelFabricFluidBehaviors{public static boolean enabled(){return true;}public static boolean ownsNeoType(net.neoforged.neoforge.fluids.FluidType type){return false;}}";
+	/** The transformed controller and the tracker beside the real runtime gate, every definition observed as the game's loader observes it. */
+	private ClassLoader viewLoader(Path work,Inputs input,byte[]controller,byte[]tracker)throws Exception{
+		Map<String,byte[]>classes=new HashMap<>(InjectorExecution.compile(work,Map.of("net.forbric.kernel.runtime.KernelFabricFluidBehaviors",BEHAVIORS),dependencies()));
+		classes.put(OWNER,controller);classes.put(TRACKER,tracker);classes.put("net/forbric/kernel/runtime/KernelFabricTagViews",resource("net/forbric/kernel/runtime/KernelFabricTagViews.class"));ClassLoader loader=load(classes);
+		DefinedMethodContracts.observe(loader,OWNER.replace('/','.'),controller);DefinedMethodContracts.observe(loader,TRACKER.replace('/','.'),tracker);
+		Class<?>vec=loader.loadClass("net.minecraft.world.phys.Vec3");DefinedMethodContracts.observe(vec.getClassLoader(),vec.getName(),input.resources().apply("net/minecraft/world/phys/Vec3.class"));
+		return loader;
+	}
+	/** A field the injector added, by the suffix after its generated prefix. */
+	private static Object source(Object receiver,String suffix)throws Exception{for(Field field:receiver.getClass().getDeclaredFields())if(field.getName().startsWith("$forbricTagSource$")&&field.getName().endsWith(suffix)){field.setAccessible(true);return field.get(receiver);}throw new AssertionError("no source field *"+suffix);}
+	/** Whether the {@code (Set)} constructor of {@code owner} makes an instance of {@code type}. */
+	private static boolean makes(ClassNode owner,String type){for(MethodNode method:owner.methods)if(method.name.equals("<init>")&&method.desc.equals("(Ljava/util/Set;)V"))for(var instruction:method.instructions)if(instruction instanceof TypeInsnNode allocation&&allocation.getOpcode()==Opcodes.NEW&&allocation.desc.equals(type))return true;return false;}
 	private static ClassNode minimum(MethodNode metric){ClassNode host=new ClassNode();host.version=Opcodes.V25;host.access=Opcodes.ACC_PUBLIC;host.name=OWNER;host.superName="java/lang/Object";host.nestMembers=new ArrayList<>(List.of(TRACKER));metric.access=Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC;host.methods.add(metric);return host;}
 	private static Object field(Object receiver,String name)throws Exception{Field field=receiver.getClass().getDeclaredField(name);field.setAccessible(true);return field.get(receiver);}
 	private static Object tag(ClassLoader loader,String value)throws Exception{Class<?>id=loader.loadClass("net.minecraft.resources.Identifier"),key=loader.loadClass("net.minecraft.resources.ResourceKey"),tag=loader.loadClass("net.minecraft.tags.TagKey");Object registry=loader.loadClass("net.minecraft.core.registries.Registries").getField("FLUID").get(null);Object name=id.getMethod("fromNamespaceAndPath",String.class,String.class).invoke(null,"source_test",value);return tag.getMethod("create",key,id).invoke(null,registry,name);}

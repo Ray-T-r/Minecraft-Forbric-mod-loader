@@ -11,7 +11,10 @@ public final class KernelFabricTagViews {
 	private KernelFabricTagViews(){ }
 	public static boolean construct(Object interaction,Set<?>tags,Map<?,?>existing,String key){
 		if(!KernelFabricFluidBehaviors.enabled()||!KernelTagSourceContracts.validates(interaction,key))return false;
-		var schema=KernelTagSourceContracts.schema(key);try{Class<?>tracker=Class.forName(schema.tracker().replace('/','.'),false,interaction.getClass().getClassLoader());
+		var schema=KernelTagSourceContracts.schema(key);
+		// The copied native constructor body made the view's trackers itself: there are none of the live constructor's to find.
+		if(schema.freshTrackers())return true;
+		try{Class<?>tracker=Class.forName(schema.tracker().replace('/','.'),false,interaction.getClass().getClassLoader());
 			for(Object tag:tags){Object value=existing.get(tag);if(value==null||value.getClass()!=tracker)return KernelTagSourceContracts.decline(interaction,key,"native concrete or missing constructor tag tracker takes precedence",true);}
 			return true;
 		}catch(ClassNotFoundException unknown){Caught.warn(unknown,"[Forbric/Mixin] could not load the constructor tag tracker for source %s",key);return KernelTagSourceContracts.decline(interaction,key,"constructor tracker definition is unavailable",false);}
