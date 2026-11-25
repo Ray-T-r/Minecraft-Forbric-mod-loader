@@ -35,6 +35,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.AfterEach;
@@ -50,6 +51,9 @@ class NeoParallelDispatchTest {
 	private static final Function<String, String> ID = Function.identity();
 	private ExecutorService pool;
 
+	/** The switch that keeps a phase parallel while Fabric's registry window is open. */
+	private static final String SERIAL_SWITCH = "forbric.registryWindowSerialPhases";
+
 	@BeforeEach
 	void pool() {
 		pool = Executors.newFixedThreadPool(4, r -> {
@@ -57,11 +61,15 @@ class NeoParallelDispatchTest {
 			t.setDaemon(true);
 			return t;
 		});
+		// No Fabric mod installed unless a test says so: the built-in registries are NeoForge's, frozen.
+		FabricRegistryWindow.resetForTests(() -> false);
 	}
 
 	@AfterEach
 	void stop() {
 		pool.shutdownNow();
+		FabricRegistryWindow.resetForTests(null);
+		System.clearProperty(SERIAL_SWITCH);
 	}
 
 	/** {@code after} as {@link ModConstructionOrder#edges} gives it: each id to the ids that come after it. */
@@ -98,6 +106,80 @@ class NeoParallelDispatchTest {
 		});
 		assertEquals(Map.of("a", true, "b", true), sawTheOther,
 				"one after another, the first would wait out the latch alone: native NeoForge runs them in parallel");
+	}
+
+	/**
+	 * How many of the bodies were running at once, at most: each one, once started, gives the other up to a second to
+	 * start too before it ends, so two that may overlap do.
+	 */
+	private int mostAtOnce(List<String> ids, Map<String, Set<String>> after, Map<String, Thread> ranOn) {
+		AtomicInteger running = new AtomicInteger();
+		AtomicInteger most = new AtomicInteger();
+		CountDownLatch all = new CountDownLatch(ids.size());
+		NeoParallelDispatch.run(pool, ids, ID, after, id -> {
+			ranOn.put(id, Thread.currentThread());
+			most.accumulateAndGet(running.incrementAndGet(), Math::max);
+			all.countDown();
+			all.await(1, TimeUnit.SECONDS);
+			most.accumulateAndGet(running.get(), Math::max);
+			running.decrementAndGet();
+		});
+		return most.get();
+	}
+
+	/**
+	 * While Fabric's registry window is open — Fabric mods installed, Fabric's registry freeze point not reached — any
+	 * body may write into a built-in registry ({@code KernelFabricRegistryWindow.admit} reopens it on whatever thread
+	 * asks), and {@code MappedRegistry} is not safe for two writers at once (its next id is {@code byId.size()}). So a
+	 * phase that starts then runs its mods one after another: still on the executor's workers, still in the given order.
+	 * Measured: two NeoForge constructors each waking a Fabric class that writes 50 000 entries into
+	 * {@code minecraft:custom_stat} at the same time left 26 665 duplicate ids and 12 931 missing entries, and the server
+	 * stopped on a holder with no value.
+	 */
+	@Test
+	void whileFabricsRegistryWindowIsOpenModsWithNothingBetweenThemRunOneAfterAnother() {
+		FabricRegistryWindow.resetForTests(() -> true);
+		Map<String, Thread> ranOn = new ConcurrentHashMap<>();
+		assertEquals(1, mostAtOnce(List.of("a", "b"), Map.of(), ranOn),
+				"two bodies running at once could both write one built-in registry");
+		assertEquals(Set.of("a", "b"), ranOn.keySet());
+		for (Thread t : ranOn.values()) {
+			assertNotSame(Thread.currentThread(), t, "still not on the caller's thread");
+			assertEquals("modloading-worker-0", t.getName(), "still on the executor's worker");
+		}
+	}
+
+	@Test
+	void whileTheWindowIsOpenTheModsRunInTheGivenOrder() {
+		FabricRegistryWindow.resetForTests(() -> true);
+		List<String> order = Collections.synchronizedList(new ArrayList<>());
+		// lib before dep; mid has nothing to do with either and is listed between them.
+		NeoParallelDispatch.run(pool, List.of("lib", "mid", "dep"), ID, after("lib", "dep"), id -> {
+			if (id.equals("lib")) Thread.sleep(100);
+			order.add(id);
+		});
+		assertEquals(List.of("lib", "mid", "dep"), order, "the dependency order the phase was handed");
+	}
+
+	/** Fabric's registry freeze point closes the window: the phases after it (setup, IMC, load complete) are parallel again. */
+	@Test
+	void afterFabricsRegistryFreezePointThePhaseIsParallelAgain() {
+		FabricRegistryWindow.resetForTests(() -> true);
+		FabricRegistryWindow.close();
+		assertEquals(2, mostAtOnce(List.of("a", "b"), Map.of(), new ConcurrentHashMap<>()));
+	}
+
+	@Test
+	void theSwitchKeepsThePhaseParallelWhileTheWindowIsOpen() {
+		FabricRegistryWindow.resetForTests(() -> true);
+		System.setProperty(SERIAL_SWITCH, "off");
+		assertEquals(2, mostAtOnce(List.of("a", "b"), Map.of(), new ConcurrentHashMap<>()));
+	}
+
+	/** With no Fabric mod installed there is no window: a NeoForge-only game keeps NeoForge's parallel phases. */
+	@Test
+	void withoutFabricModsThePhaseStaysParallel() {
+		assertEquals(2, mostAtOnce(List.of("a", "b"), Map.of(), new ConcurrentHashMap<>()));
 	}
 
 	@Test
