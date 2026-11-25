@@ -59,7 +59,8 @@ import net.forbric.api.ForeignType;
  *   <li>{@code handle(CustomPacketPayload)Z} of every class that implements fabric-api's public {@code PacketSender}
  *       (itself or through a superclass) and declares that method: its receivers, whatever their implementation calls
  *       them. Its payload is replaced at the head by the one the interop hands back, and the interop is told before
- *       each return. This is the one that stops the client CCE.</li>
+ *       each return; when the interop settled the payload itself (a channel retraction with nothing in it for this
+ *       receiver), {@code handle} answers {@code true} at the head. This is the one that stops the client CCE.</li>
  *   <li>{@code ServerConfigurationPacketListenerImpl.finishCurrentTask(ConfigurationTask.Type)} — the two stacks
  *       expose different {@code ConfigurationTask.Type}s for the same handshake, so accept either owner at the
  *       task-completion boundary.</li>
@@ -102,6 +103,8 @@ public final class CommonNetworkInteropInjector implements ClassTransformer {
 	private static final String HANDLE_DESC = "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)Z";
 	private static final String HANDLE_HOOK = "fabricInbound";
 	private static final String HANDLE_HOOK_DESC = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+	private static final String HANDLE_SETTLED_HOOK = "settledBeforeReceiver";
+	private static final String HANDLE_SETTLED_HOOK_DESC = "(Ljava/lang/Object;)Z";
 	private static final String HANDLE_DONE_HOOK = "fabricInboundDone";
 	private static final String HANDLE_DONE_HOOK_DESC = "(Ljava/lang/Object;)V";
 	/** fabric-api's public {@code PacketSender.sendPacket(Packet, ChannelFutureListener)}: where a receiver's answers go out. */
@@ -232,11 +235,13 @@ public final class CommonNetworkInteropInjector implements ClassTransformer {
 		for (MethodNode m : node.methods) {
 			if (fabricAddon && m.name.equals(HANDLE) && m.desc.equals(HANDLE_DESC)
 					&& (m.access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT)) == 0 && implementsPacketSender(node)) {
-				m.instructions.insert(handleAddonPrologue());
+				// The epilogues first, before the method's own returns only: the prologue's answer for a payload the interop
+				// settled returns before the receiver had it, and there is nothing to be told that it is done.
 				for (AbstractInsnNode insn : m.instructions.toArray()) {
 					if (insn.getOpcode() == Opcodes.IRETURN) m.instructions.insertBefore(insn, handleAddonEpilogue());
 				}
-				bumpStack(m, 2);
+				m.instructions.insert(handleAddonPrologue(node.name));
+				bumpStack(m, 3);
 				changed = true;
 				reporter.hit(CLAIM_FABRIC_ADDON);
 				ForbricLog.info("[Forbric/Net] arbitrating shared channels at %s.%s — the Fabric receiver gets each "
@@ -297,14 +302,29 @@ public final class CommonNetworkInteropInjector implements ClassTransformer {
 	}
 
 	/**
-	 * {@code payload = (CustomPacketPayload) interop.fabricInbound(this, payload);} — prepended so NeoForge is told and the
-	 * receiver's own body goes on with the payload as Fabric reads it. Straight-line: no branch, no frame.
+	 * Prepended so NeoForge is told and the receiver's own body goes on with the payload as Fabric reads it:
+	 * <pre>
+	 *   Object handed = interop.fabricInbound(this, payload);
+	 *   if (interop.settledBeforeReceiver(handed)) return true;   // nothing in it for this receiver: handled
+	 *   payload = (CustomPacketPayload) handed;
+	 * </pre>
+	 * {@code handed} stays on the operand stack across the test, so the join's frame is the entry frame — the receiver
+	 * and its payload parameter — with that one reference on the stack.
 	 */
-	private static InsnList handleAddonPrologue() {
+	private static InsnList handleAddonPrologue(String owner) {
 		InsnList body = new InsnList();
+		LabelNode receive = new LabelNode();
 		body.add(new VarInsnNode(Opcodes.ALOAD, 0)); // this (the receiver)
 		body.add(new VarInsnNode(Opcodes.ALOAD, 1)); // the payload
 		body.add(new MethodInsnNode(Opcodes.INVOKESTATIC, INTEROP, HANDLE_HOOK, HANDLE_HOOK_DESC, false));
+		body.add(new InsnNode(Opcodes.DUP));
+		body.add(new MethodInsnNode(Opcodes.INVOKESTATIC, INTEROP, HANDLE_SETTLED_HOOK, HANDLE_SETTLED_HOOK_DESC, false));
+		body.add(new JumpInsnNode(Opcodes.IFEQ, receive));
+		body.add(new InsnNode(Opcodes.POP));
+		body.add(new InsnNode(Opcodes.ICONST_1));
+		body.add(new InsnNode(Opcodes.IRETURN));
+		body.add(receive);
+		body.add(new FrameNode(Opcodes.F_NEW, 2, new Object[] {owner, CUSTOM_PAYLOAD}, 1, new Object[] {"java/lang/Object"}));
 		body.add(new org.objectweb.asm.tree.TypeInsnNode(Opcodes.CHECKCAST, CUSTOM_PAYLOAD));
 		body.add(new VarInsnNode(Opcodes.ASTORE, 1));
 		return body;

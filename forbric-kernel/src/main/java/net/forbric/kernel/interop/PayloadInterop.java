@@ -168,7 +168,8 @@ public final class PayloadInterop {
 	/**
 	 * Called at the head of a Fabric payload receiver's {@code handle(CustomPacketPayload)} — a class implementing fabric-api's
 	 * public {@code PacketSender} that declares that method ({@code CommonNetworkInteropInjector}). Returns the payload
-	 * the receiver goes on with.
+	 * the receiver goes on with, or {@link #SETTLED} when there is nothing in it for the receiver
+	 * ({@link #declarationForFabric}).
 	 *
 	 * <p>Fabric and NeoForge both speak the peer's channel declarations ({@code minecraft:register}/{@code unregister}) and
 	 * the common-networking negotiation ({@code c:version}/{@code c:register}), each with its own payload class for the
@@ -228,7 +229,7 @@ public final class PayloadInterop {
 			probe(() -> "  Fabric's codec could not read it; the receiver gets it as handed, NeoForge is not told here");
 			return payload;
 		}
-		AfterReceiver after = new AfterReceiver(receiver, fabric);
+		Object handed = fabric;
 		if (registration) {
 			Registration declared = registration(neo);
 			if (declared != null) {
@@ -238,7 +239,12 @@ public final class PayloadInterop {
 			} else {
 				probe(() -> "  NeoForge could not read the declaration; its half was skipped");
 			}
-		} else if (neo != null) {
+			boolean register = declared != null ? declared.register : "minecraft:register".equals(id);
+			handed = declarationForFabric(receiver, connection, enumName(protocol), register, declared, fabric);
+			if (handed == SETTLED) return SETTLED;
+		}
+		AfterReceiver after = new AfterReceiver(receiver, handed);
+		if (!registration && neo != null) {
 			after.protocolMovesAreNeoForges = true;
 			if ("c:version".equals(id)) {
 				after.neoForgeHalf = () -> invokeNeoNetworkRegistry("checkCommonVersion", listener, neo);
@@ -250,7 +256,191 @@ public final class PayloadInterop {
 			}
 		}
 		AFTER_RECEIVER.set(after);
-		return fabric;
+		return handed;
+	}
+
+	/**
+	 * What {@link #fabricInbound} answers for a payload it settled before the receiver: the receiver's {@code handle} then
+	 * answers {@code true} at once, its body not run ({@link #settledBeforeReceiver}), as when it handles a declaration
+	 * itself. Only a channel retraction with nothing left in it for the receiver is settled so.
+	 */
+	private static final Object SETTLED = new Object();
+
+	/** Called in a Fabric receiver's {@code handle} right after {@link #fabricInbound}: whether it settled the payload. */
+	public static boolean settledBeforeReceiver(Object handed) {
+		return handed == SETTLED;
+	}
+
+	/**
+	 * The channel declaration a Fabric receiver is handed: the peer's {@code minecraft:register}/{@code unregister} as
+	 * Fabric's own codec read it ({@code fabric}), less what is not the peer's word to this receiver.
+	 * <ul>
+	 *   <li>An id with an empty path that Fabric's reading of the bytes finds and NeoForge's reading of the same bytes does
+	 *       not. NeoForge writes a NUL after every channel, the last one included (and the kernel writes a declaration
+	 *       with NeoForge's codec to read it again with Fabric's, whichever peer sent it); Fabric's reading parses the
+	 *       empty piece after the last NUL as the id {@code minecraft:}, which every channel list then carried.</li>
+	 *   <li>In a retraction, the channels the peer declared for the phase before this one, while it has declared nothing
+	 *       for this one yet ({@link #closingAnEarlierPhase}). NeoForge's server retracts its configuration channels when
+	 *       configuration finishes, after its outbound protocol has moved on to play, so the retraction reaches the
+	 *       client as a play packet; the client's play receiver already holds the server's play channels from the
+	 *       common negotiation, by name, and took the configuration retraction as a retraction of those. NeoForge itself
+	 *       is still told all of it.</li>
+	 * </ul>
+	 * The payload is the receiver's own class built again with the channels kept, read and built through its record
+	 * components; a payload that is no record holding one collection is handed as read. {@link #SETTLED} when a
+	 * retraction has nothing left in it.
+	 */
+	private static Object declarationForFabric(Object receiver, Object connection, String phase, boolean register,
+			Registration declared, Object fabric) {
+		Set<String> neoRead = declared == null ? null : names(declared.channels);
+		Collection<?> read = channelsOf(fabric);
+		Set<String> dropped = new LinkedHashSet<>();
+		if (read != null && neoRead != null) {
+			for (Object channel : read) {
+				String name = String.valueOf(channel);
+				if (emptyPath(name) && !neoRead.contains(name)) dropped.add(name);
+			}
+		}
+		Set<String> heard = neoRead != null ? neoRead : read != null ? names(read) : new LinkedHashSet<>();
+		heard.removeAll(dropped);
+		Set<String> closing = closingAnEarlierPhase(connection, phase, register, heard);
+		if (read == null) return fabric;
+		dropped.addAll(closing);
+		if (dropped.isEmpty()) return fabric;
+		List<Object> kept = new ArrayList<>();
+		for (Object channel : read) if (!dropped.contains(String.valueOf(channel))) kept.add(channel);
+		if (!closing.isEmpty()) {
+			probe(() -> "  " + closing.size() + " channel(s) of the retraction were the peer's declarations for the phase before "
+					+ phase + ": " + closing + "; " + simpleName(receiver) + " is handed " + kept);
+			ForbricLog.debug("[Forbric/Net] %d channel(s) the peer retracted after the connection moved on to %s were its declarations "
+					+ "for the phase before; NeoForge is told, %s is not", closing.size(), phase, simpleName(receiver));
+		}
+		if (!register && kept.isEmpty()) return SETTLED;
+		Object rebuilt = withChannels(fabric, kept);
+		return rebuilt != null ? rebuilt : fabric;
+	}
+
+	/** What the peer has declared on one connection as its declarations reach this side's Fabric receivers. */
+	private static final class Heard {
+		/** The phase {@link #channels} is for. */
+		String phase;
+		final Set<String> channels = new LinkedHashSet<>();
+		/** What the peer had declared when the phase before {@link #phase} ended, less what it has retracted of it since. */
+		final Set<String> before = new LinkedHashSet<>();
+		/** Whether a register of the peer's has reached this side in {@link #phase}. */
+		boolean declaredHere;
+	}
+
+	private static final Map<Object, Heard> HEARD = Collections.synchronizedMap(new WeakHashMap<>());
+
+	/**
+	 * Keeps {@code connection}'s record of what the peer declared, phase by phase — a register adds, an unregister takes
+	 * away, a new phase keeps what the one before ended with — and answers which of the channels of this
+	 * {@code unregister} close the phase before: the peer declared them there, and has not declared anything in this
+	 * phase yet. Empty for a register, and for an unregister once the peer has declared something in this phase (its
+	 * retractions are then about this phase).
+	 */
+	static Set<String> closingAnEarlierPhase(Object connection, String phase, boolean register, Set<String> channels) {
+		synchronized (HEARD) {
+			Heard record = HEARD.computeIfAbsent(connection, ignored -> new Heard());
+			if (!phase.equals(record.phase)) {
+				record.before.clear();
+				if (record.phase != null) record.before.addAll(record.channels);
+				record.phase = phase;
+				record.channels.clear();
+				record.declaredHere = false;
+			}
+			if (register) {
+				record.declaredHere = true;
+				record.channels.addAll(channels);
+				return Set.of();
+			}
+			Set<String> closing = new LinkedHashSet<>();
+			if (!record.declaredHere) {
+				for (String channel : channels) if (record.before.contains(channel)) closing.add(channel);
+			}
+			record.before.removeAll(closing);
+			record.channels.removeAll(channels);
+			return closing;
+		}
+	}
+
+	/** Whether a channel id's text form has an empty path: {@code namespace:} and nothing after it. */
+	static boolean emptyPath(String id) {
+		int colon = id.indexOf(':');
+		return colon >= 0 && colon == id.length() - 1;
+	}
+
+	private static Set<String> names(Collection<?> channels) {
+		Set<String> out = new LinkedHashSet<>();
+		for (Object channel : channels) out.add(String.valueOf(channel));
+		return out;
+	}
+
+	/** The record component of {@code type} that is a collection, when it has exactly one; null otherwise or for no record. */
+	private static java.lang.reflect.RecordComponent channelComponent(Class<?> type) {
+		if (!type.isRecord()) return null;
+		java.lang.reflect.RecordComponent only = null;
+		for (java.lang.reflect.RecordComponent component : type.getRecordComponents()) {
+			if (!Collection.class.isAssignableFrom(component.getType())) continue;
+			if (only != null) return null;
+			only = component;
+		}
+		return only;
+	}
+
+	/** The channels a declaration payload holds: its one collection record component; null when it has no such shape. */
+	static Collection<?> channelsOf(Object payload) {
+		java.lang.reflect.RecordComponent component = payload == null ? null : channelComponent(payload.getClass());
+		if (component == null) return null;
+		try {
+			Method accessor = component.getAccessor();
+			accessor.setAccessible(true);
+			return accessor.invoke(payload) instanceof Collection<?> channels ? channels : null;
+		} catch (ReflectiveOperationException | RuntimeException unreadable) {
+			Caught.warn(unreadable, "[Forbric/Net] could not read the channels of %s; it is handed as read", payload.getClass().getName());
+			return null;
+		}
+	}
+
+	/**
+	 * {@code payload}'s record built again through its canonical constructor, every component as it is but the one
+	 * collection, which holds {@code channels} in their order; null when it cannot be.
+	 */
+	static Object withChannels(Object payload, List<Object> channels) {
+		java.lang.reflect.RecordComponent collection = channelComponent(payload.getClass());
+		if (collection == null) return null;
+		Class<?> declaredAs = collection.getType();
+		Object replacement;
+		if (declaredAs.isAssignableFrom(List.class)) {
+			replacement = Collections.unmodifiableList(new ArrayList<>(channels));
+		} else if (declaredAs.isAssignableFrom(Set.class)) {
+			replacement = Collections.unmodifiableSet(new LinkedHashSet<>(channels));
+		} else {
+			return null;
+		}
+		try {
+			java.lang.reflect.RecordComponent[] components = payload.getClass().getRecordComponents();
+			Class<?>[] types = new Class<?>[components.length];
+			Object[] values = new Object[components.length];
+			for (int i = 0; i < components.length; i++) {
+				types[i] = components[i].getType();
+				if (components[i].getName().equals(collection.getName())) {
+					values[i] = replacement;
+				} else {
+					Method accessor = components[i].getAccessor();
+					accessor.setAccessible(true);
+					values[i] = accessor.invoke(payload);
+				}
+			}
+			Constructor<?> canonical = payload.getClass().getDeclaredConstructor(types);
+			canonical.setAccessible(true);
+			return canonical.newInstance(values);
+		} catch (ReflectiveOperationException | RuntimeException unbuildable) {
+			Caught.warn(unbuildable, "[Forbric/Net] could not build %s again with %d channel(s); it is handed as read",
+					payload.getClass().getName(), channels.size());
+			return null;
+		}
 	}
 
 	/** Called before each return of the same {@code handle}: NeoForge's half of a common negotiation. */
