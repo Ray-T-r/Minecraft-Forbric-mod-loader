@@ -164,6 +164,55 @@ class PassiveSeederScanResultTest {
 		}
 	}
 
+	/**
+	 * A seeded file's index lists the seeded file info that owns it, as FML's {@code Scanner.scan} adds the file's
+	 * {@code ModFileInfo} to every index it builds — the real one and the empty one alike. A mod mapping an
+	 * annotation back to its mod reads {@code getIModInfoData().get(0).getMods()}, and on an empty list it stopped
+	 * the boot from its own constructor.
+	 *
+	 * <p>The jar's index is ONE object for both lists ({@code ModFileScanner.scanShared}), so it has one owner, as one
+	 * native {@code ModFile} does: whichever reader asks first names it, and the other reads that same entry rather
+	 * than adding a second. Here {@code ModList}'s file asks first for one jar and the seeded file for the other.
+	 */
+	@Test
+	void aSeededFilesIndexListsItsOwnFileInfoAndASharedIndexListsOneOwner() throws Exception {
+		try (URLClassLoader game = runtimeLoader()) {
+			Path mods = Files.createDirectories(tmp.resolve("mods"));
+			Path seededFirst = mods.resolve("ownerprobe.jar");
+			writeJar(seededFirst, "META-INF/neoforge.mods.toml", toml("ownerprobe"), "probe/owner/RuleContainer");
+			Path modListFirst = mods.resolve("listprobe.jar");
+			writeJar(modListFirst, "META-INF/neoforge.mods.toml", toml("listprobe"), "probe/list/RuleContainer");
+			Path fabricJar = Files.createDirectories(tmp.resolve("fabric")).resolve("fabricowner.jar");
+			writeJar(fabricJar, "fabric.mod.json",
+					"{\"schemaVersion\":1,\"id\":\"fabricowner\",\"version\":\"1.0.0\"}", null);
+			ModPresence.publishFabric(new ForbricModDiscoverer().discoverJar(fabricJar));
+
+			Object list = seed(game, mods);
+
+			Object seededInfo = call(list, "getModFileById", String.class, "ownerprobe");
+			Object seededScan = scanOf(list, "ownerprobe");
+			assertEquals(List.of(seededInfo), call(seededScan, "getIModInfoData"), "the seeded file info owns its index");
+			assertEquals(List.of("ownerprobe"), modIdsOf(seededScan));
+			assertEquals(List.of(call(list, "getModFileById", String.class, "fabricowner")),
+					call(scanOf(list, "fabricowner"), "getIModInfoData"), "an empty index has its owner too");
+
+			// ModList's file for the seeded-first jar: the same object, still one owner.
+			Object kernelInfo = kernelModInfo(game, "ownerprobe", seededFirst);
+			Object kernelScan = call(call(call(kernelInfo, "getOwningFile"), "getFile"), "getScanResult");
+			assertSame(seededScan, kernelScan);
+			assertEquals(List.of(seededInfo), call(kernelScan, "getIModInfoData"), "one owner, not one per reader");
+
+			// ModList's file asks first for the other jar: its file info is the owner, and the seeded file reads it.
+			Object listInfo = kernelModInfo(game, "listprobe", modListFirst);
+			Object listOwner = call(listInfo, "getOwningFile");
+			Object listScan = call(call(listOwner, "getFile"), "getScanResult");
+			assertEquals(List.of(listOwner), call(listScan, "getIModInfoData"));
+			assertSame(listScan, scanOf(list, "listprobe"));
+			assertEquals(List.of(listOwner), call(scanOf(list, "listprobe"), "getIModInfoData"));
+			assertEquals(List.of("listprobe"), modIdsOf(listScan));
+		}
+	}
+
 	@Test
 	void nothingIsScannedUntilAModAsks() throws Exception {
 		try (URLClassLoader game = runtimeLoader()) {
@@ -202,6 +251,10 @@ class PassiveSeederScanResultTest {
 			Object scan = scanOf(list, "brokenprobe");
 			assertTrue(((Set<?>) call(scan, "getAnnotations")).isEmpty(), "an unindexable jar reads as empty");
 			assertSame(scan, scanOf(list, "brokenprobe"), "and says so once: the empty answer is kept");
+			// The owner is named through the carrier's own ModFileScanData, so even a loader without the kernel's
+			// game side gives the empty answer its file info, as FML's Scanner gives it to a scan that found nothing.
+			assertEquals(List.of(call(list, "getModFileById", String.class, "brokenprobe")),
+					call(scan, "getIModInfoData"));
 		}
 	}
 
@@ -239,6 +292,22 @@ class PassiveSeederScanResultTest {
 		Object fileInfo = call(list, "getModFileById", String.class, modId);
 		Object file = fileInfo.getClass().getMethod("getFile").invoke(fileInfo);
 		return file.getClass().getMethod("getScanResult").invoke(file);
+	}
+
+	/** What a mod mapping an annotation back to its mod reads: {@code getIModInfoData() → getMods() → getModId()}. */
+	private static List<Object> modIdsOf(Object scan) throws Exception {
+		List<Object> ids = new ArrayList<>();
+		for (Object fileInfo : (List<?>) call(scan, "getIModInfoData")) {
+			for (Object mod : (List<?>) call(fileInfo, "getMods")) ids.add(call(mod, "getModId"));
+		}
+		return ids;
+	}
+
+	/** The {@code IModInfo} {@code ModList} holds for a NeoForge mod: {@code KernelContainers.modInfo}, by reflection. */
+	private static Object kernelModInfo(ClassLoader game, String modId, Path jar) throws Exception {
+		ModPresence.publishForgeFamily(new ForbricModDiscoverer().discoverJar(jar));
+		return Class.forName("net.forbric.kernel.runtime.KernelContainers", true, game)
+				.getMethod("modInfo", String.class, Path.class).invoke(null, modId, jar);
 	}
 
 	private static List<String> membersAnnotatedWith(Set<?> annotations, String descriptor) throws Exception {

@@ -23,6 +23,7 @@ import org.objectweb.asm.Type;
 
 import net.forbric.kernel.discovery.ModFileScanner;
 import net.neoforged.fml.loading.modscan.ModAnnotation;
+import net.neoforged.neoforgespi.language.IModFileInfo;
 import net.neoforged.neoforgespi.language.ModFileScanData;
 
 /**
@@ -77,5 +78,29 @@ public final class KernelScanData {
 		}
 
 		return scanData;
+	}
+
+	/**
+	 * {@code data}, listing {@code owner} as the file info it belongs to if it lists none yet.
+	 *
+	 * <p>FML's {@code Scanner.scan} adds the file's {@code ModFileInfo} to every index it builds before it visits a
+	 * single class, the real index and the empty one alike, and it is the only caller of {@code addModFileInfo} in
+	 * the whole carrier ({@code javap} on {@code neoforge-runtime.jar}). Its readers are mods: one mapping an
+	 * annotation back to the mod that carries it reads {@code getIModInfoData()} and then {@code getMods()}, and on
+	 * the empty list {@link #build} used to leave it took {@code getFirst()} out of its own {@code @Mod} constructor.
+	 *
+	 * <p>{@link #build} cannot do it: an index is built once per jar and shared by both lists that hold a file for it
+	 * ({@code ModFileScanner.scanShared}), by whichever asks first, and that reader's file info is not known there. So
+	 * each hand-out names its own owner, and the first one stays, as a native jar's one {@code ModFile} has one: the
+	 * seeded {@code LoadingModList}'s file does the same through the carrier's own methods, and both lock the index
+	 * itself, so two readers racing on one jar list one owner. Either owner's {@code getMods()} is the jar's
+	 * {@code [[mods]]} in file order.
+	 */
+	public static ModFileScanData ownedBy(ModFileScanData data, IModFileInfo owner) {
+		if (owner == null) return data;
+		synchronized (data) {
+			if (data.getIModInfoData().isEmpty()) data.addModFileInfo(owner);
+		}
+		return data;
 	}
 }

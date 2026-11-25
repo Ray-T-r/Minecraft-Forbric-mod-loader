@@ -3,6 +3,7 @@ package net.forbric.kernel.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -22,6 +23,7 @@ import java.util.zip.ZipOutputStream;
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
 import net.forbric.api.ModPresence;
+import net.forbric.kernel.ExpectCaught;
 import net.forbric.kernel.TestFixtures;
 import net.forbric.kernel.TestFixtures.Fixture;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
@@ -170,6 +172,79 @@ class KernelModFilePerJarTest {
 			Object routedFabric = neoForgePath(runtime, "fabricmod", universal, fabricDeclared);
 			assertNotSame(file(neo), file(routedFabric), "a Fabric declaration is not a NeoForge one on any path");
 			assertFalse(mods(fileInfoOf(file(neo))).contains(routedFabric));
+		}
+	}
+
+	/**
+	 * Every index a file hands out lists the file info that owns it. FML's {@code Scanner.scan} does that before it
+	 * visits a single class ({@code javap} on the carrier: {@code ModFile.getModFileInfo()} then
+	 * {@code ModFileScanData.addModFileInfo}, offsets 8–16), and it is the only caller of {@code addModFileInfo}, so a
+	 * mod mapping an annotation back to its mod has no other way there: {@code getIModInfoData().get(0).getMods()}.
+	 * The kernel's index was built for a jar, shared between both readers of it, and never told whose it was, so the
+	 * list was empty for every mod — and a mod taking its first entry stopped the boot from its own constructor.
+	 *
+	 * <p>Walked here the way such a mod walks it, through the carrier's own {@code getAllScanData()}, with the jar's
+	 * second mod built first, and asked twice (the owner is listed once). A presence alias's empty index is a file's
+	 * index too.
+	 */
+	@Test
+	void everyIndexListsTheFileInfoThatOwnsItAsFmlsScannerDoes() throws Exception {
+		Path both = neoJar("both.jar", "firstmod", "secondmod");
+		Path one = neoJar("one.jar", "onlymod");
+		try (URLClassLoader runtime = runtimeLoader()) {
+			Object second = neo(runtime, "secondmod", both);
+			Object first = neo(runtime, "firstmod", both);
+			Object only = neo(runtime, "onlymod", one);
+			Object alias = neo(runtime, "alias", null);
+			for (Object mod : List.of(first, second, only, alias)) {
+				Object scan = invoke(file(mod), "getScanResult");
+				assertEquals(List.of(owning(mod)), invoke(scan, "getIModInfoData"),
+						"getScanResult().getIModInfoData() of " + mod + "'s file");
+				assertSame(scan, invoke(file(mod), "getScanResult"));
+				assertEquals(1, ((List<?>) invoke(scan, "getIModInfoData")).size(), "the owner is listed once");
+			}
+
+			List<List<Object>> owners = new ArrayList<>();
+			for (Object scan : allScanData(runtime, List.of(first, second, only))) {
+				List<Object> ids = new ArrayList<>();
+				for (Object fileInfo : (List<?>) invoke(scan, "getIModInfoData")) {
+					for (Object mod : mods(fileInfo)) ids.add(invoke(mod, "getModId"));
+				}
+				owners.add(ids);
+			}
+			assertEquals(List.of(List.of("firstmod", "secondmod"), List.of("onlymod")), owners,
+					"getAllScanData() → getIModInfoData() → getMods() → getModId(), per jar in [[mods]] order");
+		}
+	}
+
+	/**
+	 * A jar that cannot be opened as {@code JarContents} when its file is built still has contents: empty ones over
+	 * its path, as a jar-less alias has. {@code IModFile.getContents()} is never null natively — FML refuses such a
+	 * jar at discovery — and a mod walking every file's contents met a null and died on it. A manifest with a line
+	 * that has no colon is the shape here: {@code ZipFile} reads the jar, {@code JarFile.getManifest()} refuses it.
+	 */
+	@ExpectCaught("no JarContents")
+	@Test
+	void aJarWhoseContentsCannotBeOpenedReadsAsEmptyContentsNotNull() throws Exception {
+		Path bad = temp.resolve("badmanifest.jar");
+		try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(bad))) {
+			zip.putNextEntry(new ZipEntry("META-INF/MANIFEST.MF"));
+			zip.write("Manifest-Version: 1.0\nthis line has no colon\n".getBytes(StandardCharsets.UTF_8));
+			zip.closeEntry();
+			zip.putNextEntry(new ZipEntry("a/x.txt"));
+			zip.write("x\n".getBytes(StandardCharsets.UTF_8));
+			zip.closeEntry();
+		}
+		try (URLClassLoader runtime = runtimeLoader()) {
+			Object file = Class.forName("net.forbric.kernel.runtime.KernelModFile", true, runtime)
+					.getConstructor(String.class, Path.class).newInstance("badmod", bad);
+			Object contents = invoke(file, "getContents");
+			assertNotNull(contents, "IModFile.getContents() is never null");
+			// Through the interface: the implementations are package-private.
+			Class<?> jarContents = Class.forName("net.neoforged.fml.jarcontents.JarContents", true, runtime);
+			assertEquals(bad, jarContents.getMethod("getPrimaryPath").invoke(contents));
+			assertFalse((Boolean) jarContents.getMethod("containsFile", String.class).invoke(contents, "a/x.txt"),
+					"and empty: nothing is read out of a jar that could not be opened");
 		}
 	}
 
