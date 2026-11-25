@@ -53,6 +53,7 @@ import net.forbric.kernel.fabric.KernelModMetadata;
 import net.forbric.kernel.mixin.MergedBaseMixinCompat;
 import net.forbric.kernel.mixin.MixinConfigPolicy;
 import net.forbric.kernel.util.Caught;
+import net.forbric.kernel.util.CodeRoots;
 import net.forbric.kernel.util.ForbricLog;
 import net.forbric.api.UnifiedDependency;
 import net.forbric.kernel.fabric.KernelMetadataSupport;
@@ -194,12 +195,14 @@ public final class KernelFabricEcosystem {
 
 		fabric.register(new KernelModContainer(
 				KernelModMetadata.builtin("minecraft", gameVersion, "Minecraft"), gameJar, null));
-		fabric.register(new KernelModContainer(
-				KernelModMetadata.builtin("java", String.valueOf(Runtime.version().feature()), "Java"), null, null));
-		KernelModContainer fabricLoader = new KernelModContainer(
+		// The other two built-ins own no mod jar, but each still came from a place on disk, as on Fabric: Fabric Loader
+		// roots java at java.home and fabricloader at its own jar. A mod listing every mod's first root needs one for each.
+		fabric.register(KernelModContainer.builtin(
+				KernelModMetadata.builtin("java", String.valueOf(Runtime.version().feature()), "Java"), javaHome()));
+		KernelModContainer fabricLoader = KernelModContainer.builtin(
 				KernelModMetadata.builtin("fabricloader", FABRIC_LOADER_API_LEVEL, "Fabric Loader (Forbric kernel)", Map.of(),
 						loaderEntrypoints(envType)),
-				null, null);
+				CodeRoots.of(KernelFabricLoader.class));
 		fabric.register(fabricLoader);
 		List<KernelModContainer> inLoader = registerLoaderNested(fabric, fabricLoader, platformJars, envType,
 				orderByDependency(discovery.getContainers()), dupes);
@@ -1356,6 +1359,12 @@ public final class KernelFabricEcosystem {
 			if (id.equals(mod.getId())) return loadedFrom(mod);
 		}
 		return null;
+	}
+
+	/** Where the {@code java} built-in comes from, as Fabric Loader has it: the running Java's {@code java.home}. */
+	private static Path javaHome() {
+		String home = System.getProperty("java.home");
+		return home == null || home.isBlank() ? null : Path.of(home);
 	}
 
 	/** The jar a Forge-family mod was discovered in, when it is one this machine can read. */

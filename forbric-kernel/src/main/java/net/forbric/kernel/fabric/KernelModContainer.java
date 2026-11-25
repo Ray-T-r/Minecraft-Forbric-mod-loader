@@ -52,13 +52,19 @@ public final class KernelModContainer extends ModContainerImpl {
 	private final List<KernelModContainer> children = new ArrayList<>();
 
 	private volatile List<Path> rootPaths;
-	/** For a presence identity only: the jar its files are read from. {@link #getJar()} stays null. */
+	/**
+	 * For a container with no mod jar of its own -- a presence identity or a built-in -- the jar or directory its files
+	 * are read from, which is also where it came from ({@link #getOrigin()}). {@link #getJar()} stays null.
+	 */
 	private final Path loadedFrom;
 	/** The jar the metadata's icon came from, when that is not {@link #loadedFrom}; see {@link #presence(KernelModMetadata, Path, Path)}. */
 	private final Path shownFrom;
 	private volatile List<Path> shownRoots;
 
-	/** @param jar the mod's jar, or {@code null} for a builtin (synthetic) mod such as {@code minecraft} */
+	/**
+	 * @param jar the mod's jar, or {@code null} for a builtin (synthetic) mod with no place on disk; a built-in that has
+	 *            one is made with {@link #builtin}
+	 */
 	public KernelModContainer(KernelModMetadata metadata, Path jar, KernelModContainer parent) {
 		this(metadata, jar, parent, null);
 	}
@@ -75,6 +81,21 @@ public final class KernelModContainer extends ModContainerImpl {
 		this.shownFrom = shownFrom;
 
 		if (parent != null) parent.children.add(this);
+	}
+
+	/**
+	 * A built-in: a mod the platform is rather than one it loads, such as {@code java} or {@code fabricloader}. It owns no
+	 * mod jar -- nothing takes code, entrypoints, mixins or assets from it, and to the kernel it stays a container whose
+	 * {@link #getJar()} is null -- but on Fabric it still came from a place on disk: Fabric Loader roots {@code java} at
+	 * {@code java.home} and {@code fabricloader} at its own jar, so every top-level container has a root and a
+	 * {@link ModOrigin.Kind#PATH} origin. A mod that maps every container to its first root relies on that (OneConfig
+	 * does, in its client entrypoint, and stopped the game at {@code getRootPaths().getFirst()} on the empty list).
+	 *
+	 * @param source the jar or directory it comes from, or null when there is none to name: it then has no root and an
+	 *               {@link ModOrigin.Kind#UNKNOWN} origin
+	 */
+	public static KernelModContainer builtin(KernelModMetadata metadata, Path source) {
+		return new KernelModContainer(metadata, null, null, source);
 	}
 
 	/**
@@ -212,20 +233,25 @@ public final class KernelModContainer extends ModContainerImpl {
 		return metadata.getId() + " (" + (jar == null ? "builtin" : jar.getFileName()) + ")";
 	}
 
+	/**
+	 * Fabric Loader's origin: a top-level mod came from its {@link ModOrigin.Kind#PATH}, a nested one from its parent. A
+	 * container with no mod jar came from where its files are read, when there is such a place: a built-in from its own,
+	 * a presence identity from the jar that loaded the mod. Only one with neither is {@link ModOrigin.Kind#UNKNOWN}.
+	 */
 	private final class Origin implements ModOrigin {
 		@Override
 		public Kind getKind() {
-			if (jar == null) return Kind.UNKNOWN;
+			if (jar != null) return parent == null ? Kind.PATH : Kind.NESTED;
 
-			return parent == null ? Kind.PATH : Kind.NESTED;
+			return loadedFrom != null ? Kind.PATH : Kind.UNKNOWN;
 		}
 
 		@Override
 		public List<Path> getPaths() {
-			if (jar == null) throw new UnsupportedOperationException("builtin mod has no path");
-			if (parent != null) throw new UnsupportedOperationException("nested mod has no direct path");
+			Kind kind = getKind();
+			if (kind != Kind.PATH) throw new UnsupportedOperationException("kind " + kind.name() + " doesn't have paths");
 
-			return List.of(jar);
+			return List.of(jar != null ? jar : loadedFrom);
 		}
 
 		@Override
