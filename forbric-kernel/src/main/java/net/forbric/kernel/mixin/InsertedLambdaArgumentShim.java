@@ -3,6 +3,7 @@ package net.forbric.kernel.mixin;
 
 import java.util.*;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import net.forbric.kernel.util.ForbricLog;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
@@ -118,16 +119,21 @@ public final class InsertedLambdaArgumentShim {
         Object locals = MixinFit.value(inject, "locals");
         boolean capturing = locals != null && (!(locals instanceof String[] e) || !e[1].equals("NO_CAPTURE"));
         if (capturing && !(locals instanceof String[] mode && mode[1].startsWith("CAPTURE_"))) return null;
-        String dropped = dropped(handler, target, natives);
+        Dropped dropped = dropped(handler, target, natives);
         if (dropped == null) return null;
-        int split = dropped.indexOf('(');
-        String name = dropped.substring(0, split), oldDesc = dropped.substring(split);
+        int split = dropped.member().indexOf('(');
+        String name = dropped.member().substring(0, split), oldDesc = dropped.member().substring(split);
         List<MethodNode> live = target.methods.stream().filter(m -> m.name.equals(name)).toList();
         if (live.size() != 1) return null;
         MethodNode method = live.getFirst();
+        // Mixin's own rule for a callback (Injector.checkTargetModifiers, not exact): a static handler may be injected into
+        // an instance method, an instance handler never into a static one. A carrier's lambda that captures `this` where
+        // the native one did not is an instance method (SoundEngine.lambda$play$4 on NeoForge's base); the shim keeps the
+        // handler's static, which is the shape Mixin accepts there.
         if (oldDesc.equals(method.desc) || !Type.getReturnType(oldDesc).equals(Type.getReturnType(method.desc))
-                || ((method.access ^ handler.access) & Opcodes.ACC_STATIC) != 0 || !referenced(target, method)
-                || !anchorExists(inject, method)) return null;
+                || ((method.access & Opcodes.ACC_STATIC) != 0 && (handler.access & Opcodes.ACC_STATIC) == 0)
+                || !referenced(target, method)
+                || !anchorExists(inject, target, method, () -> written(dropped, natives, target.name, name, oldDesc))) return null;
         Type[] oldArgs = Type.getArgumentTypes(oldDesc), newArgs = Type.getArgumentTypes(method.desc);
         Type callback = Type.getType(Type.getReturnType(oldDesc).equals(Type.VOID_TYPE) ? CALLBACK : RETURNABLE);
         Type[] handlerArgs = Type.getArgumentTypes(handler.desc);
@@ -153,7 +159,7 @@ public final class InsertedLambdaArgumentShim {
      * owner, one spelling or several of the same member — or bound by a bare name in the class the mod was compiled
      * against. Null for anything else: another owner, a pattern, a shape the lambda still has or never had.
      */
-    private static String dropped(MethodNode handler, ClassNode target, Function<String, ClassNode> natives) {
+    private static Dropped dropped(MethodNode handler, ClassNode target, Function<String, ClassNode> natives) {
         String member = MixinTargetSelectors.nativeMember(handler, null, target.name);
         ClassNode nativeClass = null;
         if (member == null && natives != null) {
@@ -172,7 +178,7 @@ public final class InsertedLambdaArgumentShim {
         int split = member.indexOf('(');
         if (split <= 0) return null;
         String name = member.substring(0, split), desc = member.substring(split);
-        if (LambdaShapeEvidence.descriptors(target, name).contains(desc)) return member;
+        if (LambdaShapeEvidence.descriptors(target, name).contains(desc)) return new Dropped(member, nativeClass);
         // The second evidence: the class the mod was compiled against (its own platform's native game) declares the lambda
         // in exactly the shape the selector names, and the current class, whose one lambda of that name the selector binds,
         // has it in no such shape: the carrier's body has an argument vanilla's lacks. Screenshot.grab's lambda$grab$3 is
@@ -182,7 +188,23 @@ public final class InsertedLambdaArgumentShim {
         if (natives == null || !nativeShapes()) return null;
         if (nativeClass == null) nativeClass = natives.apply(target.name);
         if (nativeClass == null || nativeClass.methods == null || !declares(nativeClass, name, desc) || declares(target, name, desc)) return null;
-        return target.methods.stream().filter(m -> m.name.equals(name)).count() == 1 ? member : null;
+        return target.methods.stream().filter(m -> m.name.equals(name)).count() == 1 ? new Dropped(member, nativeClass) : null;
+    }
+
+    /** The lost shape a selector names ({@code name + desc}), and the class the mod was compiled against where it was read for it. */
+    private record Dropped(String member, ClassNode nativeClass) {
+    }
+
+    /** The lambda the handler was written for, with its body, in the class it is declared in: the class the mod was compiled against. */
+    private record Written(ClassNode owner, MethodNode lambda) {
+    }
+
+    /** The native lambda {@code name + desc}: in the class {@link #dropped} read, else the one {@code natives} gives; null when neither has it. */
+    private static Written written(Dropped dropped, Function<String, ClassNode> natives, String owner, String name, String desc) {
+        ClassNode nativeClass = dropped.nativeClass() != null ? dropped.nativeClass() : natives == null ? null : natives.apply(owner);
+        if (nativeClass == null || nativeClass.methods == null) return null;
+        for (MethodNode method : nativeClass.methods) if (method.name.equals(name) && method.desc.equals(desc)) return new Written(nativeClass, method);
+        return null;
     }
 
     /** {@code -Dforbric.insertedLambdaArguments.nativeShapes}: whether the native lambda's shape is evidence on its own. */
@@ -222,12 +244,18 @@ public final class InsertedLambdaArgumentShim {
     }
 
     private static boolean referenced(ClassNode owner, MethodNode target) {
+        return !referrers(owner, target).isEmpty();
+    }
+
+    /** The names of {@code owner}'s other methods that call {@code target} or make it (an invokedynamic handle naming it). */
+    private static Set<String> referrers(ClassNode owner, MethodNode target) {
+        Set<String> names = new LinkedHashSet<>();
         for (MethodNode method : owner.methods) if (method != target) for (var i : method.instructions) {
-            if (i instanceof MethodInsnNode c && c.owner.equals(owner.name) && c.name.equals(target.name) && c.desc.equals(target.desc)) return true;
+            if (i instanceof MethodInsnNode c && c.owner.equals(owner.name) && c.name.equals(target.name) && c.desc.equals(target.desc)) names.add(method.name);
             if (i instanceof InvokeDynamicInsnNode d) for (Object a : d.bsmArgs)
-                if (a instanceof Handle h && h.getOwner().equals(owner.name) && h.getName().equals(target.name) && h.getDesc().equals(target.desc)) return true;
+                if (a instanceof Handle h && h.getOwner().equals(owner.name) && h.getName().equals(target.name) && h.getDesc().equals(target.desc)) names.add(method.name);
         }
-        return false;
+        return names;
     }
 
     /**
@@ -267,17 +295,68 @@ public final class InsertedLambdaArgumentShim {
         return any;
     }
 
-    private static boolean anchorExists(AnnotationNode inject, MethodNode target) {
+    /** Mixin's injection points at a method's edges: its first instruction, its last return, its returns. */
+    private static final Set<String> EDGES = Set.of("HEAD", "TAIL", "RETURN");
+
+    /**
+     * Whether the one {@code @At} of {@code inject} finds a point in the live lambda {@code target} of {@code owner}, and
+     * the point is the one the handler was written for. A call it names ({@code INVOKE}) is that proof: the live lambda
+     * makes the call the native one makes. An edge ({@code HEAD}, {@code TAIL}, {@code RETURN}, unshifted, without
+     * arguments) is in every lambda, so the live one must prove it is the native one {@code written} reads
+     * ({@link #sameLambda}). Before, an edge was never taken: computercraft's static {@code onStream} at the TAIL of
+     * {@code SoundEngine.lambda$play$4}, written for vanilla's static {@code (AudioStream, Channel)}, was refused on
+     * NeoForge's instance {@code (AudioStream, SoundInstance, Channel)}, and the pruner took it out.
+     */
+    private static boolean anchorExists(AnnotationNode inject, ClassNode owner, MethodNode target, Supplier<Written> written) {
         List<AnnotationNode> ats = MixinFit.atNodes(inject); if (ats.size() != 1) return false;
         AnnotationNode at = ats.getFirst();
-        if (!"INVOKE".equals(MixinFit.value(at, "value")) || MixinFit.value(at, "args") != null
-                || MixinFit.value(at, "slice") != null) return false;
+        Object value = MixinFit.value(at, "value");
+        if (MixinFit.value(at, "args") != null || MixinFit.value(at, "slice") != null) return false;
         Object shift = MixinFit.value(at, "shift");
+        Object ordinal = MixinFit.value(at, "ordinal");
+        if (value instanceof String edge && EDGES.contains(edge)) {
+            if (shift != null && (!(shift instanceof String[] e) || !e[1].equals("NONE"))) return false;
+            // MethodHead: the first instruction. BeforeFinalReturn (TAIL): the last return of the method's own return
+            // opcode, ordinal ignored. BeforeReturn (RETURN): every such return, or the one the ordinal names.
+            int returns = 0, opcode = Type.getReturnType(target.desc).getOpcode(Opcodes.IRETURN);
+            for (AbstractInsnNode insn : target.instructions) if (insn.getOpcode() == opcode) returns++;
+            boolean found = switch (edge) {
+                case "HEAD" -> target.instructions.size() > 0;
+                case "TAIL" -> returns > 0;
+                default -> ordinal == null ? returns > 0
+                        : ordinal instanceof Integer n && (n == -1 ? returns > 0 : n >= 0 && n < returns);
+            };
+            return found && sameLambda(owner, target, written.get());
+        }
+        if (!"INVOKE".equals(value)) return false;
         if (shift != null && (!(shift instanceof String[] e) || !Set.of("NONE", "BEFORE", "AFTER").contains(e[1]))) return false;
         Object member = MixinFit.value(at, "target"); if (!(member instanceof String s)) return false;
         int hits = calls(s, target).size();
-        Object ordinal = MixinFit.value(at, "ordinal");
         return ordinal == null ? hits > 0 : ordinal instanceof Integer n && (n == -1 ? hits > 0 : n >= 0 && n < hits);
+    }
+
+    /**
+     * Whether {@code live}, the one lambda of its name in {@code owner}, is the native lambda {@code written} with arguments
+     * inserted, rather than another lambda the numbering moved onto the name: every call the native body makes (owner,
+     * name, descriptor), in its order, is among the live body's — a carrier adds calls (an event it posts), it does not
+     * take the native ones out — and a method of the same name makes both. A native body that makes no call proves
+     * nothing, and nothing moves.
+     */
+    private static boolean sameLambda(ClassNode owner, MethodNode live, Written written) {
+        if (written == null || written.lambda().instructions == null) return false;
+        List<String> nativeCalls = callSequence(written.lambda()), liveCalls = callSequence(live);
+        if (nativeCalls.isEmpty()) return false;
+        int at = 0;
+        for (String call : liveCalls) if (at < nativeCalls.size() && call.equals(nativeCalls.get(at))) at++;
+        return at == nativeCalls.size() && !Collections.disjoint(referrers(written.owner(), written.lambda()), referrers(owner, live));
+    }
+
+    /** The methods {@code method} calls, in order, as {@code owner.name desc}. */
+    private static List<String> callSequence(MethodNode method) {
+        List<String> calls = new ArrayList<>();
+        for (AbstractInsnNode insn : method.instructions)
+            if (insn instanceof MethodInsnNode call) calls.add(call.owner + "." + call.name + call.desc);
+        return calls;
     }
 
     /** The calls of {@code method} an {@code @At(INVOKE)} target {@code s} selects, before any ordinal picks among them. */
