@@ -1539,6 +1539,9 @@ test	net.forbric.kernel.runtime.KernelDispatchTest	aClassDeclarerThatForwardsIsS
 test	net.forbric.kernel.runtime.KernelDispatchTest	aDeclarationThatOnlyForwardsToTheSameDefaultIsNoOverride()	[fixture:game-side] game-side classes not compiled yet
 test	net.forbric.kernel.runtime.KernelDispatchTest	aForwarderToAnotherDefaultOrWithChangedArgumentsIsAnOverride()	[fixture:game-side] game-side classes not compiled yet
 test	net.forbric.kernel.runtime.KernelDispatchTest	anInheritedDefaultIsSelected()	[fixture:game-side] game-side classes not compiled yet
+test	net.forbric.kernel.runtime.KernelFabricConditionsAbsenceTest	anAbsentEvaluatorBoundForTestIsNotAWarning()	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
+test	net.forbric.kernel.runtime.KernelFabricConditionsAbsenceTest	anAbsentFabricApiIsNotAWarning()	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
+test	net.forbric.kernel.runtime.KernelFabricConditionsAbsenceTest	anInstalledButUnreadableApiIsReportedAsSuch(Path)	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
 test	net.forbric.kernel.runtime.KernelFabricConditionsGateLineTest	theFirstJudgementPrintsTheLineGateM9Reads(Path)	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
 test	net.forbric.kernel.runtime.KernelFabricConditionsPublicApiTest	theKeyIsJudgedByThePublicCodecAndTest(Path)	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
 test	net.forbric.kernel.runtime.KernelFabricFluidBehaviorsTest	aLookupThatBreaksAnswersNoBehaviourType()	[fixture:third-party] sweep pack absent

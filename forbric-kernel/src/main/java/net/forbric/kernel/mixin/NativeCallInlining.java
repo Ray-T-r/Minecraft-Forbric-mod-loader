@@ -124,6 +124,9 @@ public final class NativeCallInlining {
 	private static final boolean DEBUG = Boolean.getBoolean("forbric.nativeCallInlining.debug");
 	static final int MAX_CALLEE_INSNS = 600;
 	private static final int MAX_SOLUTIONS = 32;
+	/** How deep, and over how many implementations, a decline's reason looks for the way a call leads to the missing one. */
+	static final int LEAD_DEPTH = 4;
+	private static final int LEAD_BUDGET = 400;
 
 	/** One inline: the {@code occurrence}-th call of {@code member} in the body as it stands then, replaced by the callee. */
 	record Step(String member, int opcode, int occurrence, String calleeOwner, String calleeMethod, String calleeHash,
@@ -742,6 +745,10 @@ public final class NativeCallInlining {
 		final List<Solution> solutions = new ArrayList<>();
 		final Set<String> refusals = new LinkedHashSet<>();
 		int tried;
+		/** What {@link #leads} found, by implementation and level, and the classes it read. */
+		private final Map<String, java.util.Optional<List<String>>> ways = new HashMap<>();
+		private final Map<String, java.util.Optional<ClassNode>> read = new HashMap<>();
+		private int leadBudget = LEAD_BUDGET;
 
 		Search(ClassNode owner, AnnotationNode at, int wanted, Set<String> nativeCalls, Function<String, ClassNode> code,
 				java.util.function.Predicate<String> owned, Function<String, ClassNode> raw) {
@@ -755,9 +762,53 @@ public final class NativeCallInlining {
 		}
 
 		String reason() {
+			if (!refusals.isEmpty()) return String.join("; ", refusals);
 			if (tried == 0) return "the current method makes no call of its own a known body could stand in for";
-			return refusals.isEmpty() ? "no inline of the current method's own calls makes the native number of calls"
-					: String.join("; ", refusals);
+			return "no inline of the current method's own calls makes the native number of calls";
+		}
+
+		/**
+		 * The implementations from the one {@code call} selects (as its owner declares it, its dispatch unproved) down to one
+		 * that makes a call the point selects, by name; null when none does within LEAD_DEPTH levels. Only for
+		 * what a decline says: a refusal on a way that cannot reach the missing call is no reason it is missing, and a way
+		 * that does reach it, but whose dispatch is not proved, is the reason when nothing else is.
+		 *
+		 * <p>Read from the carrier's own bytes where they are at hand ({@code raw}): this only says what the game's code
+		 * does, and a class read through the transform chain is a class judged, and reported on, as if it were loaded.
+		 */
+		List<String> leads(MethodInsnNode call, int depth) {
+			Function<String, ClassNode> source = raw != null ? raw : code;
+			CarrierDefaultChains.Body body = CarrierDefaultChains.resolve(call,
+					name -> read.computeIfAbsent(name, n -> java.util.Optional.ofNullable(node(source, owner, n))).orElse(null));
+			return body == null ? null : leads(body.declarer(), body.method(), depth);
+		}
+
+		private List<String> leads(String declarer, MethodNode method, int depth) {
+			if (depth > LEAD_DEPTH || method == null || method.instructions == null || method.instructions.size() == 0) return null;
+			String key = declarer + "." + method.name + method.desc + "@" + depth;
+			java.util.Optional<List<String>> known = ways.get(key);
+			if (known != null) return known.orElse(null);
+			if (--leadBudget < 0) return null;
+			String here = declarer.replace('/', '.') + "." + method.name;
+			List<String> found = null;
+			if (!MixinCallbackShape.calls(at, method).isEmpty()) found = List.of(here);
+			else for (AbstractInsnNode instruction : method.instructions) {
+				if (!(instruction instanceof MethodInsnNode inner)) continue;
+				List<String> deeper = leads(inner, depth + 1);
+				if (deeper == null) continue;
+				found = new ArrayList<>();
+				found.add(here);
+				found.addAll(deeper);
+				break;
+			}
+			ways.put(key, java.util.Optional.ofNullable(found));
+			return found;
+		}
+
+		/** Why {@code call}, which leads to the missing call through {@code way}, was not inlined: {@code why}. */
+		private String leadsBut(MethodInsnNode call, List<String> way, String why) {
+			return call.owner.replace('/', '.') + "." + call.name + " leads to " + readable(MixinFit.asString(MixinFit.value(at, "target")))
+					+ " (through " + String.join(" → ", way) + "), but " + why;
 		}
 
 		void from(MethodNode body, Region region, List<Step> steps, int depth) {
@@ -770,7 +821,13 @@ public final class NativeCallInlining {
 					continue;
 				Callee callee = resolve(owner, body, call, code);
 				// Only the game's and its carriers' own code is inlined, never a library's or the JDK's.
-				if (callee == null || owned != null && !owned.test(callee.owner().name)) continue;
+				if (callee == null || owned != null && !owned.test(callee.owner().name)) {
+					List<String> way = leads(call, 0);
+					if (way != null) refusals.add(leadsBut(call, way, callee != null ? "it is not the game's or a carrier's own code"
+							: call.getOpcode() == Opcodes.INVOKEVIRTUAL || call.getOpcode() == Opcodes.INVOKEINTERFACE
+									? "the class of its receiver is not proved" : "which body it runs is not proved"));
+					continue;
+				}
 				tried++;
 				String refused = refusal(callee);
 				// The calls the callee makes must be its own: a call the kernel's transforms put into it (an instrumentation
@@ -783,7 +840,7 @@ public final class NativeCallInlining {
 						refused = callee.owner().name.replace('/', '.') + "." + callee.method().name + " makes the call only as the kernel instrumented it";
 				}
 				if (refused != null) {
-					refusals.add(refused);
+					if (leads(callee.owner().name, callee.method(), 0) != null) refusals.add(refused);
 					continue;
 				}
 				String member = member(call);
@@ -792,7 +849,7 @@ public final class NativeCallInlining {
 				MethodInsnNode same = nth(next, member, call.getOpcode(), occurrence);
 				Inlined inlined = same == null ? null : inline(owner, next, same, callee, code);
 				if (inlined == null || inlined.refused() != null) {
-					if (inlined != null) refusals.add(inlined.refused());
+					if (inlined != null && leads(callee.owner().name, callee.method(), 0) != null) refusals.add(inlined.refused());
 					continue;
 				}
 				List<Step> path = new ArrayList<>(steps);
