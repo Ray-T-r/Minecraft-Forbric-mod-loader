@@ -63,8 +63,11 @@ import net.forbric.kernel.util.ForbricLog;
  * refusal is a note naming the file it loads from, and nothing stops.
  */
 public final class MetadataFailures {
-	/** Why a half does not load: its manifest could not be read, or it is a loader Forbric no longer supports. */
-	public enum Kind { UNREADABLE, UNSUPPORTED }
+	/**
+	 * Why a half does not load: its manifest could not be read, it is a loader Forbric no longer supports, or the jar is a
+	 * NeoForge loader plug-in carrying its mod, which Forbric does not run ({@link LoaderPluginJudge}).
+	 */
+	public enum Kind { UNREADABLE, UNSUPPORTED, LOADER_PLUGIN }
 
 	/**
 	 * One manifest that could not be read, or one MinecraftForge half that will not be loaded. {@code modIds} is empty
@@ -93,9 +96,26 @@ public final class MetadataFailures {
 					verdict.displayName());
 		}
 
-		/** The half that failed: the failed family's, or {@link LoaderKind#MINECRAFTFORGE} for every refusal. */
+		/**
+		 * A loader plug-in bundle {@link LoaderPluginJudge} refuses: no mod manifest of its own, so no family's manifest
+		 * failed ({@code ecosystem} is {@code null}, as for any refusal) and no mod id is declared; {@code message} names the
+		 * plug-in services it lists.
+		 */
+		static Failure loaderPlugin(Path jar, List<String> services) {
+			return new Failure(jar, null, "META-INF/services", List.of(),
+					String.join(", ", EarlyServiceJars.simpleNames(services)), Kind.LOADER_PLUGIN, "");
+		}
+
+		/**
+		 * The half that failed: the failed family's, {@link LoaderKind#MINECRAFTFORGE} for every MinecraftForge refusal,
+		 * and {@link LoaderKind#NEOFORGE} for a loader plug-in, which is NeoForge's.
+		 */
 		public LoaderKind loader() {
-			return kind == Kind.UNSUPPORTED ? LoaderKind.MINECRAFTFORGE : LoaderKind.of(ecosystem);
+			return switch (kind) {
+				case UNSUPPORTED -> LoaderKind.MINECRAFTFORGE;
+				case LOADER_PLUGIN -> LoaderKind.NEOFORGE;
+				case UNREADABLE -> LoaderKind.of(ecosystem);
+			};
 		}
 	}
 
@@ -136,7 +156,12 @@ public final class MetadataFailures {
 		synchronized (byFamily) {
 			previous = byFamily.putIfAbsent(failure.loader(), failure);
 		}
-		if (previous == null && failure.kind() == Kind.UNSUPPORTED) {
+		if (previous == null && failure.kind() == Kind.LOADER_PLUGIN) {
+			ForbricLog.warn("[Forbric/LoaderPlugin] not loading %s: it is a NeoForge loader plug-in (it lists %s) and holds "
+					+ "its mod in its JarJar. Forbric runs no loader plug-in and the mod inside is built against it, so none of "
+					+ "it is loaded; Forbric loads Fabric and NeoForge mods itself", failure.jar().getFileName(),
+					failure.message());
+		} else if (previous == null && failure.kind() == Kind.UNSUPPORTED) {
 			ForbricLog.warn("[Forbric/Unsupported] refusing %s (%s): it is a MinecraftForge mod with no usable Fabric or "
 					+ "NeoForge half, and Forbric no longer supports MinecraftForge — use the mod's NeoForge or Fabric "
 					+ "build. Halves: %s", failure.jar().getFileName(),
@@ -171,11 +196,13 @@ public final class MetadataFailures {
 		return all().stream().filter(f -> f.kind() == Kind.UNSUPPORTED).toList();
 	}
 
+	/** Whether {@code ecosystem}'s manifest in {@code jar} could not be read. A refusal is no family's failed manifest. */
 	public static boolean failed(Path jar, Ecosystem ecosystem) {
 		Map<LoaderKind, Failure> byFamily = FAILURES.get(key(jar));
 		if (byFamily == null) return false;
 		synchronized (byFamily) {
-			return byFamily.containsKey(LoaderKind.of(ecosystem));
+			Failure failure = byFamily.get(LoaderKind.of(ecosystem));
+			return failure != null && failure.kind() == Kind.UNREADABLE;
 		}
 	}
 
@@ -260,6 +287,12 @@ public final class MetadataFailures {
 		Set<Path> kernelJars = ConcurrentHashMap.newKeySet();
 		for (Path carrier : carriers) kernelJars.add(key(carrier));
 		for (Failure failure : all()) {
+			if (failure.kind() == Kind.LOADER_PLUGIN) {
+				if (!kernelJars.contains(failure.jar()) && !notLoaded.test(failure.jar())) {
+					recordLoaderPlugin(failure, modsDir == null || key(modsDir).equals(failure.jar().getParent()));
+				}
+				continue;
+			}
 			if (failure.kind() == Kind.UNSUPPORTED) {
 				if (!kernelJars.contains(failure.jar()) && !notLoaded.test(failure.jar())) {
 					recordRefusal(failure, modsDir == null || key(modsDir).equals(failure.jar().getParent()),
@@ -330,6 +363,30 @@ public final class MetadataFailures {
 						suppliedBy == null ? "loads=nothing" : "loads=" + suppliedBy.getFileName(),
 						"unsupported=minecraftforge", installed ? "installed=mods" : "installed=bundled",
 						failure.message())));
+	}
+
+	/** The finding id every refused loader plug-in carries, on its jar. */
+	public static final String LOADER_PLUGIN_FINDING = "unsupported:loader-plugin";
+
+	/**
+	 * One refused loader plug-in as a finding and — when the player installed it — a {@link Lost} row, in the player's
+	 * language ({@code DialogLang}). It declares no mod id, so both are filed under its jar ({@code jar:<file>}), the
+	 * name the player put in {@code mods/}. A plug-in another jar bundles is only noted: its parent decides.
+	 */
+	private static void recordLoaderPlugin(Failure failure, boolean installed) {
+		net.forbric.kernel.ui.DialogLang lang = net.forbric.kernel.ui.DialogLang.ofSystem();
+		String file = failure.jar().getFileName().toString();
+		String modId = "jar:" + file;
+		String detail = lang.get("loaderplugin.detail", file, failure.message());
+		if (installed && LOST.stream().noneMatch(l -> l.jar().equals(failure.jar()))) {
+			LOST.add(new Lost(failure.jar(), null, modId, file, detail, Kind.LOADER_PLUGIN));
+		}
+		CompatibilityFindings.record(new CompatibilityFinding(LOADER_PLUGIN_FINDING, modId,
+				lang.get("loaderplugin.feature"), "LoaderPluginJudge " + failure.manifest(),
+				installed ? CompatibilityFinding.Confidence.CONFIRMED : CompatibilityFinding.Confidence.SUSPECTED,
+				installed, detail,
+				List.of("jar=" + file, "services=" + failure.message(), "loads=nothing", "unsupported=loader-plugin",
+						installed ? "installed=mods" : "installed=bundled")));
 	}
 
 	/**

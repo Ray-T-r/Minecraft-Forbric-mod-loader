@@ -102,7 +102,7 @@ public final class ForbricModDiscoverer {
 	private final java.util.Map<Path, Parsed> discovered = new java.util.concurrent.ConcurrentHashMap<>();
 
 	private record Parsed(List<DiscoveredMod> mods, List<MetadataFailures.Failure> failures,
-			LoaderHalfJudge.Verdict verdict) {
+			LoaderHalfJudge.Verdict verdict, boolean located) {
 	}
 
 	/**
@@ -118,17 +118,23 @@ public final class ForbricModDiscoverer {
 	 * Every other such jar is discovered through its other manifests only, as its own loader would read it; the
 	 * MinecraftForge half's manifest is not mapped into mods (an unreadable one is therefore not a failure either), and
 	 * {@code MultiLoaderArbiter} reads the jar's manifests itself to say what it set aside.
+	 *
+	 * <p>A jar FML loads as an early-service jar ({@link EarlyServiceJars#located}) yields no NeoForge mod: genuine FML
+	 * builds its file info from the manifest alone and never reads its {@code neoforge.mods.toml}. Only a jar directly in
+	 * {@code mods/} is ever located, so a nested jar's manifest is read here as before.
 	 */
 	public List<DiscoveredMod> discoverJar(Path jarPath) throws IOException {
 		Path key = MetadataFailures.key(jarPath);
+		boolean located = EarlyServiceJars.located(key);
 		Parsed remembered = discovered.get(key);
-		if (remembered == null) {
+		if (remembered == null || remembered.located() != located) {
 			// Stored unmodifiable: seven callers share this list now, and one of them quietly adding to it would
 			// change what the other six see. Any such caller fails here and immediately rather than later and
 			// somewhere else.
 			List<MetadataFailures.Failure> failures = new ArrayList<>();
 			LoaderHalfJudge.Verdict[] verdict = new LoaderHalfJudge.Verdict[1];
-			remembered = new Parsed(List.copyOf(parseJar(jarPath, failures, verdict)), List.copyOf(failures), verdict[0]);
+			remembered = new Parsed(List.copyOf(parseJar(jarPath, located, failures, verdict)), List.copyOf(failures),
+					verdict[0], located);
 			discovered.put(key, remembered);
 		}
 		MetadataFailures.judged(key, remembered.verdict());
@@ -136,7 +142,7 @@ public final class ForbricModDiscoverer {
 		return remembered.mods();
 	}
 
-	private List<DiscoveredMod> parseJar(Path jarPath, List<MetadataFailures.Failure> failures,
+	private List<DiscoveredMod> parseJar(Path jarPath, boolean located, List<MetadataFailures.Failure> failures,
 			LoaderHalfJudge.Verdict[] verdictOut) throws IOException {
 		List<DiscoveredMod> result = new ArrayList<>();
 		String source = jarPath.toString();
@@ -169,8 +175,11 @@ public final class ForbricModDiscoverer {
 				}
 			}
 
-			// NeoForge side. A universal jar's MinecraftForge mods.toml is not read here (see discoverJar).
-			discoverForgeFamily(jarPath, jar, NEOFORGE_MANIFEST, Ecosystem.NEOFORGE, jarVersion, source, result, failures);
+			// NeoForge side. A universal jar's MinecraftForge mods.toml is not read here (see discoverJar), nor is the toml
+			// of an early-service jar, which FML reads by its manifest alone: no mod, no [[mixins]], no dependency.
+			if (!located) {
+				discoverForgeFamily(jarPath, jar, NEOFORGE_MANIFEST, Ecosystem.NEOFORGE, jarVersion, source, result, failures);
+			}
 		}
 
 		return result;

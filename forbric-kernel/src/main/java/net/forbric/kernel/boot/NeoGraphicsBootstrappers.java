@@ -182,9 +182,14 @@ public final class NeoGraphicsBootstrappers {
 	private static final String FAILED = "[Forbric/EarlyWindow] GraphicsBootstrapper %s from %s failed — on genuine NeoForge "
 			+ "this ends the launch; here its jar's mods are marked failed and the game goes on without what it sets up";
 
-	/** The jar's mods, failed on the Mods screen: the provider is the jar's, whichever of its mods it serves. */
+	/**
+	 * The jar's mods, failed on the Mods screen: the provider is the jar's, whichever of its mods it serves. An
+	 * early-service jar has no mod of its own, so the mods it carries are the ones marked.
+	 */
 	private static void markFailed(Declared one, Throwable why) {
-		ModCatalog.markByJar(one.jar().getFileName().toString(), ModCatalog.Status.FAILED,
-				"its NeoForge GraphicsBootstrapper " + one.provider() + " threw " + why);
+		for (String jar : KernelModCatalog.rowJarsOf(one.jar())) {
+			ModCatalog.markByJar(jar, ModCatalog.Status.FAILED,
+					"its NeoForge GraphicsBootstrapper " + one.provider() + " threw " + why);
+		}
 	}
 }

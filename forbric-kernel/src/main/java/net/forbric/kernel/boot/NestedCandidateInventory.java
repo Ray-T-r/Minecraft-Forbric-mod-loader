@@ -9,6 +9,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import net.fabricmc.api.EnvType;
 import net.forbric.api.Ecosystem;
+import net.forbric.kernel.discovery.EarlyServiceJars;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
 import net.forbric.kernel.fabric.FabricModMetadataParser;
 import net.forbric.kernel.fabric.FabricUniqueIds;
@@ -268,6 +269,43 @@ public final class NestedCandidateInventory {
 			if (!changed) break;
 		}
 		return owners;
+	}
+
+	/**
+	 * Whether {@code path} is a jar the player installed: a root, or a nested jar whose every parent is an early-service
+	 * jar of {@code mods/} with no identity of its own ({@link EarlyServiceJars}). Such a wrapper declares no mod, so the
+	 * mod it carries is the one the player put in {@code mods/}, and it contends for its id as a jar of {@code mods/} does
+	 * — by the top-level preference, not as a library some mod bundles.
+	 */
+	boolean installed(Path path) {
+		Node node = nodes.get(path);
+		if (node == null) return false;
+		if (node.root()) return true;
+		boolean any = false;
+		for (Edge edge : edges) if (edge.child().equals(path)) {
+			Node parent = nodes.get(edge.parent());
+			if (parent == null || !parent.root() || parent.claim() == null || !parent.claim().modIds().isEmpty()
+					|| !EarlyServiceJars.located(parent.path())) return false;
+			any = true;
+		}
+		return any;
+	}
+
+	/**
+	 * The mods an early-service wrapper of {@code mods/} carries directly: its nested jars that claim a mod id and are not
+	 * excluded. Empty for any other jar, and for a wrapper that carries no mod (its services are all it is).
+	 */
+	List<Path> wrapped(Path root) {
+		Node node = nodes.get(root);
+		if (node == null || !node.root() || node.claim() == null || !node.claim().modIds().isEmpty()
+				|| !EarlyServiceJars.located(root)) return List.of();
+		List<Path> carried = new ArrayList<>();
+		for (Edge edge : edges) if (edge.parent().equals(root)) {
+			Node child = nodes.get(edge.child());
+			if (child != null && !child.excluded() && child.claim() != null && !child.claim().modIds().isEmpty()
+					&& !carried.contains(child.path())) carried.add(child.path());
+		}
+		return carried;
 	}
 
 	boolean payloadRelated(Path first, Path second) {
