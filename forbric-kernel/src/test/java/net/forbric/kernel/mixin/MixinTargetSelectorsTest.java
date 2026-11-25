@@ -71,13 +71,72 @@ class MixinTargetSelectorsTest {
 				"in declaration order");
 	}
 
+	/**
+	 * A nested selection and a dynamic selector bind what Mixin decides when it applies the mixin (the resolver a library
+	 * registered for the id: MixinSquared's {@code @MixinSquared:Handler}), so {@link MixinTargetSelectors#bound} says
+	 * nothing about them, as it says nothing about a form Mixin refuses. {@link MixinTargetSelectors#unmodelled} tells the
+	 * two apart, so a caller does not read "cannot say" as "binds no method".
+	 */
 	@Test void formsThisDoesNotModelAreNotGuessed() {
 		ClassNode target = target();
-		assertNull(MixinTargetSelectors.bound(List.of("tick()V -> lambda$run$0"), target, false), "a nested selection");
-		assertNull(MixinTargetSelectors.bound(List.of("@Desc(\"tick\")"), target, false), "a dynamic selector");
+		for (String unmodelled : List.of("tick()V -> lambda$run$0", "tick->lambda$run$0", "@Desc(\"tick\")", "@MixinSquared:Handler",
+				" @desc ", "@Desc(x)")) {
+			assertNull(MixinTargetSelectors.bound(List.of(unmodelled), target, false), unmodelled);
+			assertTrue(MixinTargetSelectors.unmodelled(unmodelled), unmodelled);
+		}
+		// Refused whatever a library registers — an @ in no dynamic shape, a pattern (read first), a malformed root — or
+		// modelled: never unmodelled.
+		for (String other : List.of("@", "@1", "@not a selector", "@a:b:c", "@Desc(x) y", "@Desc(x)/", "ti-ck -> lambda$run$0",
+				"tick", "tick()V", "tick*", "/^set/", "Lexample/selectors/Other;tick()V", "tick{2,3}", "tick(", "")) {
+			assertFalse(MixinTargetSelectors.unmodelled(other), other);
+		}
+		assertFalse(MixinTargetSelectors.unmodelled(null));
 		MethodNode dynamic = handler(List.of("tick"));
 		MixinFit.injectorOf(dynamic).values.addAll(List.of("target", List.of(new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Desc;"))));
 		assertNull(MixinTargetSelectors.bound(dynamic, target), "an @Desc target");
+	}
+
+	/**
+	 * What reads as a dynamic selector here is what Mixin's own dispatcher reads as one: an id it looks up (and, for one no
+	 * library registered in this test, reports as not registered), never a selector it refuses as malformed.
+	 */
+	@Test void aDynamicShapeIsMixinsDynamicShape() {
+		for (String selector : List.of("@MixinSquared:Handler", "@Unregistered:Thing(arg)", " @unregistered ")) {
+			String parsed = TargetSelector.parse(selector, null).toString();
+			assertTrue(parsed.contains("is not registered"), selector + ": " + parsed);
+			assertTrue(MixinTargetSelectors.unmodelled(selector), selector);
+		}
+		for (String selector : List.of("@1", "@not a selector", "@a:b:c", "@Desc(x) y")) {
+			String parsed = TargetSelector.parse(selector, null).toString();
+			assertTrue(parsed.contains("unrecognised format"), selector + ": " + parsed);
+			assertFalse(MixinTargetSelectors.unmodelled(selector), selector);
+		}
+	}
+
+	/**
+	 * A point's pattern or quantified target selects as Mixin's point selects: {@code host} calls {@code Other.baz()V} twice
+	 * and reads {@code Other.size}. The counts are Mixin 0.8.7's own (MemberInfo / MemberMatcher configured to select
+	 * instructions); a minimum above them fails the injector, a quantifier is a count and not a wildcard.
+	 */
+	@Test void aPointPatternSelectsWhatMixinSelects() {
+		MethodNode host = new MethodNode(Opcodes.ACC_PUBLIC, "host", "()V", null, null);
+		host.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC, "probe/Other", "baz", "()V", false));
+		host.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC, "probe/Other", "baz", "()V", false));
+		host.instructions.add(new org.objectweb.asm.tree.FieldInsnNode(Opcodes.GETSTATIC, "probe/Other", "size", "I"));
+		// MemberMatcher as Mixin 0.8.7 matches it: of the owner, name and descriptor patterns given, the last in that order
+		// decides, so a name pattern that matches carries an owner pattern that does not.
+		for (String at : List.of("Lprobe/Other;baz{2}()V", "Lprobe/Other;baz+()V", "Lprobe/Other;baz{1,2}()V", "baz{2}",
+				"Lprobe/Other;baz*()V", "Lprobe/Other;*()V", "/baz/", "/^baz$/", "name=/^baz$/ owner=/Other$/",
+				"name=/^baz$/ owner=/Elsewhere$/"))
+			assertEquals(Boolean.TRUE, MixinTargetSelectors.selects(host, "INVOKE", at), at);
+		for (String at : List.of("/missing/", "Lprobe/Other;baz{3}()V", "Lprobe/Other;ba*", "owner=/Other$/ name=/^nope$/",
+				"name=/^size$/"))
+			assertEquals(Boolean.FALSE, MixinTargetSelectors.selects(host, "INVOKE", at), at);
+		assertEquals(Boolean.TRUE, MixinTargetSelectors.selects(host, "FIELD", "name=/^size$/"));
+		assertEquals(Boolean.FALSE, MixinTargetSelectors.selects(host, "FIELD", "/baz/"), "a field point selects no call");
+		// The plain reference is the plain reading's, and a form Mixin refuses or this does not model is no answer.
+		for (String at : List.of("Lprobe/Other;baz()V", "probe/Other.baz()V", "Lprobe/Other;missing()V", "@Desc(x)", "/[/"))
+			assertNull(MixinTargetSelectors.selects(host, "INVOKE", at), at);
 	}
 
 	@Test void aHandlerBindsOnlyTheOneMethodItsSelectorsAgreeOn() {

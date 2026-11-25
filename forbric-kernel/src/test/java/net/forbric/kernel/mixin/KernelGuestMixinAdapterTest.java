@@ -665,6 +665,38 @@ class KernelGuestMixinAdapterTest {
 				config(PKG.replace('/', '.'), "RegexMixin"), resolver(classes)));
 	}
 
+	/**
+	 * A dynamic selector is bound by the resolver a library registers under its id, when Mixin applies the mixin:
+	 * MixinSquared's {@code @MixinSquared:Handler} binds a handler another mixin of the same mod merged into the target,
+	 * which no class read here declares. AsyncParticles' handler-of-handler mixins, whose only injector selects that way,
+	 * were left out as "no anchor resolves", and the CONFIRMED loss took 18 siblings with it through their cast contract.
+	 * Not judged, they are kept, strict or not; one Mixin refuses whatever is registered (no dynamic shape) still goes.
+	 */
+	@Test
+	void aDynamicSelectorIsNotJudged() {
+		String t = "net/minecraft/client/particle/SomeEngine";
+		Map<String, byte[]> classes = new HashMap<>();
+		classes.put(t + ".class", target(t, "unused", Opcodes.ACC_PRIVATE, true));
+		classes.put(PKG + "/HandlerOnlyMixin.class", multiSelectorMixin("HandlerOnlyMixin", t, "@MixinSquared:Handler"));
+		classes.put(PKG + "/DescOnlyMixin.class", multiSelectorMixin("DescOnlyMixin", t, "@Desc(x)"));
+		classes.put(PKG + "/NestedMixin.class", multiSelectorMixin("NestedMixin", t, "render()V -> lambda$render$0"));
+		classes.put(PKG + "/MalformedMixin.class", multiSelectorMixin("MalformedMixin", t, "@not a selector"));
+		byte[] cfg = config(PKG.replace('/', '.'), "HandlerOnlyMixin", "DescOnlyMixin", "NestedMixin", "MalformedMixin");
+
+		assertEquals(List.of("MalformedMixin"), KernelGuestMixinAdapter.unfitMixins("example.mixins.json", cfg, resolver(classes)));
+		assertTrue(net.forbric.api.CompatibilityFindings.all().stream().noneMatch(f -> f.id().contains("HandlerOnlyMixin")
+				|| f.id().contains("DescOnlyMixin") || f.id().contains("NestedMixin")), net.forbric.api.CompatibilityFindings.all().toString());
+
+		String previous = System.setProperty("forbric.mixinFit", "strict");
+		try {
+			assertEquals(List.of("MalformedMixin"), KernelGuestMixinAdapter.unfitMixins("example.mixins.json", cfg, resolver(classes)),
+					"not judged is FIT, not PARTIAL: strict keeps them too");
+		} finally {
+			if (previous == null) System.clearProperty("forbric.mixinFit");
+			else System.setProperty("forbric.mixinFit", previous);
+		}
+	}
+
 	@Test
 	void dropsTheDependentHalfOfACastContract() {
 		// GuiRendererMixin implements GuiRendererExtensions and is dropped as a HAZARD; GameRendererMixin resolves
