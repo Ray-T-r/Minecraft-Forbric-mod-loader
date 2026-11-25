@@ -51,7 +51,10 @@ import net.forbric.kernel.discovery.ModAnnotationScanner.ModClassInfo;
  * event bus that nothing will ever post to, so a library mod resolving it registers into nothing and the failure
  * surfaces later somewhere that names neither mod. The MinecraftForge half withdrew; the NeoForge half did not,
  * and both now go through this.
+ *
+ * <p>Locks the catalogue: recordNeoOutcome attaches what a constructor threw to the shared finding ledger.
  */
+@org.junit.jupiter.api.parallel.ResourceLock("ModCatalog")
 class KernelModLoaderWithdrawalTest {
 
 	@AfterEach

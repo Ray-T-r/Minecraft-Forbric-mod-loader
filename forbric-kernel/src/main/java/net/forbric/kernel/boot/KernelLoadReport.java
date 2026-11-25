@@ -307,6 +307,15 @@ public final class KernelLoadReport {
 			sb.append("    ").append(what);
 			if (!e.statusDetail().isEmpty()) sb.append(" — ").append(e.statusDetail());
 			sb.append('\n');
+			String kernelType = kernelSubject(e.modId());
+			if (kernelType != null) {
+				sb.append("    ").append(zh
+						? "Forbric 交给这个 mod 的对象（" + kernelType + "）不是它自己的加载器会给的类型 —— 这是 Forbric 的问题，"
+								+ "不一定是这个 mod 的错，请把它报告给 Forbric。"
+						: "Forbric handed this mod an object of its own (" + kernelType + ") that is not the type the mod's own "
+								+ "loader hands it — a Forbric problem, not necessarily this mod's; please report it to Forbric.");
+				sb.append('\n');
+			}
 			// Who else declared they need this one. When the entry above is a library -- and in this project's
 			// history most of them are -- the player is not looking at the library, they are looking at the mods
 			// that quietly stopped doing anything, and nothing named those anywhere.
@@ -373,6 +382,10 @@ public final class KernelLoadReport {
 		boolean anyRefused = failures.stream().anyMatch(e -> unsupported.contains(e.jar()));
 		if (anyRefused) sb.append(lang.get("report.unsupported.advice")).append("\n\n");
 		if (anyRefused && failures.stream().allMatch(e -> unsupported.contains(e.jar()))) return sb.toString();
+		// Every mod left to advise about failed on an object of the kernel's: the usual guesses (another Minecraft
+		// version, a missing dependency) are about the mod, and send the player after the wrong culprit.
+		boolean kernelOnly = failures.stream().filter(e -> !unsupported.contains(e.jar()))
+				.allMatch(e -> kernelSubject(e.modId()) != null);
 
 		if (stopped) {
 			if (zh) {
@@ -380,8 +393,13 @@ public final class KernelLoadReport {
 				sb.append("------\n");
 				sb.append("游戏在上面这个 mod 的报错处停下了，就像它自己的加载器（NeoForge 或 Fabric）会做的那样。\n");
 				sb.append("具体的报错在 logs/latest.log 里，也在 crash-reports 文件夹里的崩溃报告里。\n");
-				sb.append("常见原因是这个 mod 是给别的 Minecraft 版本做的，或者它需要的另一个 mod 没装。\n");
-				sb.append("把它从 mods 文件夹里拿出来，游戏的其余部分就能启动。\n\n");
+				if (kernelOnly) {
+					sb.append("出错的是 Forbric 交给这个 mod 的对象，不是 mod 本身：请把 logs/latest.log 报告给 Forbric。\n");
+					sb.append("在修好之前，把它从 mods 文件夹里拿出来，游戏的其余部分就能启动。\n\n");
+				} else {
+					sb.append("常见原因是这个 mod 是给别的 Minecraft 版本做的，或者它需要的另一个 mod 没装。\n");
+					sb.append("把它从 mods 文件夹里拿出来，游戏的其余部分就能启动。\n\n");
+				}
 				sb.append("说明\n");
 				sb.append("----\n");
 				sb.append("mod 在游戏加载时出错，游戏就会停下，不管兼容性怎么选。这份报告记录停下之前的加载结果。\n");
@@ -390,9 +408,15 @@ public final class KernelLoadReport {
 				sb.append("----------\n");
 				sb.append("The game stopped at this mod's error, as the mod's own loader (NeoForge or Fabric) stops it.\n");
 				sb.append("The error is in logs/latest.log and in the crash report in the crash-reports folder.\n");
-				sb.append("The usual reasons are that the mod was built for a different Minecraft version, or that\n");
-				sb.append("something it needs is not installed. Taking it out of the mods folder lets the rest of the\n");
-				sb.append("game start.\n\n");
+				if (kernelOnly) {
+					sb.append("It is in an object Forbric handed the mod, not in the mod itself: please report it to Forbric\n");
+					sb.append("with logs/latest.log. Until that is fixed, taking the mod out of the mods folder lets the rest\n");
+					sb.append("of the game start.\n\n");
+				} else {
+					sb.append("The usual reasons are that the mod was built for a different Minecraft version, or that\n");
+					sb.append("something it needs is not installed. Taking it out of the mods folder lets the rest of the\n");
+					sb.append("game start.\n\n");
+				}
 				sb.append("Note\n");
 				sb.append("----\n");
 				sb.append("A mod that fails while the game loads stops the game, whatever the compatibility setting. This\n");
@@ -404,8 +428,13 @@ public final class KernelLoadReport {
 			sb.append("怎么办\n");
 			sb.append("------\n");
 			sb.append("先在 logs/latest.log 里搜上面的 mod 名字，那里有具体的报错。\n");
-			sb.append("常见原因是这个 mod 是给别的 Minecraft 版本做的，或者它需要的另一个 mod 没装。\n");
-			sb.append("把它从 mods 文件夹里拿出来，游戏的其余部分照常能玩。\n\n");
+			if (kernelOnly) {
+				sb.append("出错的是 Forbric 交给这个 mod 的对象，不是 mod 本身：请把 logs/latest.log 报告给 Forbric。\n");
+				sb.append("在修好之前，把它从 mods 文件夹里拿出来，游戏的其余部分照常能玩。\n\n");
+			} else {
+				sb.append("常见原因是这个 mod 是给别的 Minecraft 版本做的，或者它需要的另一个 mod 没装。\n");
+				sb.append("把它从 mods 文件夹里拿出来，游戏的其余部分照常能玩。\n\n");
+			}
 			sb.append("说明\n");
 			sb.append("----\n");
 			sb.append("Forbric 不会因为一个 mod 出问题就停下来，它会把能装的都装上。所以上面这些 mod\n");
@@ -415,9 +444,15 @@ public final class KernelLoadReport {
 			sb.append("What to do\n");
 			sb.append("----------\n");
 			sb.append("Search logs/latest.log for the names above; the actual error is there.\n");
-			sb.append("The usual reasons are that the mod was built for a different Minecraft version, or that\n");
-			sb.append("something it needs is not installed. Taking it out of the mods folder leaves the rest of\n");
-			sb.append("the game working.\n\n");
+			if (kernelOnly) {
+				sb.append("It is in an object Forbric handed the mod, not in the mod itself: please report it to Forbric\n");
+				sb.append("with logs/latest.log. Until that is fixed, taking the mod out of the mods folder leaves the\n");
+				sb.append("rest of the game working.\n\n");
+			} else {
+				sb.append("The usual reasons are that the mod was built for a different Minecraft version, or that\n");
+				sb.append("something it needs is not installed. Taking it out of the mods folder leaves the rest of\n");
+				sb.append("the game working.\n\n");
+			}
 			sb.append("Note\n");
 			sb.append("----\n");
 			sb.append("Forbric does not stop at the first mod that goes wrong; it loads everything it can. So the\n");
@@ -431,6 +466,20 @@ public final class KernelLoadReport {
 	static String switchedOffLine(boolean zh, List<String> disabled) {
 		return zh ? DisabledMods.FILE + " 里关掉了 " + disabled.size() + " 个 mod：" + String.join("、", disabled)
 				: disabled.size() + " mod(s) switched off in " + DisabledMods.FILE + ": " + String.join(", ", disabled);
+	}
+
+	/**
+	 * The kernel class {@code modId}'s confirmed failure is about, when its evidence says the failure was a kernel object
+	 * breaking a native type's contract ({@link KernelTypeMismatch}), else null.
+	 */
+	static String kernelSubject(String modId) {
+		for (CompatibilityFinding f : CompatibilityFindings.all()) {
+			if (!f.modId().equals(modId) || f.confidence() != CompatibilityFinding.Confidence.CONFIRMED) continue;
+			if (!f.evidence().contains(KernelTypeMismatch.KERNEL_TYPE)) continue;
+			String subject = KernelTypeMismatch.subjectIn(f.evidence());
+			if (subject != null) return subject;
+		}
+		return null;
 	}
 
 	/** One finding as a player reads it: who, what, why, and the id a log search or a bug report can quote. */

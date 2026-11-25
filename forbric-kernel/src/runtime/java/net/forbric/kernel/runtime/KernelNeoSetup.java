@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 
 import net.forbric.api.ForeignType;
+import net.forbric.kernel.boot.AbiLinkAudit;
 import net.forbric.kernel.boot.KernelModLoader;
 import net.forbric.kernel.boot.NeoDeferredWork;
 import net.forbric.kernel.boot.NeoParallelDispatch;
@@ -114,6 +115,8 @@ public final class KernelNeoSetup {
 			// NeoForge's ModLoadingException naming the mod (acceptEvent logged "Caught exception during event …"): handed
 			// to the stop below once every mod has had the event, as ModLoader.waitForFuture does.
 			Caught.expected(perMod);
+			// A listener that died on a class its jar names and this instance lacks: the ABI audit's suspicion, seen.
+			AbiLinkAudit.observed(perMod);
 			failures.add(perMod);
 			ModCatalog.mark(entries.get(i).getKey(), ModCatalog.Status.FAILED, "it threw during " + label);
 		}
@@ -131,6 +134,10 @@ public final class KernelNeoSetup {
 		try {
 			NeoDeferredWork.runBlocking(NeoDeferredWork.syncExecutor(cl), queue::runTasks);
 		} catch (Throwable drained) {
+			// Each failed task's throw is suppressed on what runTasks threw. One that died on a class its jar names and
+			// this instance lacks confirms the ABI audit's suspicion — before the FAILED mark, so the row keeps that reason
+			// after the deferred task's (gate-m30's abi stop reads both).
+			AbiLinkAudit.observed(drained);
 			for (String id : DeferredWorkFailures.owners(queue)) {
 				ModCatalog.mark(id, ModCatalog.Status.FAILED, "one of its deferred setup tasks threw during " + label);
 			}

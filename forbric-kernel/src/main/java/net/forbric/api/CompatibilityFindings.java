@@ -9,7 +9,38 @@ import java.util.Map;
 /** Per-launch evidence ledger shared by boot code, the game UI and release checks. */
 public final class CompatibilityFindings {
 	private static final Map<String, CompatibilityFinding> FINDINGS = new LinkedHashMap<>();
+	/** Finding key → evidence known where the failure happened, for a finding classified later; see {@link #attachEvidence}. */
+	private static final Map<String, List<String>> ATTACHED = new LinkedHashMap<>();
 	private static volatile long revision;
+
+	/**
+	 * Evidence for {@code modId}'s finding {@code id}, whether or not it has been recorded yet.
+	 *
+	 * <p>A failure site knows what was thrown; the finding is classified later, at a reporting boundary, from the
+	 * catalogue row the site marked — and a row carries only its reason. A {@code @Mod} constructor that threw a
+	 * {@code ClassCastException} on a kernel object and one that threw its own read the same there, and only the throwable
+	 * tells them apart. So the site attaches it here: added to the finding now if it exists, and to the one recorded under
+	 * the same key later (the initialization findings {@link #observeInitializationFailures} derives). Nothing is
+	 * recorded by this alone: a cause whose row never becomes a finding stays out of every report.
+	 */
+	public static synchronized void attachEvidence(String modId, String id, List<String> evidence) {
+		if (modId == null || id == null || evidence == null || evidence.isEmpty()) return;
+		String key = modId + ":" + id;
+		List<String> attached = ATTACHED.computeIfAbsent(key, k -> new ArrayList<>());
+		for (String item : evidence) if (item != null && !attached.contains(item)) attached.add(item);
+		CompatibilityFinding existing = FINDINGS.get(key);
+		if (existing != null) record(withAttached(existing));
+	}
+
+	/** {@code finding} with whatever was attached under its key appended to its evidence. */
+	private static CompatibilityFinding withAttached(CompatibilityFinding finding) {
+		List<String> attached = ATTACHED.get(finding.key());
+		if (attached == null) return finding;
+		List<String> evidence = new ArrayList<>(finding.evidence());
+		for (String item : attached) if (!evidence.contains(item)) evidence.add(item);
+		return new CompatibilityFinding(finding.id(), finding.modId(), finding.feature(), finding.source(),
+				finding.confidence(), finding.required(), finding.detail(), evidence);
+	}
 
 	private CompatibilityFindings() { }
 
@@ -27,7 +58,8 @@ public final class CompatibilityFindings {
 			// the same loss twice.
 			if (FINDINGS.values().stream().anyMatch(f -> f.modId().equals(entry.modId())
 					&& f.id().startsWith("metadata:") && f.confirmedRequired())) continue;
-			for (CompatibilityFinding observed : initializationFindings(entry)) {
+			for (CompatibilityFinding derived : initializationFindings(entry)) {
+				CompatibilityFinding observed = withAttached(derived);
 				CompatibilityFinding prior = FINDINGS.get(observed.key());
 				if (prior != null && prior.confidence() == observed.confidence() && prior.required() == observed.required()
 						&& prior.source().equals(observed.source()) && prior.detail().equals(observed.detail())
@@ -154,6 +186,7 @@ public final class CompatibilityFindings {
 	/** Called once at the beginning of a new loader session; tests use the same boundary. */
 	public static synchronized void reset() {
 		FINDINGS.clear();
+		ATTACHED.clear();
 		revision++;
 	}
 

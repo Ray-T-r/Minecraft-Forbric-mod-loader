@@ -138,6 +138,12 @@ public final class CrashAttribution {
 	/** The reason a suspect carries when NeoForge's mod-loading error names it. */
 	static final String NEOFORGE_ISSUE = "NeoForge's mod-loading error names it";
 
+	/**
+	 * The reason a suspect carries when the class the error says is missing is one its jar names and this instance lacks
+	 * ({@link AbiLinkAudit}): the jar was compiled against something this instance does not carry.
+	 */
+	static final String MISSING_CLASS = "the class the error says is missing is one it names, and this instance does not have it";
+
 	/** The reason a suspect carries when the error names it as one side of a clash. */
 	static final String CLASH = "the error names it as clashing with another mod";
 
@@ -217,9 +223,14 @@ public final class CrashAttribution {
 		try {
 			Path report = crashReportFromThisRun(dir.resolve("crash-reports"), startedAt);
 			if (report == null) return;
-			List<Suspect> suspects = suspects(Files.readString(report, StandardCharsets.UTF_8),
-					neoForgeLoadingErrors(KernelLifecycle.gameLoader()));
-			String rendered = render(chinese(), report.getFileName().toString(), suspects);
+			String text = Files.readString(report, StandardCharsets.UTF_8);
+			String loadingErrors = neoForgeLoadingErrors(KernelLifecycle.gameLoader());
+			List<Suspect> suspects = suspects(text, loadingErrors);
+			String trace = trace(text, loadingErrors);
+			// A missing class the crash names that a scanned jar names: the ABI audit's suspicion, seen. The load report's
+			// own shutdown hook may have written already, so it is written again with the confirmed rows.
+			if (AbiLinkAudit.observedInText(trace)) KernelLoadReport.writeEvidence();
+			String rendered = render(chinese(), report.getFileName().toString(), suspects, KernelTypeMismatch.subjectInText(trace));
 
 			Path out = dir.resolve(".forbric-kernel").resolve(FILE);
 			Files.createDirectories(out.getParent());
@@ -336,7 +347,7 @@ public final class CrashAttribution {
 	 * the trace in its issue sections.
 	 */
 	static List<Suspect> suspects(String crashReport, String loadingErrors) {
-		String trace = exceptionChain(crashReport) + modLoadingIssues(crashReport) + loadingErrors;
+		String trace = trace(crashReport, loadingErrors);
 		Map<String, Suspect> byId = new LinkedHashMap<>();
 
 		int depth = 0;
@@ -381,6 +392,12 @@ public final class CrashAttribution {
 					}
 				}
 			}
+			// A missing class a scanned jar names and this instance lacks (AbiLinkAudit): that jar's call into it failed.
+			for (Map.Entry<String, String> missing : AbiLinkAudit.jarsMissingNamedIn(line).entrySet()) {
+				for (ModCatalog.Entry entry : ModCatalog.everything()) {
+					if (entry.jar().equals(missing.getKey())) remember(byId, entry.modId(), MISSING_CLASS, depth);
+				}
+			}
 			Matcher jar = FRAME_JAR.matcher(line);
 			while (jar.find()) {
 				for (ModCatalog.Entry entry : ModCatalog.everything()) {
@@ -393,6 +410,11 @@ public final class CrashAttribution {
 		List<Suspect> found = new ArrayList<>(byId.values());
 		found.sort(Comparator.comparingInt(Suspect::depth));
 		return found.size() > MOST ? found.subList(0, MOST) : found;
+	}
+
+	/** What {@link #suspects} reads: the exception chain, NeoForge's mod-loading issue sections, its loading errors. */
+	static String trace(String crashReport, String loadingErrors) {
+		return exceptionChain(crashReport) + modLoadingIssues(crashReport) + (loadingErrors == null ? "" : loadingErrors);
 	}
 
 	/**
@@ -519,12 +541,23 @@ public final class CrashAttribution {
 
 	/** Package-private so both renderings can be asserted without a locale dance. */
 	static String render(boolean zh, String reportName, List<Suspect> suspects) {
+		return render(zh, reportName, suspects, null);
+	}
+
+	/**
+	 * @param kernelType the kernel class the error is about when it is a kernel object breaking a native type's contract
+	 *                   ({@link KernelTypeMismatch#subjectInText}), else null. Then the mods named are where it surfaced:
+	 *                   the analysis says it is Forbric's problem and asks for a report before it suggests switching a mod
+	 *                   off, which used to be the whole advice.
+	 */
+	static String render(boolean zh, String reportName, List<Suspect> suspects, String kernelType) {
 		StringBuilder sb = new StringBuilder();
 		if (zh) {
 			sb.append("Forbric 崩溃分析\n");
 			sb.append("=================\n\n");
 			if (suspects.isEmpty()) {
 				sb.append("这次崩溃里没有出现任何一个你装的 mod，所以说不准是哪个 mod 的问题 —— 也可能不是 mod 的问题。\n");
+				if (kernelType != null) sb.append(zhKernelType(kernelType)).append("请把崩溃报告发给 Forbric。\n");
 				sb.append("完整的报错在 crash-reports/").append(reportName).append(" 里。\n");
 				return sb.toString();
 			}
@@ -541,8 +574,10 @@ public final class CrashAttribution {
 						: "它和 " + s.collision().other() + " 的 mixin 都改了 " + s.collision().method()
 								+ "，两边不能同时生效，而这次崩溃正好经过这个方法").append("\n\n");
 			}
+			if (kernelType != null) sb.append(zhKernelType(kernelType)).append("\n");
 			sb.append("怎么办\n");
 			sb.append("------\n");
+			if (kernelType != null) sb.append("请把崩溃报告发给 Forbric。在修好之前：\n");
 			if (clashing(suspects) >= 2) {
 				sb.append(clashNames(suspects, "、")).append(" 不能装在一起：只留其中一个，把其余的从 mods 文件夹里拿出来再开一次。\n");
 			} else {
@@ -565,7 +600,9 @@ public final class CrashAttribution {
 		sb.append("======================\n\n");
 		if (suspects.isEmpty()) {
 			sb.append("No mod you installed appears in this crash, so there is nothing to point at — it may not\n");
-			sb.append("be a mod at all. The full error is in crash-reports/").append(reportName).append(".\n");
+			sb.append("be a mod at all. ");
+			if (kernelType != null) sb.append(enKernelType(kernelType)).append("Please report it to Forbric.\n");
+			sb.append("The full error is in crash-reports/").append(reportName).append(".\n");
 			return sb.toString();
 		}
 		if (clashing(suspects) >= 2) {
@@ -582,8 +619,10 @@ public final class CrashAttribution {
 					: "its mixin and one from " + s.collision().other() + " both change " + s.collision().method()
 							+ " in ways that cannot both take effect, and the crash went through it").append("\n\n");
 		}
+		if (kernelType != null) sb.append(enKernelType(kernelType)).append("\n");
 		sb.append("What to do\n");
 		sb.append("----------\n");
+		if (kernelType != null) sb.append("Please report it to Forbric with the crash report. Until that is fixed:\n");
 		if (clashing(suspects) >= 2) {
 			sb.append(clashNames(suspects, ", ")).append(" cannot be installed together: keep one of them, take the\n");
 			sb.append("other").append(clashing(suspects) > 2 ? "s" : "").append(" out of your mods folder and start again.\n");
@@ -635,8 +674,19 @@ public final class CrashAttribution {
 		return suspects.stream().filter(s -> CLASH.equals(s.reason())).count();
 	}
 
+	private static String enKernelType(String kernelType) {
+		return "The error is an object of Forbric's (" + kernelType + ") that is not the type the mod's own\n"
+				+ "loader hands it: that is Forbric's problem, not necessarily the mod's.\n";
+	}
+
+	private static String zhKernelType(String kernelType) {
+		return "出错的是 Forbric 自己的对象（" + kernelType + "），它不是 mod 自己的加载器会给的类型：这是 Forbric 的问题，"
+				+ "不一定是 mod 的错。\n";
+	}
+
 	private static String zhReason(String reason) {
 		return switch (reason) {
+			case MISSING_CLASS -> "报错里缺的那个类是它引用的，而这里没有这个类";
 			case CLASH -> "报错里把它和另一个 mod 列为冲突的双方";
 			case "its mixin was running" -> "它改过的代码正在运行";
 			case "Mixin named it" -> "报错里直接点了它的名字";

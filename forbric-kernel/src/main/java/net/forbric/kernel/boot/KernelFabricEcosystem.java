@@ -1182,6 +1182,7 @@ public final class KernelFabricEcosystem {
 			// Handed back to the stage, which throws Fabric Loader's stage error once every entrypoint has run, and that
 			// stops the boot (D82): not a failure the kernel carries on from, so not a Caught failure site.
 			Caught.expected(t);
+			AbiLinkAudit.observed(t);
 			ForbricLog.error("[Forbric/Fabric] %s entrypoint of %s failed: %s — the '%s' stage stops the boot once its "
 					+ "entrypoints have run", key, id, t, key);
 			ModCatalog.mark(id, ModCatalog.Status.FAILED, "its " + key + " entrypoint threw");
