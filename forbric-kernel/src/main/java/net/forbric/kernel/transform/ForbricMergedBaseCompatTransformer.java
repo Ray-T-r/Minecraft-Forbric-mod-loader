@@ -1517,7 +1517,9 @@ public final class ForbricMergedBaseCompatTransformer implements ClassTransforme
 	 * <p>NeoForge's DIRECTORY scan now runs over a view of the resource manager that hides
 	 * {@code *&#47;loot_modifiers/global_loot_modifiers.json}: its manager has no {@code prepare} of its own, so one is
 	 * synthesized ({@code super.prepare(withoutTheLegacyIndex(rm), p)}). Universal jars still ship the index for their
-	 * MinecraftForge half. (MinecraftForge's own manager got the same wrap; that half went with MinecraftForge.)
+	 * MinecraftForge half. (MinecraftForge's own manager got the same wrap; that half went with MinecraftForge.) The same
+	 * view also leaves out the Fabric mods' packs ({@code KernelEcosystemDataView}): native Fabric has no loot-modifier
+	 * reader, and a multi-loader mod's Fabric build adds that loot through fabric-api.
 	 */
 	private static boolean hideTheLegacyLootModifierIndexFromTheDirectoryScan(ClassNode node) {
 		if (LOOT_MODIFIER_MANAGER_NEO.equals(node.name)) return synthesizeNeoForgePrepare(node);

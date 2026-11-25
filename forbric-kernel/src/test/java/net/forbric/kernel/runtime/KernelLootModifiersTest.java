@@ -44,6 +44,7 @@ class KernelLootModifiersTest {
 	@AfterEach
 	void reset() {
 		System.clearProperty("forbric.lootModifierIndex");
+		System.clearProperty("forbric.ecosystemDataView");
 	}
 
 	@Test
@@ -75,9 +76,11 @@ class KernelLootModifiersTest {
 		}
 	}
 
+	/** Both halves off; each switch alone is KernelEcosystemDataViewTest's. */
 	@Test
 	void switchedOffTheOriginalManagerIsHandedBack() throws Exception {
 		System.setProperty("forbric.lootModifierIndex", "off");
+		System.setProperty("forbric.ecosystemDataView", "off");
 		try (URLClassLoader cl = gameSideLoader()) {
 			Class<?> helper = Class.forName("net.forbric.kernel.runtime.KernelLootModifiers", true, cl);
 			Class<?> rm = Class.forName("net.minecraft.server.packs.resources.ResourceManager", false, cl);

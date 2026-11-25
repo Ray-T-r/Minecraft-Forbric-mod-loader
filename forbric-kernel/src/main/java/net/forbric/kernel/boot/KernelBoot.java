@@ -704,6 +704,10 @@ public final class KernelBoot {
 					net.forbric.kernel.transform.RegistryDirectoryOwnerInjector.PROPERTY);
 		}
 
+		// The datapack registries NeoForge declares for itself read no Fabric mod's pack: native Fabric never reads that
+		// data, and a multi-loader mod's Fabric build adds the same content through fabric-api (andonium's ore twice).
+		chain.register(TransformPhase.COREMOD, new net.forbric.kernel.transform.NeoPlatformRegistryViewInjector());
+
 		// The kernel owns the single registry freeze, and NeoForge's lifecycle puts it at ClientModLoader.begin() —
 		// before `new Minecraft(...)`, where Fabric's is after it. A guest mixin that waits for "the real freeze"
 		// therefore wakes its mod's <clinit> while Minecraft.getInstance() is still null, and fabric-api's

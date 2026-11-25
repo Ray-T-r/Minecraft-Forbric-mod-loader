@@ -130,7 +130,14 @@ public final class KernelConditionSources {
 	 */
 	public static boolean foreignConditionsTolerated() {
 		if (!fabricPacksOnly()) return true;
-		Object pack = READING.get();
+		return isFabricModPack(READING.get());
+	}
+
+	/**
+	 * Whether {@code pack} is a pack Fabric's resource loader serves for a Fabric mod, a composite judged by its primary
+	 * ({@link #primary}). Also the question {@link KernelEcosystemDataView} asks of every file NeoForge's own readers meet.
+	 */
+	static boolean isFabricModPack(Object pack) {
 		return pack != null && fabricModPack.test(primary(pack));
 	}
 

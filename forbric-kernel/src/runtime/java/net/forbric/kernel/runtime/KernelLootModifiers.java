@@ -34,11 +34,14 @@ import net.forbric.kernel.util.ForbricLog;
 /**
  * The resource-manager view NeoForge's loot-modifier manager scans {@code loot_modifiers/} through: every
  * {@code loot_modifiers/global_loot_modifiers.json} — MinecraftForge's legacy list file, which universal jars still
- * ship for their MinecraftForge half — is hidden from the directory listing and nothing else changes. NeoForge,
- * which has no list-file concept, no longer logs {@code Couldn't parse data file} for each one.
+ * ship for their MinecraftForge half — is hidden from the directory listing. NeoForge, which has no list-file concept,
+ * no longer logs {@code Couldn't parse data file} for each one. Underneath, the scan reads NeoForge's own view
+ * ({@link KernelEcosystemDataView}): a Fabric mod's pack is not there, since native Fabric has no loot-modifier reader and
+ * a multi-loader mod's Fabric build that still ships its NeoForge modifiers adds the same loot through fabric-api.
  *
- * <p>{@code -Dforbric.lootModifierIndex=off}, read per call: the original manager is handed back and the ERROR
- * lines return.
+ * <p>{@code -Dforbric.lootModifierIndex=off}, read per call: the legacy index is no longer hidden and the ERROR lines
+ * return; {@code -Dforbric.ecosystemDataView=off} puts the Fabric mods' packs back. Both off, the original manager is
+ * handed back.
  */
 public final class KernelLootModifiers {
 	public static final String PROPERTY = "forbric.lootModifierIndex";
@@ -53,8 +56,10 @@ public final class KernelLootModifiers {
 	}
 
 	public static ResourceManager withoutTheLegacyIndex(ResourceManager manager) {
-		if (!enabled() || manager == null || manager instanceof HidingIndex) return manager;
-		return new HidingIndex(manager);
+		if (manager == null || manager instanceof HidingIndex) return manager;
+		ResourceManager neoForgesOwn = KernelEcosystemDataView.forPlatformReader(manager,
+				KernelEcosystemDataView.LOOT_MODIFIERS);
+		return enabled() ? new HidingIndex(neoForgesOwn) : neoForgesOwn;
 	}
 
 	/** Whether {@code id} is a legacy index file — {@code <ns>:loot_modifiers/global_loot_modifiers.json}. */

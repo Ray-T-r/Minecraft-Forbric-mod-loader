@@ -167,6 +167,8 @@ public final class KernelRuntimeClasses {
 		// The loot-table chain (NeoForge, then Fabric) is routed to by LootTableEventBridgeInjector and named by nothing else.
 		CLASSES.put("net.forbric.kernel.runtime.KernelLootBridge", new Entry(Origin.COMPILED, List.of()));
 		CLASSES.put("net.forbric.kernel.runtime.KernelLootModifiers", new Entry(Origin.COMPILED, List.of()));
+		// NeoForge's own datapack registries read through it (NeoPlatformRegistryViewInjector), and the loot-modifier scan.
+		CLASSES.put("net.forbric.kernel.runtime.KernelEcosystemDataView", new Entry(Origin.COMPILED, List.of()));
 		CLASSES.put("net.forbric.kernel.runtime.KernelFeatureFlags", new Entry(Origin.COMPILED, List.of()));
 		CLASSES.put("net.forbric.kernel.runtime.KernelSnippets", new Entry(Origin.COMPILED, List.of()));
 		CLASSES.put("net.forbric.kernel.runtime.KernelWidenedFields", new Entry(Origin.COMPILED, List.of()));
