@@ -7,10 +7,14 @@ import java.util.function.Supplier;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.fabricmc.fabric.api.lookup.v1.block.BlockApiLookup;
+import net.fabricmc.fabric.api.lookup.v1.item.ItemApiLookup;
+import net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext;
 import net.fabricmc.fabric.api.transfer.v1.transaction.TransactionContext;
 import net.neoforged.neoforge.transfer.energy.EnergyHandler;
 import team.reborn.energy.api.EnergyStorage;
@@ -26,11 +30,14 @@ import team.reborn.energy.api.EnergyStorage;
  * providers registered for a block or block entity type always answer before either. It also hands BlockTransferBridge
  * the Reborn lookup, so NeoForge and Forge consumers reach Fabric stores through the same endpoints.
  *
- * <p>Scope: placed block entities. Item energy (batteries in inventories, EnergyStorage.ITEM) is not bridged.
+ * <p>Item energy (batteries and chargeable tools, {@code EnergyStorage.ITEM}) is the same pair of fallbacks on Reborn's
+ * item lookup, handed to ItemTransferBridge by {@link #installItems}, a call of its own after this one, so that a failure
+ * there leaves block energy connected.
  */
 public final class RebornEnergyBridge {
 	private RebornEnergyBridge() { }
 	private static final AtomicBoolean INSTALLED = new AtomicBoolean();
+	private static final AtomicBoolean ITEMS_INSTALLED = new AtomicBoolean();
 
 	/**
 	 * Nothing is exposed until everything links. The Reborn half is handed to BlockTransferBridge LAST: exposed first,
@@ -61,6 +68,33 @@ public final class RebornEnergyBridge {
 			throw new IllegalStateException("Team Reborn Energy's API is not the one this bridge was built against: " + drift.getMessage(), drift);
 		}
 	}
+	/**
+	 * Reborn's item lookup, after install() and only when ItemTransferBridge connected: the same two fallbacks, the
+	 * owner's (NeoForge item) one in front of Fabric's own, and the Reborn half handed to ItemTransferBridge last.
+	 */
+	public static void installItems() {
+		if (!ItemTransferBridge.installed() || !ITEMS_INSTALLED.compareAndSet(false, true)) return;
+		requireItemApi();
+		EnergyStorage.ITEM.registerFallback(RebornEnergyBridge::itemAfterGeneric);
+		ItemTransferBridge.ahead(EnergyStorage.ITEM, RebornEnergyBridge::itemBeforeGeneric);
+		ItemTransferBridge.fabricEnergy(new ItemSide());
+	}
+	/** Every member of Reborn's item lookup the item half calls, resolved now rather than inside a player's query. */
+	static void requireItemApi() {
+		try {
+			ItemApiLookup.class.getMethod("find", ItemStack.class, Object.class);
+			ItemApiLookup.class.getMethod("getProvider", Item.class);
+			if (EnergyStorage.ITEM == null) throw new IllegalStateException("EnergyStorage.ITEM is null");
+		} catch (NoSuchMethodException drift) {
+			throw new IllegalStateException("Team Reborn Energy's item API is not the one this bridge was built against: " + drift.getMessage(), drift);
+		}
+	}
+	private static EnergyStorage itemBeforeGeneric(ItemStack stack, ContainerItemContext context) {
+		return fabric(ItemTransferBridge.energyForFabric(stack, context, true));
+	}
+	private static EnergyStorage itemAfterGeneric(ItemStack stack, ContainerItemContext context) {
+		return fabric(ItemTransferBridge.energyForFabric(stack, context, false));
+	}
 	private static EnergyStorage beforeGeneric(Level level, BlockPos pos, BlockState state, BlockEntity entity, Direction face) {
 		return fabric(BlockTransferBridge.energyForFabric(level, pos, entity, face, true));
 	}
@@ -68,6 +102,15 @@ public final class RebornEnergyBridge {
 		return fabric(BlockTransferBridge.energyForFabric(level, pos, entity, face, false));
 	}
 	private static EnergyStorage fabric(EnergyHandler view) { return view == null ? null : RebornEnergyAdapters.fabric(view); }
+
+	private static final class ItemSide implements ItemTransferBridge.FabricEnergy {
+		public Object find(ItemStack stack, ContainerItemContext context, boolean generic) {
+			if (generic) return EnergyStorage.ITEM.find(stack, context);
+			var provider = EnergyStorage.ITEM.getProvider(stack.getItem());
+			return provider == null ? null : provider.find(stack, context);
+		}
+		public EnergyHandler view(Object storage) { return RebornEnergyAdapters.neo((EnergyStorage) storage); }
+	}
 
 	private static final class Side implements BlockTransferBridge.FabricEnergy {
 		public Object find(Level level, BlockPos pos, BlockState state, BlockEntity entity, Direction face, boolean generic) {

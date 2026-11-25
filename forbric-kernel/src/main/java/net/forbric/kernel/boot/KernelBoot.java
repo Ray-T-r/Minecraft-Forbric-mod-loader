@@ -494,6 +494,10 @@ public final class KernelBoot {
 				catch (java.io.IOException unavailable) { Caught.warn(unavailable, "[Forbric/Boot] could not read game class %s for the transfer transaction hooks; it reads as absent", name); return null; }
 			}));
 			chain.register(TransformPhase.COREMOD, new net.forbric.kernel.transform.TransferCapabilityFallback());
+			// The same fallback on NeoForge's item capabilities: tanks, cells and batteries carried as items.
+			if (KernelTransferInterop.itemsActive()) {
+				chain.register(TransformPhase.COREMOD, new net.forbric.kernel.transform.TransferItemCapabilityFallback());
+			}
 		}
 		// Hoppers ask Fabric's item storage lookup where NeoForge's hopper found nothing, with or without the bridge.
 		if (KernelTransferInterop.hopperActive()) {

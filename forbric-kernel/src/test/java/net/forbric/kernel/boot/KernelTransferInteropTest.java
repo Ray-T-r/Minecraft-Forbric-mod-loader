@@ -67,7 +67,7 @@ class KernelTransferInteropTest {
 		boolean gameSide = Files.isRegularFile(classes.resolve("net/forbric/kernel/runtime/KernelDataPackSource.class"));
 		TestFixtures.require(Fixture.GAME_SIDE, gameSide, "no staged game jars, so no game side was built");
 		for (String name : List.of(KernelTransferInterop.BRIDGE, KernelTransferInterop.ISSUES, KernelTransferInterop.TRANSACTIONS,
-				KernelTransferInterop.ENERGY, KernelTransferInterop.HOPPER)) {
+				KernelTransferInterop.ENERGY, KernelTransferInterop.HOPPER, KernelTransferInterop.ITEMS)) {
 			assertTrue(Files.isRegularFile(classes.resolve(name.replace('.', '/') + ".class")), name + " was left out of the game side");
 		}
 	}
@@ -141,7 +141,7 @@ class KernelTransferInteropTest {
 		for (String name : naming) assertTrue(name.startsWith("net/forbric/kernel/runtime/transfer/RebornEnergyAdapters")
 				|| name.startsWith("net/forbric/kernel/runtime/transfer/RebornEnergyBridge"), name + " names Team Reborn Energy");
 	}
-	/** Install reaches the bridge once. */
+	/** Install reaches the block bridge once, and the item bridge once after it. */
 	@Test void installCallsTheBridgeOnce() throws Exception {
 		try (var loader = loader(true, true)) {
 			assertTrue(KernelTransferInterop.configure(loader));
@@ -149,22 +149,52 @@ class KernelTransferInteropTest {
 			KernelTransferInterop.install(game);
 			Class<?> bridge = Class.forName(KernelTransferInterop.BRIDGE, false, game);
 			assertEquals(1, bridge.getField("calls").getInt(null));
+			assertEquals(1, Class.forName(KernelTransferInterop.ITEMS, false, game).getField("calls").getInt(null));
 		}
 	}
-	/** A game side with only what install calls: TransferIssues.setReporter and a bridge that counts its calls. */
+	/**
+	 * Item-held stores are a half of their own: required with the bridge when the kernel carries them, and a kernel
+	 * without them is recorded but loses nothing it had, placed blocks staying connected.
+	 */
+	@Test void theItemHalfRidesOnTheBridgeAndItsAbsenceCostsPlacedBlocksNothing() throws Exception {
+		try (var loader = loader(true, true)) {
+			assertTrue(KernelTransferInterop.configure(loader));
+			assertTrue(KernelTransferInterop.itemsActive());
+			assertTrue(KernelRuntimeClasses.compiled().contains(KernelTransferInterop.ITEMS));
+			assertTrue(CompatibilityFindings.all().isEmpty(), CompatibilityFindings.all()::toString);
+		}
+		try (var loader = loader(true, true, false, false, false)) {
+			assertTrue(KernelTransferInterop.configure(loader), "placed blocks stay connected");
+			assertFalse(KernelTransferInterop.itemsActive());
+			assertFalse(KernelRuntimeClasses.compiled().contains(KernelTransferInterop.ITEMS));
+			assertTrue(KernelRuntimeClasses.compiled().contains(KernelTransferInterop.BRIDGE));
+			assertTrue(CompatibilityFindings.confirmedRequired().isEmpty());
+			assertTrue(CompatibilityFindings.all().stream().anyMatch(finding -> finding.id().equals("transfer-item-component") && !finding.required()),
+					CompatibilityFindings.all()::toString);
+		}
+		System.setProperty("forbric.transferBridge", "off");
+		try (var loader = loader(true, true)) {
+			assertFalse(KernelTransferInterop.configure(loader));
+			assertFalse(KernelTransferInterop.itemsActive(), "the one switch turns item-held stores off with the bridge");
+			assertFalse(KernelRuntimeClasses.compiled().contains(KernelTransferInterop.ITEMS));
+		}
+	}
+	/** A game side with only what install calls: TransferIssues.setReporter and bridges that count their calls. */
 	private static final class GameSide extends ClassLoader {
 		GameSide() { super(KernelTransferInteropTest.class.getClassLoader()); }
 		@Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-			if (!name.equals(KernelTransferInterop.BRIDGE) && !name.equals(KernelTransferInterop.ISSUES)) return super.loadClass(name, resolve);
+			if (!name.equals(KernelTransferInterop.BRIDGE) && !name.equals(KernelTransferInterop.ITEMS) && !name.equals(KernelTransferInterop.ISSUES)) {
+				return super.loadClass(name, resolve);
+			}
 			synchronized (getClassLoadingLock(name)) {
 				Class<?> done = findLoadedClass(name);
 				if (done != null) return done;
-				byte[] bytes = name.equals(KernelTransferInterop.BRIDGE) ? recordingBridge() : silentIssues();
+				byte[] bytes = name.equals(KernelTransferInterop.ISSUES) ? silentIssues() : recordingBridge(name);
 				return defineClass(name, bytes, 0, bytes.length);
 			}
 		}
-		private static byte[] recordingBridge() {
-			String self = KernelTransferInterop.BRIDGE.replace('.', '/');
+		private static byte[] recordingBridge(String name) {
+			String self = name.replace('.', '/');
 			ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
 			writer.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, self, null, "java/lang/Object", null);
 			writer.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "calls", "I", null, null).visitEnd();
@@ -354,12 +384,16 @@ class KernelTransferInteropTest {
 	}
 	private ForbricClassLoader loader(boolean apis, boolean runtime) throws Exception { return loader(apis, runtime, false, false); }
 	private ForbricClassLoader loader(boolean apis, boolean runtime, boolean reborn, boolean energyRuntime) throws Exception {
+		return loader(apis, runtime, reborn, energyRuntime, runtime);
+	}
+	private ForbricClassLoader loader(boolean apis, boolean runtime, boolean reborn, boolean energyRuntime, boolean itemRuntime) throws Exception {
 		Path jar = directory.resolve("fixture.jar");
 		try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
 			if (apis) for (String name : List.of("net/fabricmc/fabric/api/transfer/v1/storage/Storage",
 					"net/neoforged/neoforge/transfer/ResourceHandler")) add(out, name);
 			if (runtime) for (String name : List.of(KernelTransferInterop.BRIDGE, KernelTransferInterop.ISSUES,
 					KernelTransferInterop.TRANSACTIONS)) add(out, name.replace('.', '/'));
+			if (itemRuntime) add(out, KernelTransferInterop.ITEMS.replace('.', '/'));
 			if (reborn) add(out, KernelTransferInterop.REBORN_API.substring(0, KernelTransferInterop.REBORN_API.length() - ".class".length()));
 			if (energyRuntime) add(out, KernelTransferInterop.ENERGY.replace('.', '/'));
 		}

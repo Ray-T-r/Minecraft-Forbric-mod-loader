@@ -104,6 +104,14 @@ public final class BlockTransferBridge {
 	 */
 	static <A> void ahead(BlockApiLookup<A, Direction> lookup, BlockApiLookup.BlockApiProvider<A, Direction> provider) {
 		lookup.registerFallback(provider);
+		moveAhead(lookup, provider);
+	}
+
+	/**
+	 * The second half of {@link #ahead}, for any Fabric lookup (blocks, items) whose registerFallback has just appended
+	 * {@code provider}: moves it to the front of the list it was appended to, or reports that it stays last.
+	 */
+	static void moveAhead(Object lookup, Object provider) {
 		List<Object> list = appendedTo(lookup, provider);
 		boolean moved = false;
 		if (list != null) {
