@@ -82,6 +82,8 @@ public final class MixinFit {
 	private static final String MIXIN_DESC = "Lorg/spongepowered/asm/mixin/Mixin;";
 	private static final String SHADOW_DESC = "Lorg/spongepowered/asm/mixin/Shadow;";
 	private static final String OVERWRITE_DESC = "Lorg/spongepowered/asm/mixin/Overwrite;";
+	private static final String UNIQUE_DESC = "Lorg/spongepowered/asm/mixin/Unique;";
+	private static final String FINAL_DESC = "Lorg/spongepowered/asm/mixin/Final;";
 	private static final String AT_DESC = "Lorg/spongepowered/asm/mixin/injection/At;";
 	private static final String ACCESSOR_DESC = "Lorg/spongepowered/asm/mixin/gen/Accessor;";
 	private static final String INVOKER_DESC = "Lorg/spongepowered/asm/mixin/gen/Invoker;";
@@ -305,8 +307,11 @@ public final class MixinFit {
 			java.util.function.Predicate<String> gameClass, MixinAddedMembers.View added,
 			NativeAbsentTargets.Context nativeView) {
 		ClassNode mixin = read(mixinBytes, false);
-		// Most checks need only annotation metadata. A same-mixin target also needs the body Mixin will add.
-		if (mixin.methods.stream().anyMatch(MixinFit::selfAddedCandidate)) {
+		// Most checks need only annotation metadata. A same-mixin target also needs the body Mixin will add: read it when
+		// an injector can name a method this mixin merges, and, as since such targets were first judged, whenever the
+		// mixin has a @Unique one (the reread's other readers -- the mixin's own field writes -- see what they saw then).
+		ClassNode metadata = mixin;
+		if (mixin.methods.stream().anyMatch(m -> selfAddedCandidate(m) && (unique(m) || selectable(metadata, m.name)))) {
 			mixin = new ClassNode();
 			new ClassReader(mixinBytes).accept(mixin, ClassReader.SKIP_FRAMES);
 		}
@@ -499,12 +504,18 @@ public final class MixinFit {
 		List<Anchor> out = new ArrayList<>();
 
 		// @Shadow fields: the member must still be declared (walking the superclass chain), or be added by a mixin
-		// Mixin applies to the target first (MixinAddedMembers: moreculling's shadow of fabric-renderer's mesh).
+		// Mixin applies to the target first (MixinAddedMembers: moreculling's shadow of fabric-renderer's mesh) -- by its
+		// own name or one of its aliases (memberNames).
 		if (mixin.fields != null) {
 			for (FieldNode f : mixin.fields) {
-				if (!has(f.visibleAnnotations, SHADOW_DESC) && !has(f.invisibleAnnotations, SHADOW_DESC)) continue;
-				out.add(new Anchor("@Shadow field", f.name, findField(target, f.name, f.desc, resolver) != null
-						|| addedBefore(added, declared, target.name, true, f.name, f.desc)));
+				AnnotationNode shadow = annotation(f.visibleAnnotations, f.invisibleAnnotations, SHADOW_DESC);
+				if (shadow == null) continue;
+				boolean found = false;
+				for (String name : memberNames(f.name, shadow, false)) {
+					if (findField(target, name, f.desc, resolver) != null
+							|| addedBefore(added, declared, target.name, true, name, f.desc)) { found = true; break; }
+				}
+				out.add(new Anchor("@Shadow field", f.name, found));
 			}
 		}
 
@@ -512,17 +523,28 @@ public final class MixinFit {
 		for (MethodNode m : mixin.methods) {
 			if (m.name.startsWith("<")) continue;
 
-			// @Shadow methods: must still exist by name+desc.
-			if (has(m.visibleAnnotations, SHADOW_DESC) || has(m.invisibleAnnotations, SHADOW_DESC)) {
-				out.add(new Anchor("@Shadow method", m.name + m.desc, findMethod(target, m.name, m.desc, resolver) != null
-						|| addedBefore(added, declared, target.name, false, m.name, m.desc)));
+			// @Shadow methods: must still exist by name+desc -- the name Mixin looks for, less the prefix, or an alias.
+			AnnotationNode shadow = annotation(m, SHADOW_DESC);
+			if (shadow != null) {
+				List<String> names = memberNames(m.name, shadow, true);
+				boolean found = false;
+				for (String name : names) {
+					if (findMethod(target, name, m.desc, resolver) != null
+							|| addedBefore(added, declared, target.name, false, name, m.desc)) { found = true; break; }
+				}
+				out.add(new Anchor("@Shadow method", names.get(0) + m.desc, found));
 				continue;
 			}
 
-			// @Overwrite replaces the same-signature method; if it is gone the overwrite silently does nothing.
-			if (has(m.visibleAnnotations, OVERWRITE_DESC) || has(m.invisibleAnnotations, OVERWRITE_DESC)) {
-				out.add(new Anchor("@Overwrite", m.name + m.desc,
-						findMethod(target, m.name, m.desc, resolver) != null));
+			// @Overwrite replaces the same-signature method (by its name or an alias); if it is gone the overwrite silently
+			// does nothing.
+			AnnotationNode overwrite = annotation(m, OVERWRITE_DESC);
+			if (overwrite != null) {
+				boolean found = false;
+				for (String name : memberNames(m.name, overwrite, false)) {
+					if (findMethod(target, name, m.desc, resolver) != null) { found = true; break; }
+				}
+				out.add(new Anchor("@Overwrite", m.name + m.desc, found));
 				continue;
 			}
 
@@ -552,14 +574,25 @@ public final class MixinFit {
 		return countsGroups() ? settleGroups(out) : out;
 	}
 
-	/** An injector may select a concrete @Unique method which this same mixin adds before injection preparation.
-	 * Existing target members win. Abstract/shadow/injector methods cannot fabricate a target. Each added copy carries
-	 * {@code @MixinMerged}, as Mixin marks what it merges: a selector allowed several matches passes over it there. */
+	/**
+	 * The target as an injector of {@code mixin} binds in it: with the methods this same mixin merges into it first.
+	 *
+	 * <p>Mixin's MAIN pass merges every method {@link MixinAddedMembers#mergesMethod} accepts that the target lacks -- and
+	 * all of it runs before INJECT_PREPARE -- so a selector may bind one. Not only a {@code @Unique} one: PlayerAnimationLib's
+	 * {@code @Intrinsic public void tick() { super.tick(); }} beside an {@code @Inject} into {@code tick} is the standard way
+	 * to inject into an inherited method, and read as {@code @Unique}-only it was UNFIT, auto-suppressed, and its sibling
+	 * mixins cast-closed away with it. Existing target members win. A merged {@code @Final} method is left out: Mixin
+	 * refuses to inject into one ({@code TargetSelectors.checkTarget}). Only a method an injector of the mixin can name is
+	 * copied ({@link #selectable}). Each copy carries {@code @MixinMerged}, as Mixin marks what it merges: a selector
+	 * allowed several matches passes over it there. And what its body says of the mixin class it says of the target, as
+	 * {@code MixinTargetContext.transformMethod} rewrites it, so a point inside it is looked for where Mixin finds it.
+	 */
 	static ClassNode withSelfAddedMethods(ClassNode mixin, ClassNode target) {
-		if (mixin == null || target == null) return target;
+		if (mixin == null || target == null || mixin.methods == null) return target;
 		List<MethodNode> added = new ArrayList<>();
 		for (MethodNode method : mixin.methods) {
 			if (!selfAddedCandidate(method) || method.instructions == null || method.instructions.size() == 0) continue;
+			if (!selectable(mixin, method.name)) continue;
 			if (target.methods.stream().anyMatch(m -> m.name.equals(method.name) && m.desc.equals(method.desc))) continue;
 			added.add(method);
 		}
@@ -569,6 +602,10 @@ public final class MixinFit {
 			MethodNode copy = new MethodNode(method.access, method.name, method.desc, method.signature,
 					method.exceptions == null ? null : method.exceptions.toArray(String[]::new));
 			method.accept(copy);
+			for (AbstractInsnNode insn : copy.instructions) {
+				if (insn instanceof MethodInsnNode call && call.owner.equals(mixin.name)) call.owner = target.name;
+				else if (insn instanceof FieldInsnNode access && access.owner.equals(mixin.name)) access.owner = target.name;
+			}
 			if (copy.visibleAnnotations == null) copy.visibleAnnotations = new ArrayList<>();
 			copy.visibleAnnotations.add(new AnnotationNode("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;"));
 			view.methods.add(copy);
@@ -576,15 +613,35 @@ public final class MixinFit {
 		return view;
 	}
 
+	/**
+	 * A method {@code mixin} merges that an injector may bind once it is merged: Mixin's merge rule, less {@code @Final}
+	 * and less a native method, which has no body to inject into.
+	 */
 	private static boolean selfAddedCandidate(MethodNode method) {
-		return !method.name.startsWith("<") && (method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0
-				&& injectorOf(method) == null
-				&& !has(method.visibleAnnotations, SHADOW_DESC) && !has(method.invisibleAnnotations, SHADOW_DESC)
-				&& !has(method.visibleAnnotations, OVERWRITE_DESC) && !has(method.invisibleAnnotations, OVERWRITE_DESC)
-				&& !has(method.visibleAnnotations, ACCESSOR_DESC) && !has(method.invisibleAnnotations, ACCESSOR_DESC)
-				&& !has(method.visibleAnnotations, INVOKER_DESC) && !has(method.invisibleAnnotations, INVOKER_DESC)
-				&& (has(method.visibleAnnotations, "Lorg/spongepowered/asm/mixin/Unique;")
-					|| has(method.invisibleAnnotations, "Lorg/spongepowered/asm/mixin/Unique;"));
+		return MixinAddedMembers.mergesMethod(method) && (method.access & Opcodes.ACC_NATIVE) == 0
+				&& !has(method.visibleAnnotations, FINAL_DESC);
+	}
+
+	private static boolean unique(MethodNode method) {
+		return has(method.visibleAnnotations, UNIQUE_DESC) || has(method.invisibleAnnotations, UNIQUE_DESC);
+	}
+
+	/**
+	 * Whether an injector of {@code mixin} can name a method called {@code name}: a selector that spells the name, or one
+	 * this cannot read as a plain name (a pattern, a {@code desc=} clause, a dynamic {@code target}), which is left to the
+	 * selector model. Over-approximate by design: it decides only what is read and copied, never what binds.
+	 */
+	private static boolean selectable(ClassNode mixin, String name) {
+		if (mixin.methods == null) return false;
+		for (MethodNode m : mixin.methods) {
+			AnnotationNode injector = injectorOf(m);
+			if (injector == null) continue;
+			if (value(injector, "target") != null) return true;
+			for (String selector : stringList(value(injector, "method"))) {
+				if (selector.contains(name) || !exactSelector(selector)) return true;
+			}
+		}
+		return false;
 	}
 
 	/** Whether a mixin applied first adds the member to the target, by the name the mixin declares it or its home. */
@@ -869,23 +926,33 @@ public final class MixinFit {
 		if (mixin.fields == null || mixin.fields.isEmpty()) return List.of();
 
 		List<String> orphans = new ArrayList<>();
+		List<ClassNode> chain = null;
 		for (FieldNode f : mixin.fields) {
-			if (!has(f.visibleAnnotations, SHADOW_DESC) && !has(f.invisibleAnnotations, SHADOW_DESC)) continue;
+			AnnotationNode shadow = annotation(f.visibleAnnotations, f.invisibleAnnotations, SHADOW_DESC);
+			if (shadow == null) continue;
+			if (chain == null) chain = hierarchy(target, resolver);
 
-			ClassNode declaring = hierarchy(target, resolver).stream().filter(c -> c.fields != null
-					&& c.fields.stream().anyMatch(field -> field.name.equals(f.name) && field.desc.equals(f.desc)))
-					.findFirst().orElse(null);
+			// The field the shadow binds: by its own name, else by an alias, as Mixin tries them.
+			ClassNode declaring = null;
+			String name = null;
+			for (String candidate : memberNames(f.name, shadow, false)) {
+				declaring = chain.stream().filter(c -> c.fields != null
+						&& c.fields.stream().anyMatch(field -> field.name.equals(candidate) && field.desc.equals(f.desc)))
+						.findFirst().orElse(null);
+				if (declaring != null) { name = candidate; break; }
+			}
 			// Absent is a LOUD failure — Mixin reports it and relax soft-skips. Not this rule's business.
 			if (declaring == null) continue;
-			FieldNode declared = declaring.fields.stream().filter(field -> field.name.equals(f.name)
+			String bound = name;
+			FieldNode declared = declaring.fields.stream().filter(field -> field.name.equals(bound)
 					&& field.desc.equals(f.desc)).findFirst().orElseThrow();
 			// A compile-time constant carries a ConstantValue attribute and is initialized by the JVM with no
 			// putstatic at all, so "never assigned" is meaningless for it. Missing this check false-positives on
 			// every @Shadow'd `static final int` — MAX_PAYLOAD_SIZE, FLAG_INSIDE_FACE, MAX_DESCRIPTION_WIDTH_PIXELS.
 			if (declared.value != null) continue;
 			if ((declared.access & Opcodes.ACC_PRIVATE) == 0) continue;
-			if (writesField(mixin, f.name, f.desc, mixin.name) || writesField(mixin, f.name, f.desc, declaring.name)) continue;
-			if (nestWritesField(declaring, f.name, f.desc, resolver)) continue;
+			if (writesField(mixin, f.name, f.desc, mixin.name) || writesField(mixin, bound, f.desc, declaring.name)) continue;
+			if (nestWritesField(declaring, bound, f.desc, resolver)) continue;
 
 			orphans.add(f.name + " (declared, never assigned)");
 		}
@@ -1751,7 +1818,9 @@ public final class MixinFit {
 			return null;    // not a shape this can judge
 		}
 		if (name == null) return null;
-		return new Anchor("@Accessor field", name + ":" + desc, findField(target, name, desc, resolver) != null);
+		return new Anchor("@Accessor field", name + ":" + desc, accessorBinds(target, resolver,
+				c -> c.fields == null ? List.of() : c.fields.stream().filter(f -> f.desc.equals(desc)).map(f -> f.name).toList(),
+				name));
 	}
 
 	private static Anchor invokerAnchor(MethodNode m, ClassNode target, Function<String, byte[]> resolver) {
@@ -1759,23 +1828,72 @@ public final class MixinFit {
 		String name = asString(value(a, "value"));
 		if (name == null || name.isEmpty()) name = derived(m.name, "invoke", "call");
 		if (name == null || name.startsWith("<")) return null;    // constructor invokers: not judged
-		return new Anchor("@Invoker method", name + m.desc, findMethod(target, name, m.desc, resolver) != null);
+		return new Anchor("@Invoker method", name + m.desc, accessorBinds(target, resolver,
+				c -> c.methods == null ? List.of() : c.methods.stream().filter(t -> t.desc.equals(m.desc)).map(t -> t.name).toList(),
+				name));
 	}
 
-	/** Mixin's implicit accessor naming: strip one of the prefixes and decapitalise. */
-	static String derived(String method, String... prefixes) {
-		for (String prefix : prefixes) {
-			if (method.length() > prefix.length() && method.startsWith(prefix)
-					&& Character.isUpperCase(method.charAt(prefix.length()))) {
-				String rest = method.substring(prefix.length());
-				return Character.toLowerCase(rest.charAt(0)) + rest.substring(1);
-			}
+	/**
+	 * Whether an accessor or invoker named {@code name} binds, among the members of its descriptor {@code members} lists
+	 * for a class: the one of exactly that name, walking the superclass chain; else, as Mixin's {@code AccessorInfo}
+	 * settles it ({@code TargetSelector.Result.getSingleResult(true)}), the one member whose name matches ignoring case --
+	 * {@code getX} inflects to {@code X} and binds {@code x} -- and none when there are several.
+	 */
+	private static boolean accessorBinds(ClassNode target, Function<String, byte[]> resolver,
+			Function<ClassNode, List<String>> members, String name) {
+		List<ClassNode> chain = hierarchy(target, resolver);
+		for (ClassNode c : chain) if (members.apply(c).contains(name)) return true;
+		for (ClassNode c : chain) {
+			long candidates = members.apply(c).stream().filter(name::equalsIgnoreCase).count();
+			if (candidates > 0) return candidates == 1;
 		}
-		return null;
+		return false;
+	}
+
+	/** The name of a Mixin-generated accessor: {@code AccessorInfo.AccessorName}'s own pattern. */
+	private static final java.util.regex.Pattern ACCESSOR_NAME =
+			java.util.regex.Pattern.compile("^(get|is|set|call|invoke|new|create)(([A-Z])(.*?))(_\\$md.*)?$");
+
+	/**
+	 * Mixin's implicit accessor naming ({@code AccessorInfo.AccessorName.of}): strip one of the prefixes and a trailing
+	 * {@code _$md…} suffix, then decapitalise -- unless the name is all capitals, which keeps its case: {@code getFoo} is
+	 * {@code foo}, {@code getDATA_ITEM} is {@code DATA_ITEM} and {@code getX} is {@code X}. Null when the method is not
+	 * one of {@code prefixes} followed by a capital.
+	 */
+	static String derived(String method, String... prefixes) {
+		java.util.regex.Matcher matcher = ACCESSOR_NAME.matcher(method);
+		if (!matcher.matches() || !List.of(prefixes).contains(matcher.group(1))) return null;
+		String part = matcher.group(2);
+		return part.toUpperCase(java.util.Locale.ROOT).equals(part) ? part
+				: matcher.group(3).toLowerCase(java.util.Locale.ROOT) + matcher.group(4);
+	}
+
+	/**
+	 * The names Mixin looks a {@code @Shadow} or {@code @Overwrite} member up by, in its order: its own name -- for a
+	 * {@code @Shadow} method less the annotation's {@code prefix}, {@code shadow$} unless it declares another, as
+	 * {@code MixinPreProcessorStandard.prepareShadow} renames it -- then each of its {@code aliases}, which
+	 * {@code MixinTargetContext} tries in turn. A field is never stripped: Mixin rejects a {@code @Shadow} field that
+	 * carries the prefix.
+	 */
+	static List<String> memberNames(String name, AnnotationNode annotation, boolean stripPrefix) {
+		List<String> names = new ArrayList<>();
+		String own = name;
+		if (stripPrefix) {
+			String prefix = asString(value(annotation, "prefix"));
+			if (prefix == null) prefix = "shadow$";
+			if (!prefix.isEmpty() && name.length() > prefix.length() && name.startsWith(prefix)) own = name.substring(prefix.length());
+		}
+		names.add(own);
+		for (String alias : stringList(value(annotation, "aliases"))) if (!names.contains(alias)) names.add(alias);
+		return names;
 	}
 
 	static AnnotationNode annotation(MethodNode m, String desc) {
-		for (List<AnnotationNode> table : new List[] { m.visibleAnnotations, m.invisibleAnnotations }) {
+		return annotation(m.visibleAnnotations, m.invisibleAnnotations, desc);
+	}
+
+	private static AnnotationNode annotation(List<AnnotationNode> visible, List<AnnotationNode> invisible, String desc) {
+		for (List<AnnotationNode> table : java.util.Arrays.asList(visible, invisible)) {
 			if (table == null) continue;
 			for (AnnotationNode a : table) if (desc.equals(a.desc)) return a;
 		}
