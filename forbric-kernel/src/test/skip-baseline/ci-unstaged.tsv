@@ -1172,12 +1172,15 @@ test	net.forbric.kernel.mixin.MixinRenamedBodyEdgesTest	aRenamedBodyOnlyTheNamed
 test	net.forbric.kernel.mixin.MixinRenamedBodyEdgesTest	allowLoadStaysOnTheDispatcherAndTheBypassingForwarderGetsACopy()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinRenamedBodyEdgesTest	onVanillaOrWithTheSwitchOffNothingMoves()	[fixture:mc-libraries] actual game required
 test	net.forbric.kernel.mixin.MixinResourceContinuationAdapterTest	aHandlersOwnRecipeRunsAsWrittenAndAnOperationFedAnythingElseIsRejected()	[fixture:staged] actual resource inputs required
+test	net.forbric.kernel.mixin.MixinResourceContinuationAdapterTest	aNameOwnerOrIdentifierOpenedForSubclassesStillFollowsTheContinuation()	[fixture:staged] actual resource inputs required
+test	net.forbric.kernel.mixin.MixinResourceContinuationAdapterTest	aSubclassWithItsOwnGetterOrContinuationKeepsTheNativeContinuation()	[fixture:staged] actual resource inputs required
 test	net.forbric.kernel.mixin.MixinResourceContinuationAdapterTest	bothActualSourceCallbacksRetainNamespacedAndDefaultResourcesWithoutDoublePrefix()	[fixture:staged] actual resource inputs required
 test	net.forbric.kernel.mixin.MixinResourceContinuationAdapterTest	changedPrefixPartialOrFinalApiBodyRetainsTheActualNativeContinuationOnce()	[fixture:staged] actual resource inputs required
 test	net.forbric.kernel.mixin.MixinResourceContinuationAdapterTest	nullSourceNameStillThrowsTheOriginalCallbackNpe()	[fixture:staged] actual resource inputs required
 test	net.forbric.kernel.mixin.MixinResourceContinuationAdapterTest	theSameHandlerSpelledAnotherWayIsAdmitted()	[fixture:staged] actual resource inputs required
 test	net.forbric.kernel.mixin.MixinResourceContinuationSpellingTest	aBareConstructorNameBindsTheFirstConstructor()	[fixture:staged] actual Fabric API required: $ROOT/forbric-kernel/run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar
 test	net.forbric.kernel.mixin.MixinResourceContinuationSpellingTest	aBareConstructorNameWhoseFirstConstructorIsAnotherIsLeftAlone()	[fixture:staged] actual Fabric API required: $ROOT/forbric-kernel/run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar
+test	net.forbric.kernel.mixin.MixinResourceContinuationSpellingTest	aNameOwnerOrIdentifierAnAccessWidenerOpenedStillFollowsTheContinuation()	[fixture:staged] actual Fabric API required: $ROOT/forbric-kernel/run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar
 test	net.forbric.kernel.mixin.MixinResourceContinuationSpellingTest	aPointWrittenAnotherWayNamesTheSameCall()	[fixture:staged] actual Fabric API required: $ROOT/forbric-kernel/run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar
 test	net.forbric.kernel.mixin.MixinResourceContinuationSpellingTest	aSelectorForAnotherMethodOrOwnerIsLeftAlone()	[fixture:staged] actual Fabric API required: $ROOT/forbric-kernel/run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar
 test	net.forbric.kernel.mixin.MixinResourceContinuationSpellingTest	aSelectorWrittenAnotherWayBindsTheSameConstructor()	[fixture:staged] actual Fabric API required: $ROOT/forbric-kernel/run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar
