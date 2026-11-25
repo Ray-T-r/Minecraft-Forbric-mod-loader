@@ -868,6 +868,27 @@ final class MixinCallbackProofs {
 		return mapping;
 	}
 
+	/**
+	 * How each of the {@code count} topmost operands {@code instruction} takes in {@code method} is produced, deepest first
+	 * (a call's arguments without its receiver, an {@code invokedynamic}'s captures), spelled as {@link #correspondLocals}
+	 * spells a producer: {@code "parameter k"} for the method's own parameter {@code k}, untouched. An entry is null where
+	 * the value cannot be spelled; null when the method does not analyse or the instruction is not in it.
+	 */
+	static String[] spelledOperands(String owner, MethodNode method, AbstractInsnNode instruction, int count) {
+		Frame<SourceValue>[] frames = sources(owner, method);
+		int at = method.instructions.indexOf(instruction);
+		if (frames == null || at < 0 || frames[at] == null || frames[at].getStackSize() < count) return null;
+		IntFunction<String> names = parameters(method, IntUnaryOperator.identity());
+		String[] out = new String[count];
+		for (int i = 0; i < count; i++) out[i] = top(method, frames, frames[at], count - 1 - i, names, 0, new HashSet<>());
+		return out;
+	}
+
+	/** A no-argument instance {@code call} on the value spelled {@code receiver}, spelled as {@link #spelledOperands} spells its result. */
+	static String spelledCall(MethodInsnNode call, String receiver) {
+		return receiver == null ? null : "call " + call.owner + '.' + call.name + call.desc + '(' + receiver + ";)";
+	}
+
 	private static String[] arguments(MethodNode caller, Frame<SourceValue> frame, MethodInsnNode call, Frame<SourceValue>[] frames) {
 		int count = Type.getArgumentTypes(call.desc).length;
 		String[] out = new String[count];
