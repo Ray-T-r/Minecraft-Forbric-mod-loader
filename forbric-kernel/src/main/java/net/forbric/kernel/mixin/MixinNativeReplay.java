@@ -106,6 +106,27 @@ final class MixinNativeReplay {
 	}
 
 	/**
+	 * Whether the only way out of {@code [from, to)} is on to {@code to}: no return, throw or subroutine inside, no jump or
+	 * switch to anywhere else, and no exception handler over it.
+	 */
+	boolean leftOnlyAt(int from, int to) {
+		for (TryCatchBlockNode block : method.tryCatchBlocks) {
+			int start = method.instructions.indexOf(block.start), end = method.instructions.indexOf(block.end);
+			if (start < to && end > from) return false;
+		}
+		for (int i = from; i < to; i++) {
+			AbstractInsnNode instruction = method.instructions.get(i);
+			int opcode = instruction.getOpcode();
+			if (opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN || opcode == Opcodes.ATHROW || opcode == Opcodes.JSR || opcode == Opcodes.RET) return false;
+			for (LabelNode label : targets(instruction)) {
+				int target = method.instructions.indexOf(label);
+				if (target <= from || target > to) return false;
+			}
+		}
+		return true;
+	}
+
+	/**
 	 * Appends instructions {@code [from, to)} to {@code code}. A load of the receiver is cast to the declaring class, which
 	 * is what the handler's receiver becomes once merged. Every exit leaves through a trampoline that empties the stack.
 	 */
