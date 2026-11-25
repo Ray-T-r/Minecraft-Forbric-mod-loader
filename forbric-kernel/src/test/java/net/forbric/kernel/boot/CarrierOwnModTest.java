@@ -20,6 +20,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
+import net.forbric.kernel.LoggingStandIns;
 import net.forbric.kernel.TestFixtures;
 import net.forbric.kernel.TestFixtures.Fixture;
 import net.forbric.kernel.metadata.forge.ForgeModEntry;
@@ -77,15 +78,48 @@ class CarrierOwnModTest {
 
 		DiscoveredMod own = CarrierOwnMod.neoForge(List.of(carrier));
 		try (URLClassLoader runtime = new URLClassLoader(new URL[] {compiled.toUri().toURL(), carrier.toUri().toURL()},
-				CarrierOwnModTest.class.getClassLoader())) {
+				LoggingStandIns.over(CarrierOwnModTest.class.getClassLoader()))) {
 			Object info = Class.forName("net.forbric.kernel.runtime.KernelModInfo", true, runtime)
-					.getConstructor(String.class, Path.class, DiscoveredMod.class).newInstance("neoforge", null, own);
+					.getMethod("of", String.class, Path.class, DiscoveredMod.class).invoke(null, "neoforge", null, own);
 			assertEquals("NeoForge", info.getClass().getMethod("getDisplayName").invoke(info));
 			assertEquals(manifest.getVersion(), info.getClass().getMethod("getVersion").invoke(info).toString());
 			assertFalse(manifest.getVersion().isBlank());
 			String description = (String) info.getClass().getMethod("getDescription").invoke(info);
 			assertEquals(manifest.getDescription().replace("\r\n", "\n"), description);
 			assertTrue(!description.isEmpty(), "NeoForge's manifest describes it");
+		}
+	}
+
+	/**
+	 * The {@code "minecraft"} container, as NeoForge's {@code MinecraftModInfo} describes the game: its name, its version,
+	 * Mojang's license on the file. It answered "minecraft", {@code 0.0} and no license.
+	 */
+	@Test
+	void theMinecraftContainerDescribesTheGameAsNeoForgeDoes() throws Exception {
+		DiscoveredMod game = CarrierOwnMod.minecraft("26.2");
+		assertEquals("minecraft", game.getId());
+		assertEquals("Minecraft", game.getDisplayName());
+		assertEquals("26.2", game.getVersion());
+
+		Path carrier = TestFixtures.stagedRoot().resolve(TestFixtures.NEO_CARRIER_JAR).normalize();
+		Path compiled = Path.of(System.getProperty("forbric.testRuntimeClasses", "build/classes/java/runtime"));
+		TestFixtures.requireFile(Fixture.STAGED, carrier, "staged carrier absent");
+		TestFixtures.require(Fixture.GAME_SIDE, Files.isDirectory(compiled), "staged runtime classes absent");
+		try (URLClassLoader runtime = new URLClassLoader(new URL[] {compiled.toUri().toURL(), carrier.toUri().toURL()},
+				LoggingStandIns.over(CarrierOwnModTest.class.getClassLoader()))) {
+			Object info = Class.forName("net.forbric.kernel.runtime.KernelModInfo", true, runtime)
+					.getMethod("of", String.class, Path.class, DiscoveredMod.class).invoke(null, "minecraft", null, game);
+			assertEquals("Minecraft", info.getClass().getMethod("getDisplayName").invoke(info));
+			assertEquals("Minecraft", info.getClass().getMethod("getDescription").invoke(info));
+			assertEquals("26.2", info.getClass().getMethod("getVersion").invoke(info).toString());
+			Object file = info.getClass().getMethod("getOwningFile").invoke(info);
+			assertEquals("Mojang Studios, All Rights Reserved", file.getClass().getMethod("getLicense").invoke(file));
+
+			Object unknown = Class.forName("net.forbric.kernel.runtime.KernelModInfo", true, runtime)
+					.getMethod("of", String.class, Path.class, DiscoveredMod.class)
+					.invoke(null, "minecraft", null, CarrierOwnMod.minecraft(null));
+			assertEquals("0.0", unknown.getClass().getMethod("getVersion").invoke(unknown).toString(),
+					"no game version known: the placeholder, as before");
 		}
 	}
 

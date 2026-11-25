@@ -16,14 +16,18 @@
 
 package net.forbric.kernel.runtime;
 
+import java.net.URL;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
+import net.forbric.kernel.metadata.forge.FmlDeclaredValues;
+import net.neoforged.fml.loading.moddiscovery.ModFile;
+import net.neoforged.fml.loading.moddiscovery.ModFileInfo;
 import net.neoforged.neoforgespi.language.IConfigurable;
 import net.neoforged.neoforgespi.language.IModFileInfo;
 import net.neoforged.neoforgespi.language.IModInfo;
-import net.neoforged.neoforgespi.locating.IModFile;
 
 /**
  * The {@code IModFileInfo} a kernel-constructed mod reports as its owning file.
@@ -43,14 +47,20 @@ import net.neoforged.neoforgespi.locating.IModFile;
  * builds its description of every mod it names from {@code getOwningFile().getConfig().getConfigElement(
  * "issueTrackerURL")} and threw on the null, and NeoForge's own mod-loading crash report asks the same object for
  * the same key.
+ *
+ * <p>It is FML's own {@code ModFileInfo}, allocated without its constructor, for the reason {@link KernelModInfo} gives;
+ * every public method {@code ModFileInfo} declares is answered here. {@link #getLicense()} and {@link #getIssueURL()}
+ * answer the file's {@code license} and {@code issueTrackerURL}, as the constructor this skips would have read them.
  */
-public final class KernelModFileInfo implements IModFileInfo {
-	private final String modId;
-	private final KernelModFile file;
-	private final IModInfo[] owner;
-	private final IConfigurable config;
+public final class KernelModFileInfo extends ModFileInfo {
+	private String modId;
+	private KernelModFile file;
+	private IModInfo[] owner;
+	private IConfigurable config;
 	/** Whether this is the one file info of a jar's shared file, which lists every NeoForge mod of the jar. */
-	private final boolean shared;
+	private boolean shared;
+	private String license;
+	private URL issueURL;
 
 	/**
 	 * The owning file of the mod {@code owner} will hold.
@@ -71,23 +81,35 @@ public final class KernelModFileInfo implements IModFileInfo {
 	 */
 	static KernelModFileInfo forMod(String modId, Path jar, IModInfo[] owner, IConfigurable config, boolean neoForge) {
 		if (jar == null || !neoForge || !KernelModFile.perJar()) {
-			return new KernelModFileInfo(modId, new KernelModFile(modId, jar), owner, config, false);
+			return create(modId, KernelModFile.of(modId, jar), owner, config, false);
 		}
 		KernelModFile file = KernelModFile.sharedFor(modId, jar);
-		return file.join(modId, owner, () -> new KernelModFileInfo(modId, file, owner, config, true));
+		return file.join(modId, owner, () -> create(modId, file, owner, config, true));
 	}
 
-	private KernelModFileInfo(String modId, KernelModFile file, IModInfo[] owner, IConfigurable config, boolean shared) {
-		this.modId = modId;
-		this.file = file;
-		this.file.setModFileInfo(this);
-		this.owner = owner;
-		this.config = config;
-		this.shared = shared;
+	/** Never run: every instance is allocated without a constructor ({@link #create}), see {@link KernelModInfo}. */
+	private KernelModFileInfo() {
+		super(null, null, null);
+		throw new AssertionError("allocated, never constructed");
 	}
 
+	private static KernelModFileInfo create(String modId, KernelModFile file, IModInfo[] owner, IConfigurable config,
+			boolean shared) {
+		KernelModFileInfo self = KernelContainers.allocateDescriptor(KernelModFileInfo.class);
+		self.modId = modId;
+		self.file = file;
+		self.owner = owner;
+		self.config = config;
+		self.shared = shared;
+		self.license = self.<Object>getConfigElement("license").orElse(null) instanceof String declared ? declared : "";
+		self.issueURL = FmlDeclaredValues.url(self.getConfigElement("issueTrackerURL").orElse(null)).orElse(null);
+		file.setModFileInfo(self);
+		return self;
+	}
+
+	/** FML's {@code ModFile}, as {@code ModFileInfo} declares it: a mod casting down to it gets one. */
 	@Override
-	public IModFile getFile() {
+	public ModFile getFile() {
 		return file;
 	}
 
@@ -99,13 +121,52 @@ public final class KernelModFileInfo implements IModFileInfo {
 	@Override
 	public List<IModInfo> getMods() {
 		if (shared) return file.mods();
-		return owner[0] != null ? List.of(owner[0]) : List.of();
+		IModInfo own = file.published(owner);
+		return own != null ? List.of(own) : List.of();
 	}
 
-	/** The empty string, as before — {@code ModListScreen.updateCache} reads it straight into the info pane. */
+	/** Hands {@code info} to the slot this file info lists it from ({@link KernelModFile#publish}). */
+	void publish(IModInfo[] slot, IModInfo info) {
+		file.publish(slot, info);
+	}
+
+	/**
+	 * The file's {@code license}, or {@code ""} when it declares none (or with {@code -Dforbric.fileConfigElements=off}):
+	 * {@code ModListScreen.updateCache} reads it straight into the info pane, so it is never null.
+	 */
 	@Override
 	public String getLicense() {
-		return "";
+		return license;
+	}
+
+	/**
+	 * The file's {@code issueTrackerURL}, or null, as {@code ModFileInfo}'s constructor parses it. It was unreachable
+	 * while this class was only an {@code IModFileInfo}: architectury, CatoAPI and Puzzles Lib read it behind
+	 * {@code instanceof ModFileInfo}, and took the other branch for every kernel mod.
+	 */
+	@Override
+	public URL getIssueURL() {
+		return issueURL;
+	}
+
+	/** As {@code ModFileInfo}'s: the checksum of the file's contents, when it has any. */
+	@Override
+	public Optional<String> getCodeSigningFingerprint() {
+		return file.getContents() == null ? Optional.empty() : file.getContents().getChecksum();
+	}
+
+	/**
+	 * {@code ModFileInfo} is itself an {@code IConfigurable} over the file's top level, which is {@link #getConfig()}:
+	 * empty with {@code -Dforbric.fileConfigElements=off}.
+	 */
+	@Override
+	public <T> Optional<T> getConfigElement(String... key) {
+		return config == null ? Optional.empty() : config.getConfigElement(key);
+	}
+
+	@Override
+	public List<? extends IConfigurable> getConfigList(String... key) {
+		return config == null ? List.of() : config.getConfigList(key);
 	}
 
 	// --- answered the way the proxy's defaultReturn answered them -----------------------------------------

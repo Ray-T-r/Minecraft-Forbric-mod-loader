@@ -40,6 +40,7 @@ import net.forbric.api.Side;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
 import net.forbric.kernel.discovery.ModFileScanner;
 import net.forbric.kernel.metadata.forge.FmlConfigElements;
+import net.forbric.kernel.metadata.forge.FmlDeclaredValues;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
 
@@ -813,8 +814,9 @@ public final class PassiveSeeder {
 
 	/**
 	 * Fills a constructor-free {@code ModFileInfo}. Every field a reader can reach is set to a real value; the two
-	 * booleans and {@code issueURL} keep their allocation defaults (false / null), which is exactly "this file
-	 * declares no resource pack, no data pack and no issue tracker".
+	 * booleans keep their allocation defaults (false), which is exactly "this file declares no resource pack and no
+	 * data pack". {@code license} and {@code issueURL} are the file's {@code license} and {@code issueTrackerURL}, read
+	 * by NeoForge's rules ({@link FmlDeclaredValues}) out of the same top level {@code config} answers from.
 	 *
 	 * <p>{@code config} must not be null: {@code ModFileInfo.getConfigElement}/{@code getConfigList} delegate to it
 	 * straight through, and NeoForge's own {@code ModInfo} construction path reads it. It is a {@link Proxy}, which
@@ -829,9 +831,10 @@ public final class PassiveSeeder {
 		setInstanceField(fileInfoCls, "languageSpecs", fileInfo, List.of());
 		setInstanceField(fileInfoCls, "properties", fileInfo, Map.of());
 		setInstanceField(fileInfoCls, "usesServices", fileInfo, List.of());
-		// The kernel's mods.toml reader does not carry the license line; "" keeps the Mods screen's info pane a real
-		// String (it is written into it unguarded) instead of a null.
-		setInstanceField(fileInfoCls, "license", fileInfo, "");
+		// Never null: the Mods screen writes it into its info pane unguarded, so a file that declares none answers "".
+		Map<String, Object> declared = declaredFileElements(first);
+		setInstanceField(fileInfoCls, "license", fileInfo, FmlDeclaredValues.license(declared));
+		setInstanceField(fileInfoCls, "issueURL", fileInfo, FmlDeclaredValues.url(declared, "issueTrackerURL").orElse(null));
 		setInstanceField(fileInfoCls, "modFile", fileInfo,
 				buildModFile(gameLoader, fileInfo, jar, first.getId(), version(first), indexed));
 	}
@@ -1051,9 +1054,14 @@ public final class PassiveSeeder {
 		setInstanceField(modInfoCls, "displayName", modInfo,
 				mod.getDisplayName() == null || mod.getDisplayName().isBlank() ? id : mod.getDisplayName());
 		setInstanceField(modInfoCls, "description", modInfo, "");
-		setInstanceField(modInfoCls, "logoFile", modInfo, Optional.empty());
-		setInstanceField(modInfoCls, "updateJSONURL", modInfo, Optional.empty());
-		setInstanceField(modInfoCls, "modUrl", modInfo, Optional.empty());
+		// What the mod's manifest declares, by ModInfo's own keys and fallbacks, as KernelModInfo answers for the same
+		// mod: natively LoadingModList and ModList hand out one object, so the two must not disagree.
+		Map<String, Object> entry = configElementsEnabled() ? mod.getConfigElements() : Map.of();
+		Map<String, Object> file = declaredFileElements(mod);
+		setInstanceField(modInfoCls, "logoFile", modInfo, FmlDeclaredValues.logoFile(entry, file));
+		setInstanceField(modInfoCls, "logoBlur", modInfo, FmlDeclaredValues.logoBlur(entry, file));
+		setInstanceField(modInfoCls, "updateJSONURL", modInfo, FmlDeclaredValues.url(entry, "updateJSONURL"));
+		setInstanceField(modInfoCls, "modUrl", modInfo, FmlDeclaredValues.url(entry, "modUrl"));
 		// Dependencies stay empty on purpose: the kernel's resolver has ALREADY decided what loads, and a populated
 		// list here would only invite NeoForge-side re-checking of a decision that is not its to make.
 		setInstanceField(modInfoCls, "dependencies", modInfo, List.of());
@@ -1065,8 +1073,13 @@ public final class PassiveSeeder {
 		setInstanceField(modInfoCls, "config", modInfo, configElementsEnabled()
 				? configurableOver(gameLoader, Ecosystem.NEOFORGE, mod.getConfigElements())
 				: emptyConfigurable(gameLoader, Ecosystem.NEOFORGE));
-		// logoBlur stays at its allocation default (false).
 		return modInfo;
+	}
+
+	/** The top level {@link #fileConfigurable} answers from for {@code mod}'s file, or nothing where it answers nothing. */
+	private static Map<String, Object> declaredFileElements(DiscoveredMod mod) {
+		return FmlConfigElements.enabled() && mod != null && mod.getEcosystem().isForgeFamily()
+				? mod.getFileConfigElements() : Map.of();
 	}
 
 	/** The mod's declared version, or the conventional unknown-version placeholder when it declared none. */

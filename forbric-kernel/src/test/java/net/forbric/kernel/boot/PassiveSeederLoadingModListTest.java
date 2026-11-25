@@ -119,6 +119,47 @@ class PassiveSeederLoadingModListTest {
 		assertEquals("kerneltestmod", fileInfo.toString(), "ModFileInfo.toString() is modFile.getId()");
 	}
 
+	/**
+	 * The seeded {@code ModInfo} and {@code ModFileInfo} answer their typed accessors from the mod's own manifest, by
+	 * the keys and fallbacks of NeoForge's constructors: they are NeoForge's own getters over the fields filled here, and
+	 * those fields were filled with "declares nothing" whatever the manifest said. Natively {@code LoadingModList} and
+	 * {@code ModList} hand out one object per mod, so the seeded one must say what {@code KernelModInfo} says.
+	 */
+	@Test
+	void theSeededDescriptorAnswersWhatTheModsManifestDeclares() throws Exception {
+		ClassLoader game = neoForgeLoader();
+		Path mods = Files.createDirectories(tmp.resolve("mods"));
+		try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(mods.resolve("declaringmod.jar")))) {
+			put(zip, "META-INF/neoforge.mods.toml", "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n"
+					+ "logoFile=\"logo.png\"\nissueTrackerURL=\"https://mod.test/issues\"\n"
+					+ "[[mods]]\nmodId=\"declaringmod\"\nversion=\"2.0.0\"\nlogoBlur=false\n"
+					+ "modUrl=\"https://mod.test/home\"\nupdateJSONURL=\"https://mod.test/updates.json\"\n");
+		}
+		writeModJar(mods.resolve("plainmod.jar"), "plainmod", "1.0.0", "Plain Mod", false);
+
+		FakeFmlLoader loader = new FakeFmlLoader();
+		PassiveSeeder.seedNeoForgeLoadingModList(game, FakeFmlLoader.class, loader, mods);
+		Object list = seededList(loader);
+
+		Object file = call(list, "getModFileById", String.class, "declaringmod");
+		Object mod = ((List<?>) call(file, "getMods")).get(0);
+		assertEquals(java.util.Optional.of("logo.png"), call(mod, "getLogoFile"), "the file-level logoFile");
+		assertEquals(false, call(mod, "getLogoBlur"));
+		assertEquals("https://mod.test/home", String.valueOf(((java.util.Optional<?>) call(mod, "getModURL")).orElse(null)));
+		assertEquals("https://mod.test/updates.json",
+				String.valueOf(((java.util.Optional<?>) call(mod, "getUpdateURL")).orElse(null)));
+		assertEquals("MIT", call(file, "getLicense"));
+		assertEquals("https://mod.test/issues", String.valueOf(call(file, "getIssueURL")));
+
+		Object plainFile = call(list, "getModFileById", String.class, "plainmod");
+		Object plain = ((List<?>) call(plainFile, "getMods")).get(0);
+		assertEquals(java.util.Optional.empty(), call(plain, "getLogoFile"));
+		assertEquals(true, call(plain, "getLogoBlur"), "NeoForge's default when nothing declares it");
+		assertEquals(java.util.Optional.empty(), call(plain, "getModURL"));
+		assertEquals("Apache-2.0", call(plainFile, "getLicense"));
+		assertNull(call(plainFile, "getIssueURL"), "no issueTrackerURL, no issue URL");
+	}
+
 	@Test void versionArgumentsAreReadByTheNativeNeoForgeParser() throws Exception {
 		ClassLoader game = neoForgeLoader();
 		Class<?> parser = Class.forName("net.neoforged.fml.loading.ProgramArgs", true, game);

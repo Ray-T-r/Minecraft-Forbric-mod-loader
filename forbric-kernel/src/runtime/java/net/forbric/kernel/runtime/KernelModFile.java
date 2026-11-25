@@ -17,17 +17,26 @@
 package net.forbric.kernel.runtime;
 
 import java.io.InputStream;
+import java.lang.module.ModuleDescriptor;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.jar.Attributes;
+import java.util.jar.Manifest;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+
+import org.apache.maven.artifact.versioning.ArtifactVersion;
+import org.apache.maven.artifact.versioning.DefaultArtifactVersion;
 
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
 import net.forbric.kernel.discovery.ModFileScanner;
@@ -36,8 +45,12 @@ import net.forbric.kernel.metadata.forge.ModsTomlParser;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
 import net.neoforged.fml.jarcontents.JarContents;
+import net.neoforged.fml.jarmoduleinfo.JarModuleInfo;
+import net.neoforged.fml.loading.moddiscovery.ModFile;
+import net.neoforged.fml.loading.moddiscovery.ModFileParser;
 import net.neoforged.neoforgespi.language.IModInfo;
 import net.neoforged.neoforgespi.language.IModFileInfo;
+import net.neoforged.neoforgespi.language.IModLanguageLoader;
 import net.neoforged.neoforgespi.language.ModFileScanData;
 import net.neoforged.neoforgespi.locating.IModFile;
 import net.neoforged.neoforgespi.locating.ModFileDiscoveryAttributes;
@@ -88,8 +101,15 @@ import net.neoforged.neoforgespi.locating.ModFileDiscoveryAttributes;
  * default was flipped on NeoForge's own base after an on/off A/B on gate-m21 and gate-m9 (the client-merged-pack boot),
  * and a server boot of a jar that declares two {@code [[mods]]} entries (wthit + waila) was measured both ways after
  * it: 3 index entries for its three jars by default, 5 with the switch off (stage4-c5-g-a.md).
+ *
+ * <h2>FML's own {@code ModFile}</h2>
+ *
+ * <p>Allocated without {@code ModFile}'s constructor, which runs FML's discovery, for the reason {@link KernelModInfo}
+ * gives; every public method {@code ModFile} declares is answered here, the ones no SPI interface names included, which
+ * a mod could not reach before and now can: {@link #getDiscoveryAttributes()} (Better ModList reads its
+ * {@code parent()}), {@link #getJarVersion()}, {@link #getModuleDescriptor()}, {@link #startScan}.
  */
-public final class KernelModFile implements IModFile {
+public final class KernelModFile extends ModFile {
 	/**
 	 * Every shared jar's file, by the real path {@code ModFileScanner} keys its shared index on, so a symlink or
 	 * {@code /tmp} for {@code /private/tmp} cannot make one jar two files. Empty with {@code -Dforbric.modFilePerJar=off},
@@ -121,23 +141,29 @@ public final class KernelModFile implements IModFile {
 	 * only caller, and it has already checked the switch and that the declaration is NeoForge's.
 	 */
 	static KernelModFile sharedFor(String modId, Path jar) {
-		return BY_JAR.computeIfAbsent(ModFileScanner.cacheKey(jar), key -> new KernelModFile(modId, jar, true));
+		return BY_JAR.computeIfAbsent(ModFileScanner.cacheKey(jar), key -> create(modId, jar, true));
 	}
 
-	private final String modId;
-	private final Path path;
-	private final JarContents contents;
-	private final Path jar;
+	private String modId;
+	private Path path;
+	private JarContents contents;
+	private Path jar;
 
 	/** Whether this is a jar's one shared file ({@link #sharedFor}) rather than one mod's own. */
-	private final boolean shared;
+	private boolean shared;
 
 	/**
 	 * A shared file's mods, by id, as one-slot holders: each {@link KernelModInfo} hands its slot over before filling
-	 * it in (it and its file info refer to each other), so an empty slot is a mod still inside its constructor and is
-	 * skipped. In join order; {@link #mods} sorts by the manifest.
+	 * it in (it and its file info refer to each other), so an empty slot is a mod still being built and is skipped. In
+	 * join order; {@link #mods} sorts by the manifest.
 	 */
-	private final Map<String, IModInfo[]> members = new LinkedHashMap<>();
+	private Map<String, IModInfo[]> members;
+
+	/** What FML's locators would have recorded; {@code DEFAULT} (no parent, no reader) unless a caller sets one. */
+	private volatile ModFileDiscoveryAttributes discoveryAttributes;
+
+	/** Memoised {@link #getModuleDescriptor()}; built only when asked. */
+	private ModuleDescriptor moduleDescriptor;
 
 	/** The {@code [[mods]]} ids of the jar's {@code neoforge.mods.toml}, in file order; read once, when first asked. */
 	private List<String> declaredOrder;
@@ -159,18 +185,28 @@ public final class KernelModFile implements IModFile {
 	 *            Pack, after which {@code PackRepository.discoverAvailable} died on "Cannot invoke
 	 *            Pack.streamSelfAndChildren() because pack is null" and the world would not load.
 	 */
-	public KernelModFile(String modId, Path jar) {
-		this(modId, jar, false);
+	public static KernelModFile of(String modId, Path jar) {
+		return create(modId, jar, false);
 	}
 
-	private KernelModFile(String modId, Path jar, boolean shared) {
-		this.modId = modId;
-		this.jar = jar;
-		this.shared = shared;
-		this.path = jar != null ? jar : Path.of("forbric-kernel", modId + ".jar");
+	/** Never run: every instance is allocated without a constructor ({@link #create}), see {@link KernelModInfo}. */
+	private KernelModFile() {
+		super(null, (net.neoforged.neoforgespi.locating.ModFileInfoParser) null, null);
+		throw new AssertionError("allocated, never constructed");
+	}
+
+	private static KernelModFile create(String modId, Path jar, boolean shared) {
+		KernelModFile self = KernelContainers.allocateDescriptor(KernelModFile.class);
+		self.modId = modId;
+		self.jar = jar;
+		self.shared = shared;
+		self.members = new LinkedHashMap<>();
+		self.discoveryAttributes = ModFileDiscoveryAttributes.DEFAULT;
+		self.path = jar != null ? jar : Path.of("forbric-kernel", modId + ".jar");
 		// Native visitors enumerate every published identity, including cross-ecosystem aliases. An alias
 		// contributes no resources, but is still a valid file-shaped entry; null aborts the entire traversal.
-		this.contents = jar == null ? JarContents.empty(this.path) : contentsOf(jar);
+		self.contents = jar == null ? JarContents.empty(self.path) : contentsOf(jar);
+		return self;
 	}
 
 	private static JarContents contentsOf(Path jar) {
@@ -276,6 +312,20 @@ public final class KernelModFile implements IModFile {
 	}
 
 	/**
+	 * Fills a mod's slot under this file's lock, the one {@link #mods} and {@link #published} read under. A kernel
+	 * descriptor's fields are not {@code final} (it is allocated without a constructor and filled afterwards), so this
+	 * lock is what lets another thread that walks up to the mod from its file see the mod whole.
+	 */
+	synchronized void publish(IModInfo[] slot, IModInfo info) {
+		slot[0] = info;
+	}
+
+	/** {@code slot}'s mod once {@link #publish} has filled it, else null. */
+	synchronized IModInfo published(IModInfo[] slot) {
+		return slot[0];
+	}
+
+	/**
 	 * A shared file's mods, as {@code ModFileInfo.getMods()} lists them: in the order of the jar's {@code [[mods]]}
 	 * entries, then any the manifest does not name (a {@code @Mod} class with no entry of its own, which the kernel
 	 * still gives a container) in the order they joined.
@@ -335,10 +385,91 @@ public final class KernelModFile implements IModFile {
 		return null;
 	}
 
-	/** Null, as before. The kernel does not discover mod files the way FML's locators do. */
+	/**
+	 * {@code ModFileDiscoveryAttributes.DEFAULT} — no parent, reader or locator — which is what a file FML's locators
+	 * found directly carries, and never null natively. It was null "as the kernel does not discover files the way FML
+	 * does", and Better ModList, which reads {@code getDiscoveryAttributes().parent()} to badge a jar-in-jar library,
+	 * would have dereferenced it. A mod nested in another jar answers DEFAULT too: no parent is recorded for it.
+	 */
 	@Override
 	public ModFileDiscoveryAttributes getDiscoveryAttributes() {
-		return null;
+		return discoveryAttributes;
+	}
+
+	/** As FML's: whoever sets the attributes is answered with them. */
+	@Override
+	public void setDiscoveryAttributes(ModFileDiscoveryAttributes attributes) {
+		this.discoveryAttributes = attributes;
+	}
+
+	// --- the rest of ModFile's own surface, which no SPI interface names ------------------------------------
+
+	/** Empty: the kernel constructs {@code @Mod} classes itself and asks no FML language loader to. */
+	@Override
+	public List<IModLanguageLoader> getLoaders() {
+		return List.of();
+	}
+
+	/** Nothing to identify: see {@link #getLoaders()}. */
+	@Override
+	public void identifyLanguage() {
+	}
+
+	/** Empty: the kernel applies a mod's access transformers itself, from discovery, before FML could. */
+	@Override
+	public List<String> getAccessTransformers() {
+		return List.of();
+	}
+
+	/** Empty: the kernel starts a mod's Mixin configs itself, from discovery. */
+	@Override
+	public List<ModFileParser.MixinConfig> getMixinConfigs() {
+		return List.of();
+	}
+
+	/** Already answered: {@link #getScanResult()} is built on demand, so the scan "completes" when it is read. */
+	@Override
+	public CompletionStage<ModFileScanData> startScan(Executor executor) {
+		return CompletableFuture.completedFuture(getScanResult());
+	}
+
+	/** Ignored: the file properties a mod reads are its file info's ({@link KernelModFileInfo#getFileProperties()}). */
+	@Override
+	public void setFileProperties(Map<String, Object> fileProperties) {
+	}
+
+	/** As FML's: the jar manifest's {@code Implementation-Version}, else {@code 0.0NONE}. */
+	@Override
+	public ArtifactVersion getJarVersion() {
+		Manifest manifest = contents == null ? null : contents.getManifest();
+		String version = manifest == null ? null : manifest.getMainAttributes().getValue(Attributes.Name.IMPLEMENTATION_VERSION);
+		return new DefaultArtifactVersion(version == null ? "0.0NONE" : version);
+	}
+
+	/**
+	 * As FML's, built when first asked: {@code JarModuleInfo.from(contents).createDescriptor(contents)}. Null for a
+	 * presence alias, which has no jar to describe, and — said once, at WARN — for a jar FML could not describe.
+	 */
+	@Override
+	public synchronized ModuleDescriptor getModuleDescriptor() {
+		if (moduleDescriptor == null && jar != null && contents != null) {
+			try {
+				moduleDescriptor = JarModuleInfo.from(contents).createDescriptor(contents);
+			} catch (RuntimeException undescribable) {
+				Caught.warn(undescribable, "[Forbric/Container] no module descriptor for %s — a mod asking its ModFile "
+						+ "for one gets null", getFileName());
+			}
+		}
+		return moduleDescriptor;
+	}
+
+	/**
+	 * Nothing: FML closes a file it discovered when it gives up on it, and the kernel never does — a mod's resources are
+	 * read through these contents for the whole run ({@code KernelModFile}'s note on Tectonic), so a mod closing another
+	 * mod's file must not take them away.
+	 */
+	@Override
+	public void close() {
 	}
 
 	@Override

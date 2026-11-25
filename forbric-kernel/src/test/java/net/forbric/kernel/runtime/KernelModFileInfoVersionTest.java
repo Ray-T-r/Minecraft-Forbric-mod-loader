@@ -18,6 +18,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 import net.forbric.api.ModPresence;
+import net.forbric.kernel.LoggingStandIns;
 import net.forbric.kernel.TestFixtures;
 import net.forbric.kernel.TestFixtures.Fixture;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
@@ -138,7 +139,7 @@ class KernelModFileInfoVersionTest {
     private Object info(ClassLoader runtime, Path jar) throws Exception {
         ModPresence.publishForgeFamily(new ForbricModDiscoverer().discoverJar(jar));
         return Class.forName("net.forbric.kernel.runtime.KernelModInfo", true, runtime)
-                .getConstructor(String.class, Path.class).newInstance("versionprobe", jar);
+                .getMethod("of", String.class, Path.class).invoke(null, "versionprobe", jar);
     }
 
     @Test void presenceAliasesHaveAnEmptyNativeResourceViewAndRealFilesKeepTheirResources() throws Exception {
@@ -148,7 +149,7 @@ class KernelModFileInfoVersionTest {
             Class<?> contentsType = runtime.loadClass("net.neoforged.fml.jarcontents.JarContents");
             Class<?> visitorType = runtime.loadClass("net.neoforged.fml.jarcontents.JarResourceVisitor");
             for (Path source : new Path[] {null, jar}) {
-                Object file = fileType.getConstructor(String.class, Path.class).newInstance("resourceprobe", source);
+                Object file = fileType.getMethod("of", String.class, Path.class).invoke(null, "resourceprobe", source);
                 Object contents = fileType.getMethod("getContents").invoke(file);
                 assertNotNull(contents, "a native all-mod resource visitor must not dereference null for an alias");
                 java.util.List<String> names = new java.util.ArrayList<>();
@@ -215,6 +216,6 @@ class KernelModFileInfoVersionTest {
         TestFixtures.requireFile(Fixture.STAGED, carrier, "staged carrier absent");
         TestFixtures.require(Fixture.GAME_SIDE, Files.isDirectory(compiled), "staged runtime classes absent");
         return new URLClassLoader(new URL[] {compiled.toUri().toURL(), carrier.toUri().toURL()},
-                KernelModFileInfoVersionTest.class.getClassLoader());
+                LoggingStandIns.over(KernelModFileInfoVersionTest.class.getClassLoader()));
     }
 }

@@ -22,6 +22,7 @@ import java.util.zip.ZipOutputStream;
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
 import net.forbric.api.ModPresence;
+import net.forbric.kernel.LoggingStandIns;
 import net.forbric.kernel.TestFixtures;
 import net.forbric.kernel.TestFixtures.Fixture;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
@@ -183,7 +184,7 @@ class KernelModFilePerJarTest {
 
 	private static Object fabric(ClassLoader runtime, String modId, Path jar, DiscoveredMod declared) throws Exception {
 		return Class.forName("net.forbric.kernel.runtime.KernelModInfo", true, runtime)
-				.getConstructor(String.class, Path.class, DiscoveredMod.class).newInstance(modId, jar, declared);
+				.getMethod("of", String.class, Path.class, DiscoveredMod.class).invoke(null, modId, jar, declared);
 	}
 
 	/** {@code KernelModInfo.neoForge}, package-private and in another loader, so reached by reflection. */
@@ -285,6 +286,6 @@ class KernelModFilePerJarTest {
 		TestFixtures.requireFile(Fixture.STAGED, carrier, "staged carrier absent");
 		TestFixtures.require(Fixture.GAME_SIDE, Files.isDirectory(compiled), "staged runtime classes absent");
 		return new URLClassLoader(new URL[] {compiled.toUri().toURL(), carrier.toUri().toURL()},
-				KernelModFilePerJarTest.class.getClassLoader());
+				LoggingStandIns.over(KernelModFilePerJarTest.class.getClassLoader()));
 	}
 }
