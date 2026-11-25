@@ -145,6 +145,12 @@ final class NativeCallChanges {
     private static final class Evidence {
         final MethodNode method; final Frame<SourceValue>[] frames; final Set<AbstractInsnNode> parameters;
         final Map<AbstractInsnNode, Expr> cache = new IdentityHashMap<>(); final Set<AbstractInsnNode> visiting = Collections.newSetFromMap(new IdentityHashMap<>());
+        /**
+         * Counted values whose bound is being read, by their producers. A bound may itself be counted against the value
+         * it bounds (an upper bound raised once before the loop, two indices closing on each other): met again while its
+         * own bound is read, a value has no expression through itself.
+         */
+        final Set<Set<AbstractInsnNode>> counting = new HashSet<>();
         boolean opaqueJoins;
         Evidence(MethodNode method, Frame<SourceValue>[] frames, Set<AbstractInsnNode> parameters) { this.method = method; this.frames = frames; this.parameters = parameters; }
         Expr value(SourceValue value) {
@@ -155,21 +161,25 @@ final class NativeCallChanges {
             if (increments.size() != 1 || value.insns.size() != 2) return opaqueJoins ? join(value) : null;
             IincInsnNode step = increments.getFirst(); AbstractInsnNode initial = value.insns.stream().filter(i -> i != step).findFirst().orElse(null);
             Expr beginning = initial == null ? null : producer(initial); if (beginning == null) return null;
-            for (AbstractInsnNode instruction : method.instructions) if (instruction instanceof JumpInsnNode branch
-                    && branch.getOpcode() >= Opcodes.IF_ICMPEQ && branch.getOpcode() <= Opcodes.IF_ICMPLE) {
-                Frame<SourceValue> frame = frames[method.instructions.indexOf(branch)]; if (frame == null || frame.getStackSize() < 2) continue;
-                SourceValue left = frame.getStack(frame.getStackSize() - 2), right = frame.getStack(frame.getStackSize() - 1);
-                SourceValue bound = left.insns.equals(value.insns) ? right : right.insns.equals(value.insns) ? left : null;
-                if (bound == null || bound.insns.contains(step)) continue;
-                boolean backedge = false;
-                for (AbstractInsnNode later = step.getNext(); later != null; later = later.getNext()) {
-                    if (later instanceof JumpInsnNode jump && jump.getOpcode() == Opcodes.GOTO
-                            && method.instructions.indexOf(jump.label) <= method.instructions.indexOf(branch)) { backedge = true; break; }
-                    if (later.getOpcode() >= Opcodes.IRETURN && later.getOpcode() <= Opcodes.RETURN) break;
+            // By content: the same producers reach each frame as a different SourceValue.
+            if (!counting.add(value.insns)) return null;
+            try {
+                for (AbstractInsnNode instruction : method.instructions) if (instruction instanceof JumpInsnNode branch
+                        && branch.getOpcode() >= Opcodes.IF_ICMPEQ && branch.getOpcode() <= Opcodes.IF_ICMPLE) {
+                    Frame<SourceValue> frame = frames[method.instructions.indexOf(branch)]; if (frame == null || frame.getStackSize() < 2) continue;
+                    SourceValue left = frame.getStack(frame.getStackSize() - 2), right = frame.getStack(frame.getStackSize() - 1);
+                    SourceValue bound = left.insns.equals(value.insns) ? right : right.insns.equals(value.insns) ? left : null;
+                    if (bound == null || bound.insns.contains(step)) continue;
+                    boolean backedge = false;
+                    for (AbstractInsnNode later = step.getNext(); later != null; later = later.getNext()) {
+                        if (later instanceof JumpInsnNode jump && jump.getOpcode() == Opcodes.GOTO
+                                && method.instructions.indexOf(jump.label) <= method.instructions.indexOf(branch)) { backedge = true; break; }
+                        if (later.getOpcode() >= Opcodes.IRETURN && later.getOpcode() <= Opcodes.RETURN) break;
+                    }
+                    Expr limit = backedge ? value(bound) : null;
+                    if (limit != null) return new Expr("iteration", step.incr + ":" + branch.getOpcode() + ":" + left.insns.equals(value.insns), List.of(beginning, limit));
                 }
-                Expr limit = backedge ? value(bound) : null;
-                if (limit != null) return new Expr("iteration", step.incr + ":" + branch.getOpcode() + ":" + left.insns.equals(value.insns), List.of(beginning, limit));
-            }
+            } finally { counting.remove(value.insns); }
             return opaqueJoins ? join(value) : null;
         }
         /** The token of a value several instructions produce: their positions in the method, in order. */
