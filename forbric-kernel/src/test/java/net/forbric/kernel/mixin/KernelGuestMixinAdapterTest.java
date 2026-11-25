@@ -376,6 +376,39 @@ class KernelGuestMixinAdapterTest {
 		}
 	}
 
+	/**
+	 * An addon of the OTHER of two independent mods sharing an id (Create: Adapted's addon beside Create Fly): its
+	 * target is not a platform class of the mod that loaded, it is part of a mod that is not running at all. The row
+	 * says so instead of offering "install the other build", which for a different mod means nothing.
+	 */
+	@Test
+	void aMixinWrittenForTheOtherOfTwoIndependentModsSharingAnIdSaysSo() {
+		List<ModCatalog.Entry> previous = ModCatalog.everything();
+		try {
+			net.forbric.kernel.boot.ArbitratedAwayClasses.reset();
+			MixinConfigOwners.publish(List.of(new MixinConfigOwners.Owned("addon.mixins.json", "portxaddon", Ecosystem.NEOFORGE)));
+			ModCatalog.publish(List.of(new ModCatalog.Entry(Ecosystem.NEOFORGE, "portxaddon", "Addon", "1", "", List.of(), "a.jar", "", "")));
+			String gone = "com/adaptedport/portx/AllBlocks";
+			net.forbric.kernel.boot.ArbitratedAwayClasses.record(List.of(gone.replace('/', '.')),
+					new net.forbric.kernel.boot.ArbitratedAwayClasses.Loss("portx", Ecosystem.NEOFORGE, Ecosystem.FABRIC,
+							"portx-neoforge.jar", net.forbric.kernel.boot.ArbitratedAwayClasses.Kind.INDEPENDENT));
+			Map<String, byte[]> classes = new HashMap<>();
+			classes.put(PKG + "/AllBlocksMixin.class", danglingMixin("AllBlocksMixin", gone));
+
+			assertTrue(KernelGuestMixinAdapter.unfitMixins("addon.mixins.json",
+					config(PKG.replace('/', '.'), "AllBlocksMixin"), resolver(classes)).isEmpty());
+			assertEquals(1, ModCatalog.failures().size());
+			String detail = ModCatalog.failures().get(0).statusDetail();
+			assertTrue(detail.contains("a different mod that uses the id portx"), detail);
+			assertTrue(detail.contains("portx-neoforge.jar"), detail);
+			assertFalse(detail.contains(" build "), "two independent mods are not two builds of one: " + detail);
+		} finally {
+			net.forbric.kernel.boot.ArbitratedAwayClasses.reset();
+			MixinConfigOwners.reset();
+			ModCatalog.publish(previous);
+		}
+	}
+
 	/** A target that is merely absent — no arbitration removed it — is an ordinary compat mixin and stays quiet. */
 	@Test
 	void aMixinForAModThatIsSimplyNotInstalledIsNotReported() {

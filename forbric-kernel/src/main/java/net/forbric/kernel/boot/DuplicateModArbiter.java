@@ -111,11 +111,20 @@ public final class DuplicateModArbiter {
 	 * physical candidate, but only the other ecosystem's build of a mod that did load may lend it a class. A
 	 * losing JarJar version would mix two builds of one library, a side-excluded jar would make client-only
 	 * code loadable on a server, and a losing root's nested tree was never meant to run (PLAN.md:63).
+	 *
+	 * <p>{@code independent} maps each unselected jar that claims a loaded mod's id but shares none of its classes to
+	 * the selected jar it shares nothing with: two different mods under one id (two independent ports), not two builds
+	 * of one mod. Never a rescue jar; see {@link #independentImplementations}.
 	 */
-	public record Decision(Set<Path> suppressedJars, Map<String, Path> ownerByModId, List<Alias> aliases, Set<Path> rescueJars) {
+	public record Decision(Set<Path> suppressedJars, Map<String, Path> ownerByModId, List<Alias> aliases, Set<Path> rescueJars,
+			Map<Path, Path> independent) {
 		/** The top-level-only passes, where every suppressed jar is exactly such another-ecosystem build. */
 		public Decision(Set<Path> suppressedJars, Map<String, Path> ownerByModId, List<Alias> aliases) {
 			this(suppressedJars, ownerByModId, aliases, suppressedJars);
+		}
+
+		public Decision(Set<Path> suppressedJars, Map<String, Path> ownerByModId, List<Alias> aliases, Set<Path> rescueJars) {
+			this(suppressedJars, ownerByModId, aliases, rescueJars, Map.of());
 		}
 
 		public boolean suppressed(Path jar) {
@@ -303,9 +312,14 @@ public final class DuplicateModArbiter {
 			decision = decisionFromSelection(all, aliases, "whole-instance", result);
 			Set<Path> suppressed = new LinkedHashSet<>(decision.suppressedJars());
 			for (var node : inventory.nodes().values()) if (!result.selected().contains(node.path())) suppressed.add(node.path());
-			decision = new Decision(Set.copyOf(suppressed), decision.ownerByModId(), decision.aliases(), rescuable(inventory, result));
+			// One listing per jar for both class comparisons below.
+			Map<Path, Set<String>> read = new HashMap<>();
+			Map<Path, Path> independent = independentImplementations(inventory, result, read);
+			decision = new Decision(Set.copyOf(suppressed), decision.ownerByModId(), decision.aliases(),
+					rescuable(inventory, result, independent.keySet()), Map.copyOf(independent));
+			reportIndependent(inventory, independent);
 			// Each physical candidate owns only its own classes. Do not count losing nested classes as a root's.
-			for (String line : divergenceReport(all, decision)) ForbricLog.info("%s", line);
+			for (String line : divergenceReport(all, decision, read)) ForbricLog.info("%s", line);
 		}
 		decision = withDisabled(decision, disabled);
 		writeOverrideTemplate(rundir, decision);
@@ -327,32 +341,180 @@ public final class DuplicateModArbiter {
 		if (disabled.isEmpty()) return decision;
 		Set<Path> suppressed = new LinkedHashSet<>(decision.suppressedJars());
 		suppressed.addAll(disabled);
-		return new Decision(Set.copyOf(suppressed), decision.ownerByModId(), decision.aliases(), decision.rescueJars());
+		return new Decision(Set.copyOf(suppressed), decision.ownerByModId(), decision.aliases(), decision.rescueJars(),
+				decision.independent());
 	}
 
 	/**
 	 * Unselected candidates that are another ecosystem's build of a mod that did load: every id they claim is
 	 * owned by a selected build of a different ecosystem, and they were themselves reachable (a root, or a child
 	 * of a selected parent). Side-excluded jars, same-ecosystem version losers, anonymous libraries and anything
-	 * inside a losing root are left out.
+	 * inside a losing root are left out, and so is a jar in {@code independent}: a different mod that only shares
+	 * the id has no platform half to lend, only an implementation nobody set up.
 	 */
-	static Set<Path> rescuable(NestedCandidateInventory inventory, JointCandidateSelector.Result result) {
+	static Set<Path> rescuable(NestedCandidateInventory inventory, JointCandidateSelector.Result result, Set<Path> independent) {
+		Set<Path> rescue = new LinkedHashSet<>(otherBuilds(inventory, result).keySet());
+		rescue.removeAll(independent);
+		return Set.copyOf(rescue);
+	}
+
+	/** The rescue candidates before the class comparison, each with the selected nodes that own its ids. */
+	private static Map<Path, Set<Path>> otherBuilds(NestedCandidateInventory inventory, JointCandidateSelector.Result result) {
 		Map<String, Set<Ecosystem>> winners = new HashMap<>();
+		Map<String, Set<Path>> owners = new HashMap<>();
 		for (var node : inventory.nodes().values()) {
 			if (!result.selected().contains(node.path()) || node.claim() == null) continue;
-			for (String id : node.claim().modIds()) winners.computeIfAbsent(JointCandidateSelector.key(id), k -> new HashSet<>()).add(node.claim().ecosystem());
+			for (String id : node.claim().modIds()) {
+				winners.computeIfAbsent(JointCandidateSelector.key(id), k -> new HashSet<>()).add(node.claim().ecosystem());
+				owners.computeIfAbsent(JointCandidateSelector.key(id), k -> new LinkedHashSet<>()).add(node.path());
+			}
 		}
-		Set<Path> rescue = new LinkedHashSet<>();
+		Map<Path, Set<Path>> builds = new LinkedHashMap<>();
 		for (var node : inventory.nodes().values()) {
 			if (result.selected().contains(node.path()) || node.excluded() || node.claim() == null || node.claim().modIds().isEmpty()) continue;
 			boolean reachable = node.root() || inventory.edges().stream().anyMatch(e -> e.child().equals(node.path()) && result.selected().contains(e.parent()));
 			boolean otherBuild = node.claim().modIds().stream().allMatch(id -> {
-				Set<Ecosystem> owners = winners.get(JointCandidateSelector.key(id));
-				return owners != null && !owners.contains(node.claim().ecosystem());
+				Set<Ecosystem> families = winners.get(JointCandidateSelector.key(id));
+				return families != null && !families.contains(node.claim().ecosystem());
 			});
-			if (reachable && otherBuild) rescue.add(node.path());
+			if (!reachable || !otherBuild) continue;
+			Set<Path> selected = new LinkedHashSet<>();
+			for (String id : node.claim().modIds()) selected.addAll(owners.get(JointCandidateSelector.key(id)));
+			builds.put(node.path(), selected);
 		}
-		return Set.copyOf(rescue);
+		return builds;
+	}
+
+	/**
+	 * Other-ecosystem candidates of a loaded mod's id that share NONE of its classes: two different mods under one id,
+	 * not two builds of one mod. Create Fly (Fabric, {@code com.zurrtum.create}, 4641 classes) and Create: Adapted
+	 * (NeoForge, {@code com.simibubi.create}) both declare {@code create} and share no class name.
+	 *
+	 * <p>Rescue and the presence alias were designed for the other shape: two builds of one multiloader mod are 98-100%
+	 * the same class names (Jade, lithostitched, ferritecore, YACL, sodium with its bundled half counted), and the loser
+	 * only adds a few platform-glue classes. Nothing checked that premise. For an independent port, rescue served its
+	 * whole implementation class by class, static initialisers included, to whatever linked against it.
+	 *
+	 * <p>Measured by class names only, and leaning to "one mod" wherever that is unclear, since that keeps today's
+	 * rescue. Each side is the jar's whole tree: its own classes (top level, anonymous bundled jars, bundled jars of the
+	 * same id) and its bundled LIBRARIES (bundled jars claiming another id); the winner's side is the selected jars that
+	 * own the id with their selected bundled jars. A name counts as shared when one side has it as its own and the other
+	 * has it at all: a build that inlines its common half matches the other build that bundles it as a separate mod.
+	 * So does a name in the same namespace (first two package segments) as the winner's own classes: thin platform
+	 * wrappers of one mod ({@code io.nebula.fabric} beside {@code io.nebula.neoforge}) may share no class, never an
+	 * author's namespace, while the two Create ports do not even share that ({@code com.zurrtum} vs {@code com.simibubi}).
+	 * Not counted: a name both sides only bundle as a library, and one the launch classpath or a loaded jar outside the
+	 * winner's tree also serves (a library both happen to carry). Independent means the loser has classes of its own,
+	 * the winner has classes, and nothing is shared: zero, the measured line that separates every real double build seen
+	 * so far from the one real independent pair. An empty or unreadable side proves nothing; the jar stays a rescue jar.
+	 * Two unrelated ports under one generic namespace ({@code io.github}) read as one mod and keep the old rescue.
+	 *
+	 * @return loser path → the first selected jar that owns one of its ids
+	 */
+	static Map<Path, Path> independentImplementations(NestedCandidateInventory inventory, JointCandidateSelector.Result result,
+			Map<Path, Set<String>> read) {
+		Map<Path, Path> independent = new LinkedHashMap<>();
+		for (var candidate : otherBuilds(inventory, result).entrySet()) {
+			var loser = inventory.nodes().get(candidate.getKey());
+			Set<String> keys = new HashSet<>();
+			for (String id : loser.claim().modIds()) keys.add(JointCandidateSelector.key(id));
+			Tree mine = Tree.of(inventory, Set.of(candidate.getKey()), keys, null, read);
+			Tree theirs = Tree.of(inventory, candidate.getValue(), keys, result.selected(), read);
+			if (mine.own().isEmpty() || theirs.own().isEmpty() && theirs.library().isEmpty()) continue;
+			Set<String> namespaces = new HashSet<>();
+			for (String name : theirs.own()) { String namespace = namespace(name); if (namespace != null) namespaces.add(namespace); }
+			boolean shared = false, own = false;
+			for (String name : mine.own()) {
+				boolean common = theirs.own().contains(name) || theirs.library().contains(name) || namespaces.contains(namespace(name));
+				// Once the loser is known to bring a class of its own, only the names both sides carry still matter.
+				if (!common && own) continue;
+				if (onTheLaunchClasspath(name) || servedOutside(name, theirs.nodes(), inventory, result, read)) continue;
+				if (common) { shared = true; break; }
+				own = true;
+			}
+			for (String name : mine.library()) {
+				if (shared || !theirs.own().contains(name)) continue;
+				if (!onTheLaunchClasspath(name) && !servedOutside(name, theirs.nodes(), inventory, result, read)) shared = true;
+			}
+			if (own && !shared) independent.put(candidate.getKey(), candidate.getValue().iterator().next());
+		}
+		return independent;
+	}
+
+	/**
+	 * The classes of a jar's tree, split by whose they are: {@code own} (the roots, anonymous bundled jars and bundled
+	 * jars claiming one of {@code keys}) and {@code library} (bundled jars claiming another id). {@code selected} null
+	 * walks every bundled jar; otherwise only selected ones. A jar that cannot be listed contributes nothing.
+	 */
+	private record Tree(Set<Path> nodes, Set<String> own, Set<String> library) {
+		static Tree of(NestedCandidateInventory inventory, Set<Path> roots, Set<String> keys, Set<Path> selected,
+				Map<Path, Set<String>> read) {
+			Set<Path> nodes = new LinkedHashSet<>(roots);
+			Set<String> own = new HashSet<>(), library = new HashSet<>();
+			for (Path root : roots) { Set<String> names = classEntries(root, read); if (names != null) own.addAll(names); }
+			java.util.ArrayDeque<Path> pending = new java.util.ArrayDeque<>(roots);
+			while (!pending.isEmpty()) {
+				Path parent = pending.removeFirst();
+				for (var edge : inventory.edges()) {
+					if (!edge.parent().equals(parent) || selected != null && !selected.contains(edge.child()) || !nodes.add(edge.child())) continue;
+					pending.add(edge.child());
+					var child = inventory.nodes().get(edge.child());
+					Set<String> names = classEntries(edge.child(), read);
+					if (names == null) continue;
+					boolean ownId = child == null || child.claim() == null || child.claim().modIds().isEmpty()
+							|| child.claim().modIds().stream().anyMatch(id -> keys.contains(JointCandidateSelector.key(id)));
+					(ownId ? own : library).addAll(names);
+				}
+			}
+			return new Tree(nodes, own, library);
+		}
+	}
+
+	/**
+	 * The first two segments of a dotted class name's package (the whole package when it has fewer), or null in the
+	 * default package: the namespace an author keeps one mod's builds in ({@code net.caffeinemc}, {@code com.simibubi}).
+	 */
+	private static String namespace(String dottedName) {
+		int last = dottedName.lastIndexOf('.');
+		if (last < 0) return null;
+		String pkg = dottedName.substring(0, last);
+		int first = pkg.indexOf('.');
+		int second = first < 0 ? -1 : pkg.indexOf('.', first + 1);
+		return second < 0 ? pkg : pkg.substring(0, second);
+	}
+
+	/** A loaded jar outside {@code tree} serves {@code name}: a library both sides carry, not a half they share. */
+	private static boolean servedOutside(String name, Set<Path> tree, NestedCandidateInventory inventory,
+			JointCandidateSelector.Result result, Map<Path, Set<String>> read) {
+		for (Path selected : result.selected()) {
+			if (tree.contains(selected) || !inventory.nodes().containsKey(selected)) continue;
+			Set<String> names = classEntries(selected, read);
+			if (names != null && names.contains(name)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Says, once per pair, that two different mods share an id: only one runs, nothing of the other is lent to the
+	 * mods that need it, and a mod written for the other one will not find its classes. A note on the id, which the
+	 * loaded mod also answers to: it marks nothing, since the mod that loaded is fine. A mixin written for the other
+	 * one is named on its own mod's row when it is woven (ArbitratedAwayClasses, kind INDEPENDENT).
+	 */
+	private static void reportIndependent(NestedCandidateInventory inventory, Map<Path, Path> independent) {
+		for (var pair : independent.entrySet()) {
+			var loser = inventory.nodes().get(pair.getKey());
+			var winner = inventory.nodes().get(pair.getValue());
+			if (loser == null || loser.claim() == null || winner == null || winner.claim() == null) continue;
+			String id = loser.claim().modIds().getFirst();
+			String detail = pair.getKey().getFileName() + " (" + loser.claim().ecosystem() + ") and " + pair.getValue().getFileName()
+					+ " (" + winner.claim().ecosystem() + ") share none of their classes: they are two different mods that both use the id "
+					+ id + ", not two builds of one mod. Only " + pair.getValue().getFileName() + " runs, and mods made for "
+					+ pair.getKey().getFileName() + " will not find its classes";
+			ForbricLog.info("[Forbric/DupeId] %s", detail);
+			net.forbric.api.CompatibilityFindings.record(new net.forbric.api.CompatibilityFinding("arbitration:independent:" + id, id,
+					"Two mods with one id", "arbitration:" + pair.getKey().getFileName(), net.forbric.api.CompatibilityFinding.Confidence.SUSPECTED,
+					false, detail, List.of("loaded=" + pair.getValue(), "not loaded=" + pair.getKey(), "shared classes=0")));
+		}
 	}
 
 	/** For discovery only: another mods directory or physical side must never borrow this plan. */
@@ -391,8 +553,12 @@ public final class DuplicateModArbiter {
 	 * mark is worse than none. Zip listings only, no bytecode. Silent for a pair whose class sets agree.
 	 */
 	static List<String> divergenceReport(List<Claim> claims, Decision decision) {
+		return divergenceReport(claims, decision, new HashMap<>());
+	}
+
+	/** As above, reusing the class listings {@code read} already holds. */
+	static List<String> divergenceReport(List<Claim> claims, Decision decision, Map<Path, Set<String>> read) {
 		List<String> lines = new ArrayList<>();
-		Map<Path, Set<String>> read = new HashMap<>();
 		Set<String> elsewhere = null;
 		for (Claim loser : claims) {
 			if (!decision.suppressed(loser.jar())) continue;
@@ -418,16 +584,19 @@ public final class DuplicateModArbiter {
 			if (elsewhere == null) elsewhere = classesStillLoaded(claims, decision, read);
 			List<String> gone = new ArrayList<>();
 			for (String name : only) if (!elsewhere.contains(name) && !onTheLaunchClasspath(name)) gone.add(name);
+			// Not the platform half of one mod: every class of a different mod that only shares the id.
+			boolean independent = decision.independent().containsKey(loser.jar().toAbsolutePath().normalize());
 			if (!gone.isEmpty()) {
 				ArbitratedAwayClasses.record(gone,
 						new ArbitratedAwayClasses.Loss(loser.modIds().get(0), loser.ecosystem(), winnerFamily,
-								String.valueOf(loser.jar().getFileName())));
+								String.valueOf(loser.jar().getFileName()),
+								independent ? ArbitratedAwayClasses.Kind.INDEPENDENT : ArbitratedAwayClasses.Kind.BUILD));
 			}
 			List<String> shown = only.subList(0, Math.min(8, only.size()));
-			lines.add("[Forbric/DupeId] " + loser.modIds().get(0) + ": the losing " + loser.ecosystem() + " build ("
-					+ loser.jar().getFileName() + ") carries " + only.size() + " class(es) the winning "
-					+ (winnerFamily == null ? "other" : winnerFamily.toString()) + " build does not: "
-					+ String.join(", ", shown) + (only.size() > shown.size() ? ", …" : ""));
+			lines.add("[Forbric/DupeId] " + loser.modIds().get(0) + ": the " + (independent ? "other " : "losing ") + loser.ecosystem()
+					+ (independent ? " mod" : " build") + " (" + loser.jar().getFileName() + ") carries " + only.size() + " class(es) the "
+					+ (independent ? "loaded " : "winning ") + (winnerFamily == null ? "other" : winnerFamily.toString())
+					+ (independent ? " mod" : " build") + " does not: " + String.join(", ", shown) + (only.size() > shown.size() ? ", …" : ""));
 		}
 		return lines;
 	}
@@ -682,7 +851,7 @@ public final class DuplicateModArbiter {
 		// because a nested contest happened to rebuild the decision.
 		Set<Path> rescue = new LinkedHashSet<>(suppressed);
 		for (Path jar : phase1.suppressedJars()) if (!phase1.rescueJars().contains(jar)) rescue.remove(jar);
-		return new Decision(Set.copyOf(suppressed), Map.copyOf(owners), List.copyOf(aliases), Set.copyOf(rescue));
+		return new Decision(Set.copyOf(suppressed), Map.copyOf(owners), List.copyOf(aliases), Set.copyOf(rescue), phase1.independent());
 	}
 
 	/** The pure half: decide from claims alone. Package-visible so tests can drive it without a filesystem. */
@@ -796,9 +965,15 @@ public final class DuplicateModArbiter {
 		// leaves unmet stays visible but cannot be confirmed (the same pack must not stop on a slower machine).
 		boolean bounded = result.status() == JointCandidateSelector.Status.SEARCH_LIMIT;
 		for (var rule : result.unsatisfied()) recordRule(byPath.get(rule.consumer()), rule, !bounded);
+		// Uses of a dependency's build for another ecosystem than the one installed: never a choice, reported per
+		// consumer and dependency below rather than one note per class.
+		List<JointCandidateSelector.Rule> missingBuilds = result.uncertain().stream()
+				.filter(rule -> CandidateContractScanner.MissingBuild.of(rule) != null).toList();
 		// A soft closure rule only says the scan could not follow a path that may not run; it steers nothing and
 		// names no member, so it stays in the count below instead of becoming one of hundreds of player notes.
-		for (var rule : result.uncertain()) if (rule.hard() || !rule.id().startsWith("entry-closure:")) recordRule(byPath.get(rule.consumer()), rule, false);
+		for (var rule : result.uncertain()) if (CandidateContractScanner.MissingBuild.of(rule) == null
+				&& (rule.hard() || !rule.id().startsWith("entry-closure:"))) recordRule(byPath.get(rule.consumer()), rule, false);
+		recordMissingBuilds(claims, byPath, missingBuilds);
 		// No installed combination meets these, so no choice made here caused them: reported, never a launch stop.
 		for (var rule : result.unavoidable()) recordRule(byPath.get(rule.consumer()), rule, false);
 		recordOverrides(result.refusedOverrides(), overrides, true);
@@ -810,6 +985,7 @@ public final class DuplicateModArbiter {
 			// already carry their own rows (recordRule / recordOverrides) and are listed here as evidence.
 			Set<String> involved = new LinkedHashSet<>();
 			for (var rule : confirmed ? result.unsatisfied() : result.uncertain()) {
+				if (CandidateContractScanner.MissingBuild.of(rule) != null) continue;
 				Claim owner = byPath.get(rule.consumer());
 				if (owner != null && !owner.modIds().isEmpty()) involved.add(owner.modIds().getFirst());
 			}
@@ -825,9 +1001,59 @@ public final class DuplicateModArbiter {
 									: "Some required candidate contracts could not be verified; this selection remains unproved",
 					List.of("status=" + result.status(), "visited=" + result.visited(), "overrides=" + overrides, "involved=" + involved)));
 		}
-		ForbricLog.info("[Forbric/Arbitration] status=%s; nodes=%d; confirmed violations=%d; unproved contracts=%d%s",
-				result.status(), result.visited(), bounded ? 0 : result.unsatisfied().size(), result.uncertain().size(),
-				result.unavoidable().isEmpty() ? "" : "; unmeetable by any installed build=" + result.unavoidable().size());
+		ForbricLog.info("[Forbric/Arbitration] status=%s; nodes=%d; confirmed violations=%d; unproved contracts=%d%s%s",
+				result.status(), result.visited(), bounded ? 0 : result.unsatisfied().size(), result.uncertain().size() - missingBuilds.size(),
+				result.unavoidable().isEmpty() ? "" : "; unmeetable by any installed build=" + result.unavoidable().size(),
+				missingBuilds.isEmpty() ? "" : "; uses of a dependency build that is not installed=" + missingBuilds.size());
+	}
+
+	/**
+	 * One finding per consumer and dependency for {@link CandidateContractScanner.MissingBuild} rules: the consumer was
+	 * built against the dependency's build for its OWN ecosystem, and only another ecosystem's build is installed, so
+	 * what it uses from that build is in no jar here. Iris' Fabric build beside sodium's NeoForge build boots clean and
+	 * throws ClassCastException at the first chunk of water once shaders are on; this is the line that says why.
+	 *
+	 * <p>CONFIRMED when one of the uses is an unconditional required contract (a required mixin's target, a call on an
+	 * entrypoint's unconditional path), a suspicion otherwise. Never required: native Mixin only warns about a missing
+	 * target, and no build installed here could have been chosen instead.
+	 */
+	private static void recordMissingBuilds(List<Claim> claims, Map<Path, Claim> byPath, List<JointCandidateSelector.Rule> rules) {
+		Map<Path, Map<String, List<CandidateContractScanner.MissingBuild>>> grouped = new LinkedHashMap<>();
+		Map<Path, Map<String, List<String>>> evidence = new LinkedHashMap<>();
+		for (var rule : rules) {
+			var missing = CandidateContractScanner.MissingBuild.of(rule);
+			grouped.computeIfAbsent(rule.consumer(), k -> new LinkedHashMap<>()).computeIfAbsent(missing.dependency(), k -> new ArrayList<>()).add(missing);
+			evidence.computeIfAbsent(rule.consumer(), k -> new LinkedHashMap<>()).computeIfAbsent(missing.dependency(), k -> new ArrayList<>()).add(rule.detail());
+		}
+		for (var consumer : grouped.entrySet()) {
+			Claim owner = byPath.get(consumer.getKey());
+			String mod = owner == null || owner.modIds().isEmpty() ? "forbric" : owner.modIds().getFirst();
+			String needed = owner == null || owner.ecosystem() == null ? "own" : owner.ecosystem().toString();
+			for (var dependency : consumer.getValue().entrySet()) {
+				String key = dependency.getKey(), id = key;
+				List<String> classes = new ArrayList<>();
+				boolean confirmed = false;
+				for (var missing : dependency.getValue()) { classes.add(missing.owner().replace('/', '.')); confirmed |= missing.required(); }
+				Set<Ecosystem> installed = new java.util.TreeSet<>();
+				for (Claim claim : claims) for (String declared : claim.modIds()) {
+					if (claim.ecosystem() == null || !JointCandidateSelector.key(declared).equals(key)) continue;
+					// Named as the installed build declares it, not by the comparison key.
+					if (installed.isEmpty()) id = declared;
+					installed.add(claim.ecosystem());
+				}
+				String other = installed.isEmpty() ? "another ecosystem's build" : "its " + String.join("/", installed.stream().map(String::valueOf).toList()) + " build";
+				List<String> shown = classes.subList(0, Math.min(4, classes.size()));
+				String detail = mod + " needs the " + needed + " build of " + id + ", and only " + other + " is installed: it uses "
+						+ classes.size() + " class(es) only that build has (" + String.join(", ", shown) + (classes.size() > shown.size() ? ", …" : "")
+						+ "). Install " + id + "'s " + needed + " build" + (installed.size() == 1 ? ", or " + mod + "'s " + installed.iterator().next() + " build" : "");
+				if (confirmed) ForbricLog.warn("[Forbric/Arbitration] %s", detail);
+				else ForbricLog.info("[Forbric/Arbitration] %s", detail);
+				net.forbric.api.CompatibilityFindings.record(new net.forbric.api.CompatibilityFinding(
+						"arbitration:ecosystem-build:" + id, mod, "Dependency build for this loader", "arbitration:" + consumer.getKey().getFileName(),
+						confirmed ? net.forbric.api.CompatibilityFinding.Confidence.CONFIRMED : net.forbric.api.CompatibilityFinding.Confidence.SUSPECTED,
+						false, detail, evidence.get(consumer.getKey()).get(key)));
+			}
+		}
 	}
 
 	/**

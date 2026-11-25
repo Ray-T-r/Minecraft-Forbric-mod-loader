@@ -842,6 +842,24 @@ public final class KernelGuestMixinAdapter {
 			if (loss == null) continue;
 
 			String modId = MixinConfigOwners.modIdOf(configName);
+			if (loss.kind() == ArbitratedAwayClasses.Kind.INDEPENDENT) {
+				// Not the same mod's platform glue: the jar that was not loaded is a different mod that only shares the
+				// id, so this mixin was written for a mod that is not running, and no build of its own author fixes that.
+				ForbricLog.warn("[Forbric/Mixin] %s:%s cannot apply: %s. It was written for that other mod, which is not "
+						+ "running, so it is silently inert. Only one of two mods sharing an id can run: pick that one with "
+						+ "`%s = %s` in forbric-mods.txt, or use a version of %s made for the one that loaded.",
+						MixinConfigOwners.describe(configName), mixin, loss.describe(target.replace('/', '.')),
+						loss.modId(), loss.loser().toString().toLowerCase(java.util.Locale.ROOT),
+						modId == null ? "that mod" : modId);
+				report(MixinCompatibility.id(configName, pkg + "." + mixin), configName, pkg, mixin, pluginClass, classBytes,
+						"its mixin " + mixin + " targets " + target.replace('/', '.') + ", a class of " + loss.loserJar()
+								+ ", a different mod that uses the id " + loss.modId() + "; this instance runs the other mod with that id, "
+								+ "so this mixin was written for a mod that is not running",
+						CompatibilityFinding.Confidence.CONFIRMED, false,
+						List.of("target " + target.replace('/', '.') + " never loads: " + loss.describe(target.replace('/', '.')),
+								"two independent mods share the id " + loss.modId() + "; " + loss.loserJar() + " is not loaded"));
+				return true;
+			}
 			ForbricLog.warn("[Forbric/Mixin] %s:%s cannot apply: %s. Nothing reports a mixin whose target never "
 					+ "loads, so this one is silently inert — and if it implants an interface, whatever casts to "
 					+ "that interface throws ClassCastException the first time it runs. Pick the other build with "

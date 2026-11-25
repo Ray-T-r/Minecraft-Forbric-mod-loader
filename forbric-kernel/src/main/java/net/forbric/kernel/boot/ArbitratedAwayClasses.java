@@ -81,6 +81,17 @@ public final class ArbitratedAwayClasses {
 	/** Dotted class name → which arbitration removed it. */
 	private static final Map<String, Loss> LOST = new ConcurrentHashMap<>();
 
+	/** What the jar that was not loaded is to the one that was. */
+	public enum Kind {
+		/** Another ecosystem's build of the same mod: the class is its platform glue. */
+		BUILD,
+		/**
+		 * A different mod that only shares the id (two independent ports, sharing no class): the class is part of an
+		 * implementation this instance does not run at all, and a mixin on it was written for that other mod.
+		 */
+		INDEPENDENT
+	}
+
 	/**
 	 * One arbitrated-away class's provenance.
 	 *
@@ -88,10 +99,19 @@ public final class ArbitratedAwayClasses {
 	 * @param loser    the ecosystem whose build was not loaded, and which had this class
 	 * @param winner   the ecosystem whose build was loaded, or null when it could not be named
 	 * @param loserJar the file name of the build that was not loaded
+	 * @param kind     whether that jar is the same mod's other build or a different mod under the same id
 	 */
-	public record Loss(String modId, Ecosystem loser, Ecosystem winner, String loserJar) {
+	public record Loss(String modId, Ecosystem loser, Ecosystem winner, String loserJar, Kind kind) {
+		public Loss(String modId, Ecosystem loser, Ecosystem winner, String loserJar) {
+			this(modId, loser, winner, loserJar, Kind.BUILD);
+		}
+
 		/** One sentence for whoever reads the failure, naming the lever that changes it. */
 		public String describe(String className) {
+			if (kind == Kind.INDEPENDENT) {
+				return className + " belongs to " + loserJar + ", a different " + loser + " mod that uses the id " + modId
+						+ " and shares no class with the " + (winner == null ? "other" : winner.toString()) + " one this instance loaded";
+			}
 			return className + " is a class only " + modId + "'s " + loser + " build (" + loserJar + ") has, and "
 					+ "this instance loaded its " + (winner == null ? "other" : winner.toString()) + " build";
 		}
@@ -111,10 +131,10 @@ public final class ArbitratedAwayClasses {
 		// Said out loud because the reader is in another package loaded at another moment: if this line is absent
 		// when a guest mixin scan runs, the registry the scan consults is not the one this wrote.
 		List<String> shown = classNames.subList(0, Math.min(6, classNames.size()));
-		net.forbric.kernel.util.ForbricLog.info("[Forbric/DupeId] remembered %d class(es) only %s's %s build has, "
+		net.forbric.kernel.util.ForbricLog.info("[Forbric/DupeId] remembered %d class(es) only %s's %s %s has, "
 				+ "so a guest mixin that targets one can be named rather than going silently inert (%d known): "
-				+ "%s%s", classNames.size(), loss.modId(), loss.loser(), LOST.size(), String.join(", ", shown),
-				classNames.size() > shown.size() ? ", …" : "");
+				+ "%s%s", classNames.size(), loss.modId(), loss.loser(), loss.kind() == Kind.INDEPENDENT ? "mod (a different one)" : "build",
+				LOST.size(), String.join(", ", shown), classNames.size() > shown.size() ? ", …" : "");
 	}
 
 	/** What removed {@code className}, or null when no arbitration did. */

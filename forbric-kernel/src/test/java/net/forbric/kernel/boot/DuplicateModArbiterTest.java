@@ -451,6 +451,82 @@ class DuplicateModArbiterTest {
 				- 1, "exactly one side loses sodium");
 	}
 
+	/**
+	 * Create Fly (Fabric, com.zurrtum.create) and Create: Adapted (NeoForge, com.simibubi.create) both declare the id
+	 * {@code create} and share no class: two different mods, not two builds of one. Rescue exists for the second
+	 * shape, where a mod on the losing side links a handful of platform classes the winner lacks. Offered here, the
+	 * whole losing port became loadable class by class, its static initialisers running against a game the other port
+	 * had already set up. Measured by class names only, with a pair that does share its common half as the control.
+	 */
+	@Test
+	void twoIndependentImplementationsOfOneIdNeverLendEachOtherClasses(@org.junit.jupiter.api.io.TempDir Path dir)
+			throws Exception {
+		ArbitratedAwayClasses.reset();
+		Path mods = java.nio.file.Files.createDirectories(dir.resolve("independent").resolve("mods"));
+		// Both ports also carry a library another loaded mod serves, and one the launch classpath serves (ASM is on the
+		// test classpath): classes both happen to bundle are not a shared half, and must not make them "one mod".
+		String library = "org/thirdparty/Util", launch = "org/objectweb/asm/ClassReader";
+		modJar(mods.resolve("thirdparty.jar"), Ecosystem.FABRIC, "thirdparty", library);
+		Path fly = modJar(mods.resolve("portx-fabric.jar"), Ecosystem.FABRIC, "portx", "com/flyport/portx/AllBlocks", "com/flyport/portx/Api", library, launch);
+		Path adapted = modJar(mods.resolve("portx-neoforge.jar"), Ecosystem.NEOFORGE, "portx", "com/adaptedport/portx/AllBlocks", library, launch);
+		Decision decision = DuplicateModArbiter.arbitrate(mods, net.fabricmc.api.EnvType.SERVER);
+		assertFalse(decision.suppressed(adapted));
+		assertTrue(decision.suppressed(fly), "one id, one jar");
+		assertFalse(decision.rescueJars().contains(fly.toAbsolutePath()),
+				"a port that shares no class with the one that loaded is not its other build: " + decision.rescueJars());
+		assertEquals(Map.of(fly.toAbsolutePath().normalize(), adapted.toAbsolutePath().normalize()), decision.independent());
+		assertEquals(ArbitratedAwayClasses.Kind.INDEPENDENT, ArbitratedAwayClasses.lost("com.flyport.portx.Api").kind(),
+				"a mixin on the other port's class is named as written for a different mod");
+		assertTrue(net.forbric.api.CompatibilityFindings.all().stream().anyMatch(f -> f.id().equals("arbitration:independent:portx")
+				&& f.confidence() == net.forbric.api.CompatibilityFinding.Confidence.SUSPECTED),
+				"the pair is said once, as a note that marks nothing: " + net.forbric.api.CompatibilityFindings.all());
+		assertTrue(net.forbric.api.CompatibilityFindings.confirmedRequired().isEmpty());
+
+		DuplicateModArbiter.reset();
+		ArbitratedAwayClasses.reset();
+		Path shared = java.nio.file.Files.createDirectories(dir.resolve("builds").resolve("mods"));
+		Path fabricBuild = modJar(shared.resolve("lib-fabric.jar"), Ecosystem.FABRIC, "lib", "com/lib/Common", "com/lib/fabric/Glue");
+		modJar(shared.resolve("lib-neoforge.jar"), Ecosystem.NEOFORGE, "lib", "com/lib/Common", "com/lib/neoforge/Glue");
+		Decision builds = DuplicateModArbiter.arbitrate(shared, net.fabricmc.api.EnvType.SERVER);
+		assertTrue(builds.suppressed(fabricBuild));
+		assertTrue(builds.rescueJars().contains(fabricBuild.toAbsolutePath()),
+				"two builds of one mod still lend their platform glue: " + builds.rescueJars());
+		assertTrue(builds.independent().isEmpty());
+		assertEquals(ArbitratedAwayClasses.Kind.BUILD, ArbitratedAwayClasses.lost("com.lib.fabric.Glue").kind());
+
+		// Thin platform wrappers of one mod can share no class at all, but they share the author's namespace.
+		DuplicateModArbiter.reset();
+		Path wrappers = java.nio.file.Files.createDirectories(dir.resolve("wrappers").resolve("mods"));
+		Path fabricWrapper = modJar(wrappers.resolve("wrap-fabric.jar"), Ecosystem.FABRIC, "wrap", "io/wrap/fabric/Init");
+		modJar(wrappers.resolve("wrap-neoforge.jar"), Ecosystem.NEOFORGE, "wrap", "io/wrap/neoforge/Init");
+		Decision thin = DuplicateModArbiter.arbitrate(wrappers, net.fabricmc.api.EnvType.SERVER);
+		assertTrue(thin.suppressed(fabricWrapper));
+		assertTrue(thin.independent().isEmpty(), "one namespace is one mod's: " + thin.independent());
+		assertTrue(thin.rescueJars().contains(fabricWrapper.toAbsolutePath()), thin.rescueJars().toString());
+		ArbitratedAwayClasses.reset();
+	}
+
+	/** A mod jar of {@code ecosystem} declaring {@code id}, with real (empty) classes so the contract scan can read them. */
+	private static Path modJar(Path file, Ecosystem ecosystem, String id, String... classes) throws Exception {
+		try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(file);
+				java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(out)) {
+			zip.putNextEntry(new java.util.zip.ZipEntry(ecosystem == Ecosystem.FABRIC ? "fabric.mod.json" : "META-INF/neoforge.mods.toml"));
+			zip.write((ecosystem == Ecosystem.FABRIC ? "{\"schemaVersion\":1,\"id\":\"" + id + "\",\"version\":\"1\"}"
+					: "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"" + id + "\"\nversion=\"1\"\n")
+					.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+			zip.closeEntry();
+			for (String c : classes) {
+				org.objectweb.asm.ClassWriter writer = new org.objectweb.asm.ClassWriter(0);
+				writer.visit(org.objectweb.asm.Opcodes.V21, org.objectweb.asm.Opcodes.ACC_PUBLIC, c, null, "java/lang/Object", null);
+				writer.visitEnd();
+				zip.putNextEntry(new java.util.zip.ZipEntry(c + ".class"));
+				zip.write(writer.toByteArray());
+				zip.closeEntry();
+			}
+		}
+		return file;
+	}
+
 	private static List<String> aliasIds(Decision decision, Ecosystem ecosystem) {
 		return decision.aliasesFor(ecosystem).stream().map(DuplicateModArbiter.Alias::modId).sorted().toList();
 	}
