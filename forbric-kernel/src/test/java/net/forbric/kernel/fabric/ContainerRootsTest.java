@@ -175,6 +175,38 @@ class ContainerRootsTest {
 		assertEquals(List.of(neoJar), alias.getOrigin().getPaths());
 	}
 
+	/**
+	 * A universal jar whose two manifests name two ids -- its {@code neoforge.mods.toml} the mod, its
+	 * {@code fabric.mod.json} a stand-in under another id -- loads as NeoForge, and the Fabric id is handed back as a
+	 * presence identity. No jar won that id (nothing contested it) and no Forge-family mod carries it, so the one place
+	 * it is on disk is the jar that declared it: that is its root and its origin, not nothing.
+	 */
+	@Test
+	void anIdentityOnlyTheLosingFabricHalfDeclaresComesFromTheJarThatDeclaredIt() throws Exception {
+		Path universal = jar(mods.resolve("beacon-universal.jar"), Map.of(
+				"META-INF/neoforge.mods.toml",
+				"modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"beacon\"\nversion=\"3.0.0\"\n",
+				FabricModDiscovery.MANIFEST, "{\"schemaVersion\":1,\"id\":\"beacon-standin\",\"version\":\"3.0.0\"}",
+				"standin.txt", "here\n"));
+		ModPresence.publishForgeFamily(List.of(new DiscoveredMod(Ecosystem.NEOFORGE, "beacon", "3.0.0", "Beacon",
+				List.of(), List.of(), null, universal.toString())));
+		DuplicateModArbiter.Decision dupes = DuplicateModArbiter.arbitrate(mods, EnvType.CLIENT);
+		assertTrue(dupes.aliasesFor(Ecosystem.FABRIC).stream().anyMatch(a -> a.modId().equals("beacon-standin")),
+				"the arbiter's own decision: the Fabric half's id is handed back as a presence alias: "
+						+ dupes.aliasesFor(Ecosystem.FABRIC));
+		assertFalse(dupes.ownerByModId().containsKey("beacon-standin"), "no jar won this id: nothing contested it");
+
+		FabricModDiscovery discovery = KernelFabricEcosystem.scan(EnvType.CLIENT, gameDir, dupes);
+		KernelFabricEcosystem.build(discovery, EnvType.CLIENT, gameDir, "26.2", new String[0], dupes, null);
+
+		ModContainer alias = KernelFabricLoader.getInstanceOrNull().getModContainer("beacon-standin").orElseThrow();
+		assertNull(((KernelModContainer) alias).getJar(), "still a presence identity");
+		assertFalse(alias.getRootPaths().isEmpty(), "it has a root");
+		assertEquals(ModOrigin.Kind.PATH, alias.getOrigin().getKind());
+		assertEquals(List.of(universal), alias.getOrigin().getPaths(), "it came from the jar that declared it");
+		assertEquals("here\n", Files.readString(alias.findPath("standin.txt").orElseThrow()));
+	}
+
 	private static byte[] jarBytes(Map<String, Object> entries) throws IOException {
 		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 		write(bytes, entries);

@@ -286,10 +286,17 @@ public final class KernelFabricEcosystem {
 			// Shown as its own Fabric build shows itself: that build's fabric.mod.json is how the mod presents itself to
 			// a Fabric mod list, and the bare id made it a nameless, iconless row on Mod Menu.
 			LosingBuild shown = losingBuildOf(discovery, dupes, alias.modId());
+			// Where its files are read from, which is also where it says it came from: the jar that won the id. An id
+			// only the losing Fabric half declares has no winner of its own -- a universal jar whose fabric.mod.json
+			// names a different id than its neoforge.mods.toml -- and then the jar that declared it is the one place
+			// it is on disk. Without one the identity had no root and an UNKNOWN origin, and a mod mapping every
+			// container to its first root stopped the game on it.
+			Path source = presenceSource(alias.modId(), dupes);
+			if (source == null && shown != null) source = shown.jar();
 			fabric.register(KernelModContainer.presence(KernelModMetadata.presenceShownAs(
 					shown == null ? null : shown.metadata(), alias.modId(), alias.version(),
 					foreignCustomValues(alias.modId()), entrypoints),
-					presenceSource(alias.modId(), dupes), shown == null ? null : shown.jar()));
+					source, shown == null ? null : shown.jar()));
 			ForbricLog.info("[Forbric/Fabric] presence alias '%s' %s — its Fabric jar lost arbitration, but the "
 					+ "winning jar supplies the classes; isModLoaded now answers", alias.modId(), alias.version());
 		}
