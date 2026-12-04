@@ -142,6 +142,50 @@ class FabricStatusReportTest {
 		assertTrue(finding.evidence().contains("caller=mod 'statusmod' (statusprobe.Caller)"), finding.evidence().toString());
 	}
 
+	/**
+	 * A mod that reaches {@code open} through code no mod owns (here a relay class in a jar no selected mod is) is still
+	 * the mod marked: the first frame a mod's jar holds answers, not the first frame past the kernel.
+	 */
+	@Test
+	void theCallerIsTheModEvenThroughCodeNoModOwns(@TempDir Path dir) throws Exception {
+		Path modJar = dir.resolve("statusmod.jar");
+		try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(modJar))) {
+			out.putNextEntry(new JarEntry("statusprobe/Caller.class"));
+			out.write(callerThrough("statusprobe/Caller", "statuslib/Relay"));
+			out.closeEntry();
+		}
+		Path libJar = dir.resolve("library.jar");
+		try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(libJar))) {
+			out.putNextEntry(new JarEntry("statuslib/Relay.class"));
+			out.write(callerThrough("statuslib/Relay", "net/fabricmc/loader/impl/gui/FabricGuiEntry"));
+			out.closeEntry();
+		}
+		try (ForbricClassLoader loader = new ForbricClassLoader(new URL[] { modJar.toUri().toURL(), libJar.toUri().toURL() },
+				getClass().getClassLoader())) {
+			loader.setModOrigins(List.of(new DiscoveredMod(Ecosystem.FABRIC, "statusmod", "1", "statusmod", List.of(),
+					List.of(), null, modJar.toString())));
+			loader.loadClass("statusprobe.Caller").getMethod("run", FabricStatusTree.class).invoke(null, kiwiShaped());
+		}
+		CompatibilityFinding finding = CompatibilityFindings.all().getFirst();
+		assertEquals("statusmod", finding.modId());
+		assertTrue(finding.evidence().contains("caller=mod 'statusmod' (statusprobe.Caller)"), finding.evidence().toString());
+	}
+
+	/** Fabric Loader adds its Exit button before the caller's customiser runs, so the caller's buttons come after it. */
+	@Test
+	void displayErrorPutsExitBeforeTheCallersButtons() {
+		FabricStatusReport.exit = code -> { };
+		List<String> seenByCustomiser = new ArrayList<>();
+		FabricStatusTree[] built = new FabricStatusTree[1];
+		FabricGuiEntry.displayError("Something broke", null, tree -> {
+			tree.buttons.forEach(b -> seenByCustomiser.add(b.text));
+			tree.addButton("Copy", FabricStatusTree.FabricBasicButtonType.CLICK_MANY);
+			built[0] = tree;
+		}, false);
+		assertEquals(List.of("Exit"), seenByCustomiser);
+		assertEquals(List.of("Exit", "Copy"), built[0].buttons.stream().map(b -> b.text).toList());
+	}
+
 	@Test
 	void displayErrorWithExitAfterEndsTheGameAsFabricDoes() {
 		List<Integer> exits = new ArrayList<>();
@@ -214,6 +258,24 @@ class FabricStatusReportTest {
 				FabricStatusTree.FabricBasicButtonType.class)) {
 			assertTrue(DelegationPolicy.alwaysParent(type.getName()), type.getName());
 		}
+	}
+
+	/** {@code owner.run(FabricStatusTree)}: {@code target.open(tree)} (target is FabricGuiEntry or another {@code run}). */
+	private static byte[] callerThrough(String owner, String target) {
+		boolean gui = target.equals("net/fabricmc/loader/impl/gui/FabricGuiEntry");
+		ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		writer.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, owner, null, "java/lang/Object", null);
+		MethodVisitor run = writer.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "run",
+				"(Lnet/fabricmc/loader/impl/gui/FabricStatusTree;)V", null, new String[] { "java/lang/Exception" });
+		run.visitCode();
+		run.visitVarInsn(Opcodes.ALOAD, 0);
+		run.visitMethodInsn(Opcodes.INVOKESTATIC, target, gui ? "open" : "run",
+				"(Lnet/fabricmc/loader/impl/gui/FabricStatusTree;)V", false);
+		run.visitInsn(Opcodes.RETURN);
+		run.visitMaxs(0, 0);
+		run.visitEnd();
+		writer.visitEnd();
+		return writer.toByteArray();
 	}
 
 	/** {@code statusprobe.Caller.run(FabricStatusTree)}: {@code FabricGuiEntry.open(tree)}, as a mod's code calls it. */

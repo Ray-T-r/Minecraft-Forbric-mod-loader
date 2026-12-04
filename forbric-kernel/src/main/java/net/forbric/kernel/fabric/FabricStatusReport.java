@@ -66,15 +66,31 @@ public final class FabricStatusReport {
 	record LogLine(FabricTreeWarningLevel level, String text) {
 	}
 
-	/** The class that opened the window: the first frame that is not Fabric Loader's window, the kernel or the JDK. */
+	/**
+	 * The class that opened the window, as far as the stack can say. Past Fabric Loader's window, the kernel and the JDK,
+	 * the first frame whose class a selected mod's jar holds ({@link #modOf}) answers: a mod that reaches
+	 * {@code open} through code no mod owns — a library on the game's classpath, a lambda the JDK runs, a handler
+	 * Mixin merged into a game class (that class is the game's, not the mod's) — is still the mod marked, not the
+	 * library or nobody. With no owned frame at all, the first frame past those three answers, so the log can still
+	 * name it; it then marks no mod. A mod that calls through another mod's own API is that other mod's frame first,
+	 * and that mod is the one marked: the stack cannot tell an API call made on a mod's behalf from one made on its own.
+	 */
 	public static Class<?> caller() {
-		return FRAMES.walk(frames -> frames.<Class<?>>map(StackWalker.StackFrame::getDeclaringClass)
-				.filter(type -> {
-					String name = type.getName();
-					return !name.startsWith("net.fabricmc.loader.impl.gui.") && !name.startsWith("net.forbric.kernel.")
-							&& !name.startsWith("java.") && !name.startsWith("jdk.") && !name.startsWith("sun.");
-				})
-				.findFirst().orElse(null));
+		return FRAMES.walk(frames -> {
+			Class<?> first = null;
+			for (Class<?> type : (Iterable<Class<?>>) frames.<Class<?>>map(StackWalker.StackFrame::getDeclaringClass)
+					.filter(FabricStatusReport::outsideTheWindow)::iterator) {
+				if (modOf(type) != null) return type;
+				if (first == null) first = type;
+			}
+			return first;
+		});
+	}
+
+	private static boolean outsideTheWindow(Class<?> type) {
+		String name = type.getName();
+		return !name.startsWith("net.fabricmc.loader.impl.gui.") && !name.startsWith("net.forbric.kernel.")
+				&& !name.startsWith("java.") && !name.startsWith("jdk.") && !name.startsWith("sun.");
 	}
 
 	/**

@@ -101,6 +101,17 @@ class FabricLauncherInternalsTest {
 		assertFalse(launcher.isClassLoaded(TARGET), "reading bytes defines nothing");
 	}
 
+	/** Bytes offered to the loader (no jar holds them) are found the same way with or without transformers. */
+	@Test
+	void offeredClassBytesAreFoundBothWays() throws Exception {
+		FabricLauncher launcher = FabricLauncherBase.getLauncher();
+		String offered = "launcherprobe.Offered";
+		byte[] bytes = throwingInitialiser(offered);
+		loader.putGeneratedClass(offered.replace('.', '/'), bytes);
+		assertArrayEquals(bytes, launcher.getClassByteArray(offered, true));
+		assertArrayEquals(bytes, launcher.getClassByteArray(offered, false), "raw finds what the pipeline finds");
+	}
+
 	@Test
 	void resourcesManifestsAndTheClassPathAreTheGameLoaders() throws Exception {
 		FabricLauncher launcher = FabricLauncherBase.getLauncher();

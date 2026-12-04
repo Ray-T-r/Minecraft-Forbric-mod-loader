@@ -168,16 +168,13 @@ public final class KernelFabricLauncher extends FabricLauncherBase {
 
 	/**
 	 * Without transformers, the bytes in the jar that serves {@code name} (a mod's jar first, then the parent's
-	 * classpath, as Knot reads them). With them, the bytes Mixin's bytecode provider is handed: the kernel's class
+	 * classpath, as Knot reads them), looked up in the same order as with them. With them, the bytes Mixin's bytecode provider is handed: the kernel's class
 	 * pipeline up to, not including, the weaving.
 	 */
 	@Override
 	public byte[] getClassByteArray(String name, boolean runTransformers) throws IOException {
 		String binary = name.replace('/', '.');
-		if (runTransformers) return loader.getPreMixinClassBytes(binary);
-		try (InputStream in = loader.getGameResourceAsStream(binary.replace('.', '/') + ".class")) {
-			return in == null ? null : in.readAllBytes();
-		}
+		return runTransformers ? loader.getPreMixinClassBytes(binary) : loader.getUntransformedClassBytes(binary);
 	}
 
 	@Override

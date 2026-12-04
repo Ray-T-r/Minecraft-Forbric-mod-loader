@@ -39,7 +39,12 @@ import net.forbric.kernel.util.ForbricLog;
  * its own level, the calling mod marked on the Mods screen and in the compatibility report with what it said, and —
  * on a client that can show one, unless {@code -Dforbric.dependencyDialog=off} — the kernel's dialog window, in a
  * process of its own like every other. Then it returns, as Fabric Loader's does once the window is closed. It never
- * throws: telling the player about a problem must not become a second one.
+ * throws: telling the player about a problem must not become a second one. That is a deliberate difference: on a
+ * server, or with no display, Fabric Loader's forked window fails and {@code open} throws an {@code IOException}
+ * (Kiwi then stops the launch); here the tree is logged, the mod is marked, and the launch goes on.
+ *
+ * <p>The mod marked is the first class on the stack, past this window, the kernel and the JDK, that a selected mod's
+ * jar holds ({@link FabricStatusReport#caller}).
  */
 public final class FabricGuiEntry {
 	public FabricGuiEntry() {
@@ -91,8 +96,9 @@ public final class FabricGuiEntry {
 		} else {
 			crash.node.addMessage("No further details available", FabricTreeWarningLevel.NONE);
 		}
-		treeCustomiser.accept(tree);
+		// Fabric Loader's order: its Exit button first, then whatever the caller adds.
 		tree.addButton("Exit", FabricBasicButtonType.CLICK_ONCE).makeClose();
+		treeCustomiser.accept(tree);
 		FabricStatusReport.show(tree, FabricStatusReport.caller(), exitAfter);
 		if (exitAfter) FabricStatusReport.exit(1);
 	}

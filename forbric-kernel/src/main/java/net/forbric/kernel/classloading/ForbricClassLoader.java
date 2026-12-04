@@ -389,6 +389,30 @@ public final class ForbricClassLoader extends URLClassLoader {
 		}
 	}
 
+	/**
+	 * A class's bytes before any transformer, found where {@link #getPreMixinClassBytes} finds them: the owned
+	 * jars, then bytes offered with {@link #putGeneratedClass} (those are verbatim either way), then a superseded
+	 * jar, then the parent. One lookup order for both, so a class never has bytes one way and none the other.
+	 * {@code null} if the class has no bytes anywhere.
+	 */
+	public byte[] getUntransformedClassBytes(String requested) {
+		String name = requested.replace('/', '.');
+		String path = name.replace('.', '/') + ".class";
+		URL resource = findResource(path);
+		if (resource == null) {
+			byte[] generated = generatedClasses.get(name);
+			if (generated != null) return generated.clone();
+			resource = rescueResource(path);
+		}
+		if (resource != null) return read(resource);
+		try (InputStream in = parent.getResourceAsStream(path)) {
+			return in == null ? null : in.readAllBytes();
+		} catch (IOException e) {
+			Caught.warn(e, "[Forbric/Loader] could not read %s from the parent loader; serving no bytes for it", path);
+			return null;
+		}
+	}
+
 	/** Resource lookup for Mixin config JSONs: this loader's own jars first, then the parent. */
 	public InputStream getGameResourceAsStream(String name) {
 		URL url = findResource(name);
