@@ -28,6 +28,9 @@ import org.objectweb.asm.Opcodes;
 import net.fabricmc.classtweaker.api.ClassTweaker;
 import net.fabricmc.classtweaker.api.ClassTweakerReader;
 
+import net.forbric.api.CompatibilityFinding;
+import net.forbric.api.CompatibilityFindings;
+import net.forbric.kernel.fabric.KernelMappingResolver;
 import net.forbric.kernel.transform.ClassTransformer;
 import net.forbric.kernel.transform.TransformContext;
 import net.forbric.kernel.util.Caught;
@@ -53,9 +56,18 @@ public final class ClassTweakerTransformer implements ClassTransformer {
 	private final Set<String> targets;
 	private final BiConsumer<String, byte[]> generatedSink;
 
-	/** One access-widener file and the jar it came from. */
-	public record File(String source, byte[] bytes) {
+	/**
+	 * One access-widener file, the jar it came from and the mod that declared it ({@code null} when no mod did, as in
+	 * a test); the mod id is whom a file the game cannot use is held against.
+	 */
+	public record File(String source, String modId, byte[] bytes) {
+		public File(String source, byte[] bytes) {
+			this(source, null, bytes);
+		}
 	}
+
+	/** The finding a class tweaker written for another namespace leaves on its mod. */
+	static final String FOREIGN_NAMESPACE_FINDING = "access-widener:namespace";
 
 	/** "owner name desc" → the jar whose file named it, for the census. */
 	private final java.util.Map<String, String> sources;
@@ -77,18 +89,33 @@ public final class ClassTweakerTransformer implements ClassTransformer {
 	}
 
 	/**
-	 * Merges every mod's class tweaker into one, or returns {@code null} when none were declared.
+	 * Merges every mod's class tweaker into one, or returns {@code null} when none were declared — read, like native
+	 * Fabric reads them, against the namespace the game runs in ({@link KernelMappingResolver#RUNTIME_NAMESPACE}).
 	 *
 	 * @param files        raw {@code .classtweaker}/{@code .accesswidener} contents, in mod order
 	 * @param generatedSink receives classes synthesized by enum extension ({@code internalName}, bytes)
 	 */
 	public static ClassTweakerTransformer createFrom(List<File> files, BiConsumer<String, byte[]> generatedSink) {
+		return createFrom(files, generatedSink, KernelMappingResolver.RUNTIME_NAMESPACE);
+	}
+
+	/**
+	 * As {@link #createFrom(List, BiConsumer)}, against {@code namespace}: a file whose header names another namespace
+	 * is left out on its own, and every other file is merged whatever its place in the list.
+	 *
+	 * <p>The namespace is the game's, never the first file's. Taking the first file's header as the merge's namespace
+	 * let one mod whose id sorts early and whose widener was written for {@code intermediary} (a 1.21.x build) turn
+	 * off every {@code official} widener behind it, fabric-api's included, and the game then died in Bootstrap on an
+	 * access error that named fabric-api. Native Fabric reads each file against its runtime namespace and refuses the
+	 * one that disagrees, so the file that cannot apply is the one held against its own mod.
+	 */
+	public static ClassTweakerTransformer createFrom(List<File> files, BiConsumer<String, byte[]> generatedSink,
+			String namespace) {
 		if (files.isEmpty()) return null;
 
 		ClassTweaker tweaker = ClassTweaker.newInstance();
 		ClassTweakerReader reader = ClassTweakerReader.create(tweaker);
 		java.util.Map<String, String> sources = new java.util.HashMap<>();
-		String namespace = null;
 		int applied = 0;
 
 		for (File sourced : files) {
@@ -96,16 +123,14 @@ public final class ClassTweakerTransformer implements ClassTransformer {
 			try {
 				String fileNamespace = ClassTweakerReader.readHeader(file).getNamespace();
 
-				if (namespace == null) {
-					namespace = fileNamespace;
-				} else if (!namespace.equals(fileNamespace)) {
-					// Merging tweakers written against different namespaces would silently widen the wrong members.
-					ForbricLog.warn("[Forbric/Access] skipping a class tweaker in namespace '%s'; the others are '%s'",
-							fileNamespace, namespace);
+				if (!namespace.equals(fileNamespace)) {
+					// Its names are not this game's: applied, it would widen nothing, or the wrong member where a name
+					// happens to exist in both namings.
+					declineForeignNamespace(sourced, fileNamespace, namespace);
 					continue;
 				}
 
-				reader.read(file);
+				reader.read(file, namespace);
 				applied++;
 				if (sourced.source() != null) rememberSources(file, sourced.source(), sources);
 			} catch (Throwable t) {
@@ -118,6 +143,24 @@ public final class ClassTweakerTransformer implements ClassTransformer {
 		ForbricLog.info("[Forbric/Access] merged %d class tweaker(s) in namespace '%s' over %d target class(es)",
 				applied, namespace, tweaker.getTargets().size());
 		return new ClassTweakerTransformer(tweaker, generatedSink, sources);
+	}
+
+	/**
+	 * Names the file the game cannot use and marks its mod. Where native Fabric stops the launch on this file, the
+	 * rest of the pack runs here, so the loss is the mod's own: confirmed (none of the file applies) and not one the
+	 * player is asked to quit over, like an injector the kernel had to drop.
+	 */
+	private static void declineForeignNamespace(File sourced, String fileNamespace, String namespace) {
+		String owner = sourced.modId() != null ? sourced.modId() : "an unnamed mod";
+		ForbricLog.warn("[Forbric/Access] left out the class tweaker of %s (%s): it is written for namespace '%s' and "
+				+ "this game runs in '%s'; native Fabric refuses to start on such a file", owner, sourced.source(),
+				fileNamespace, namespace);
+		if (sourced.modId() == null) return;
+		CompatibilityFindings.record(new CompatibilityFinding(FOREIGN_NAMESPACE_FINDING, sourced.modId(),
+				"Access widener", "ClassTweakerTransformer", CompatibilityFinding.Confidence.CONFIRMED, false,
+				"Its access widener is written for the '" + fileNamespace + "' namespace and this game runs in '"
+						+ namespace + "', so none of it is applied",
+				List.of("jar=" + sourced.source(), "namespace=" + fileNamespace, "runtime=" + namespace)));
 	}
 
 	/** Reads {@code file} on its own to learn which members it names, so an unmatched one can be attributed. */

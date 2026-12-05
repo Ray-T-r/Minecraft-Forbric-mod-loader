@@ -441,7 +441,10 @@ public final class KernelFabricEcosystem {
 		return files;
 	}
 
-	/** {@link #accessWideners()} with each file's jar name beside it, for the access census. */
+	/**
+	 * {@link #accessWideners()} with each file's jar name beside it, for the access census, and its mod's id, which a
+	 * file the game cannot use (written for another namespace) is held against.
+	 */
 	public static List<net.forbric.kernel.access.ClassTweakerTransformer.File> accessWidenerFiles() {
 		if (loader == null) return List.of();
 
@@ -465,7 +468,7 @@ public final class KernelFabricEcosystem {
 
 				try (java.io.InputStream in = jar.getInputStream(entry)) {
 					files.add(new net.forbric.kernel.access.ClassTweakerTransformer.File(
-							container.getJar().getFileName().toString(), in.readAllBytes()));
+							container.getJar().getFileName().toString(), container.getMetadata().getId(), in.readAllBytes()));
 				}
 			} catch (Exception e) {
 				Caught.warn(e, "[Forbric/Access] could not read accessWidener of %s",

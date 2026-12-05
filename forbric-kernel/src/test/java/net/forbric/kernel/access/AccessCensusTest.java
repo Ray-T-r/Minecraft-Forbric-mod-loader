@@ -77,7 +77,7 @@ class AccessCensusTest {
 
 	@Test
 	void anAccessWidenerEntryNamingAMissingMemberIsCountedWithItsJar() throws Exception {
-		String widener = "accessWidener\tv2\tintermediary\n"
+		String widener = "accessWidener\tv2\tofficial\n"
 				+ "accessible\tfield\tcom/example/Target\tsecret\tI\n"
 				+ "accessible\tfield\tcom/example/Target\tsecret\tJ\n"	  // an int here: vanilla's own drift, not ours
 				+ "accessible\tfield\tcom/example/Target\tlazy\tLjava/util/function/Supplier;\n"  // an ecosystem re-typed it

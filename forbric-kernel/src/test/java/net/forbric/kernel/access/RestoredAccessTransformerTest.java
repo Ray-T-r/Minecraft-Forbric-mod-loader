@@ -74,7 +74,7 @@ class RestoredAccessTransformerTest {
 		var staged = TestFixtures.stagedBase();
 		String owner = "net/minecraft/world/level/chunk/ChunkGenerator";
 		byte[] original = TestFixtures.requireEntry(Fixture.STAGED, staged, owner + ".class");
-		String rules = "accessWidener v2 named\naccessible field " + owner + " featuresPerStep " + SUPPLIER
+		String rules = "accessWidener v2 official\naccessible field " + owner + " featuresPerStep " + SUPPLIER
 				+ "\nmutable field " + owner + " featuresPerStep " + SUPPLIER + "\n";
 		var aw = ClassTweakerTransformer.createFrom(List.of(new ClassTweakerTransformer.File("fabric-biome-api.jar",
 				rules.getBytes(StandardCharsets.UTF_8))), (name, bytes) -> fail("unexpected generated class"));
@@ -93,7 +93,7 @@ class RestoredAccessTransformerTest {
 	}
 
 	private static ClassTweakerTransformer widener() {
-		String text = "accessWidener v2 named\naccessible field " + OWNER + " value " + SUPPLIER
+		String text = "accessWidener v2 official\naccessible field " + OWNER + " value " + SUPPLIER
 				+ "\nmutable field " + OWNER + " value " + SUPPLIER + "\n";
 		return ClassTweakerTransformer.createFrom(List.of(new ClassTweakerTransformer.File("test.jar",
 				text.getBytes(StandardCharsets.UTF_8))), (name, bytes) -> fail("access replay must not generate classes"));
