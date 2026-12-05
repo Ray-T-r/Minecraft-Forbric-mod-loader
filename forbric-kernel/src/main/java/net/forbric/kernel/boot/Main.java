@@ -71,6 +71,9 @@ public final class Main {
 				ForbricLog.warn("mods dir does not exist, skipping: %s", dir);
 				continue;
 			}
+			// As a boot does before it reads any jar of mods/ as a mod: an early-service jar lists no mod of its
+			// neoforge.mods.toml (EarlyServiceJars), so the oracle does not list one either.
+			net.forbric.kernel.discovery.EarlyServiceJars.locate(dir);
 			all.addAll(discoverer.discover(dir));
 		}
 

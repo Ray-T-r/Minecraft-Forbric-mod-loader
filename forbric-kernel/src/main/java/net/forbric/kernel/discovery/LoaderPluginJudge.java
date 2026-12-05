@@ -44,19 +44,18 @@ import net.forbric.kernel.util.Caught;
  */
 public final class LoaderPluginJudge {
 	/**
-	 * The services that make a jar a loader plug-in: FML's file locators and readers, its class processors, and the
-	 * ModLauncher services older NeoForge builds read for the same jobs. Binary names, as {@code META-INF/services} spells
-	 * them.
+	 * The services that make a jar a loader plug-in: FML 11's file locators and readers and its class processors, the
+	 * plug-in SPIs that exist on this carrier (pinned against its jar by a test). Binary names, as {@code META-INF/services}
+	 * spells them. The ModLauncher services of older NeoForge builds ({@code ITransformationService},
+	 * {@code ILaunchPluginService}) and the retired {@code IModLocator} are not here: genuine 26.2 does not have them and
+	 * ignores a jar's listing of them, so a multi-version bundle that lists only those loads its JarJar mod as a bundle.
 	 */
 	public static final List<String> PLUGIN_SERVICES = List.of(
 			"net.neoforged.neoforgespi.locating.IModFileCandidateLocator",
 			"net.neoforged.neoforgespi.locating.IDependencyLocator",
 			"net.neoforged.neoforgespi.locating.IModFileReader",
-			"net.neoforged.neoforgespi.locating.IModLocator",
 			"net.neoforged.neoforgespi.transformation.ClassProcessor",
-			"net.neoforged.neoforgespi.transformation.ClassProcessorProvider",
-			"cpw.mods.modlauncher.api.ITransformationService",
-			"cpw.mods.modlauncher.serviceapi.ILaunchPluginService");
+			"net.neoforged.neoforgespi.transformation.ClassProcessorProvider");
 
 	private static final String JARJAR_METADATA = "META-INF/jarjar/metadata.json";
 

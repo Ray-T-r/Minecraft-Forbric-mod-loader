@@ -179,7 +179,7 @@ public final class AccessCensus {
 					+ "not widened: %s%s", u.kind(), u.source(), now, u.directive(),
 					carrier ? "" : " — the mod is marked on the Mods screen");
 			if (!carrier && !"?".equals(u.source())) {
-				ModCatalog.markByJar(u.source(), ModCatalog.Status.DEGRADED, "its access " + ("AT".equals(u.kind())
+				net.forbric.kernel.boot.KernelModCatalog.markByJar(u.source(), ModCatalog.Status.DEGRADED, "its access " + ("AT".equals(u.kind())
 						? "transformer" : "widener") + " names " + u.directive() + ", which an ecosystem re-typed");
 			}
 		}

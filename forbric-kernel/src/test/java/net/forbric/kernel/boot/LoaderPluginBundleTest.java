@@ -98,6 +98,23 @@ class LoaderPluginBundleTest {
 		assertEquals(List.of(), CompatibilityFindings.confirmedRequired());
 	}
 
+	/**
+	 * Twin: a bundle listing only ModLauncher services of older NeoForge builds. 26.2 has neither SPI and ignores the
+	 * listing, so on NeoForge its JarJar mod loads as any bundle's does — and here too.
+	 */
+	@Test void aBundleListingOnlyRetiredModLauncherServicesIsStillABundle() throws Exception {
+		Path bundle = install("legacy-bundle.jar", bundle(Map.of(
+				"cpw.mods.modlauncher.api.ITransformationService", "lil.Old",
+				"cpw.mods.modlauncher.serviceapi.ILaunchPluginService", "lil.Old")));
+		decide();
+		NestedCandidatePlan plan = DuplicateModArbiter.currentPlan();
+		assertNotNull(plan);
+		assertTrue(plan.selected().contains(bundle.toAbsolutePath()));
+		assertEquals(1, plan.nestedFiles().size(), "its mod loads");
+		MetadataFailures.recordFindings(path -> null, List.of(), mods(), path -> false);
+		assertEquals(List.of(), MetadataFailures.lost());
+	}
+
 	/** Twin: with a mod manifest of its own the jar is a mod, whatever services it lists — never refused here. */
 	@Test void aJarWithItsOwnManifestIsNotRefused() throws Exception {
 		Map<String, byte[]> entries = new LinkedHashMap<>(entries(Map.of(

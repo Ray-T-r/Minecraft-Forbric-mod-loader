@@ -398,8 +398,9 @@ final class ReachableCandidateSelector {
 	/** An explicit non-solution: retain chosen roots and only reachable descendants, never every losing jar. */
 	private Set<Path> fallback() {
 		Set<Path> selected = new LinkedHashSet<>();
+		// An identity-less root loads; an early-service wrapper only with the mod it carries, as the model has it.
 		for (var node : graph.nodes().values()) if (node.root() && !node.excluded()
-				&& node.claim() != null && node.claim().modIds().isEmpty()) selected.add(node.path());
+				&& node.claim() != null && node.claim().modIds().isEmpty() && graph.wrapped(node.path()).isEmpty()) selected.add(node.path());
 		for (String id : rootIds) {
 			List<Path> candidates = new ArrayList<>(identities.get(id)); candidates.sort(candidateOrder(true, id));
 			Path choice = candidates.stream().filter(graph::installed)
@@ -410,6 +411,9 @@ final class ReachableCandidateSelector {
 			Path forced = identities.getOrDefault(pin.getKey(), List.of()).stream().filter(p -> family(p) == pin.getValue()).findFirst().orElse(null);
 			if (forced != null) addWithParent(forced, selected, new HashSet<>());
 		}
+		// A carried mod chosen above brought a wrapper with it only when that wrapper was its first parent.
+		for (var node : graph.nodes().values()) if (node.root() && !node.excluded()
+				&& graph.wrapped(node.path()).stream().anyMatch(selected::contains)) selected.add(node.path());
 		for (int round = 0; round < graph.nodes().size(); round++) {
 			boolean changed = false;
 			for (var edge : graph.edges()) {

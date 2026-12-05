@@ -205,7 +205,7 @@ public final class AbiLinkAudit {
 			ForbricLog.warn("[Forbric/AbiAudit] %s was compiled against a different %s than this instance carries — %d "
 					+ "class(es) it names do not exist here: %s%s", f.jar(), f.family(), f.missing().size(),
 					String.join(", ", shown).replace('/', '.'), f.missing().size() > shown.size() ? ", …" : "");
-			ModCatalog.markByJar(f.jar(), ModCatalog.Status.DEGRADED, "compiled against a different " + f.family() + " — "
+			KernelModCatalog.markByJar(f.jar(), ModCatalog.Status.DEGRADED, "compiled against a different " + f.family() + " — "
 					+ f.missing().get(0).replace('/', '.') + " is not in this instance");
 		}
 		ForbricLog.info("[Forbric/AbiAudit] scanned %d jar(s) in %d ms: %d with dangling Forge-family references", scanned,

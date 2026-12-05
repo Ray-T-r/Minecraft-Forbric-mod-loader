@@ -92,6 +92,13 @@ class EarlyServiceJarsTest {
 		assertTrue(constants(visitor).contains(".jar"), "only .jar files: " + constants(visitor));
 	}
 
+	/** Every loader plug-in SPI a bundle is refused for exists on the carrier: a service 26.2 has not got refuses nothing. */
+	@Test void everyPluginServiceIsOneTheCarrierHas() throws Exception {
+		for (String spi : LoaderPluginJudge.PLUGIN_SERVICES) {
+			assertNotNull(TestFixtures.requireEntry(Fixture.STAGED, NEO_RUNTIME, spi.replace('.', '/') + ".class"), spi);
+		}
+	}
+
 	@Test void onlyJarsDirectlyInModsListingAnEarlyServiceAreLocated() throws Exception {
 		Path mods = Files.createDirectories(root.resolve("mods"));
 		Path service = write(mods.resolve("window.jar"), Map.of(

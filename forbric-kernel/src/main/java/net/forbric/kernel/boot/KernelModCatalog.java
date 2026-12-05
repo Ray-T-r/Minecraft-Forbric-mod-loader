@@ -177,6 +177,32 @@ public final class KernelModCatalog {
 		return names;
 	}
 
+	/**
+	 * As {@link #rowJarsOf(Path)}, for a finding that knows the jar only by its file name (an audit's, an access
+	 * directive's source): the name itself and, when it is the file name of an early-service jar of {@code mods/} this
+	 * boot selected, the files of the mods it carries.
+	 */
+	static List<String> rowJarsOf(String jarFileName) {
+		List<String> names = new ArrayList<>();
+		if (jarFileName == null || jarFileName.isBlank()) return names;
+		names.add(jarFileName);
+		NestedCandidatePlan plan = DuplicateModArbiter.currentPlan();
+		if (plan == null) return names;
+		for (var node : plan.inventory().nodes().values()) {
+			if (!node.root() || !jarFileName.equals(String.valueOf(node.path().getFileName()))) continue;
+			for (String name : rowJarsOf(node.path())) if (!names.contains(name)) names.add(name);
+		}
+		return names;
+	}
+
+	/**
+	 * {@link ModCatalog#markByJar}, for every row {@code jarFileName} stands for ({@link #rowJarsOf(String)}): a finding
+	 * about an early-service jar's own classes is a finding about the mods it carries, which have the rows.
+	 */
+	public static void markByJar(String jarFileName, ModCatalog.Status status, String detail) {
+		for (String name : rowJarsOf(jarFileName)) ModCatalog.markByJar(name, status, detail);
+	}
+
 	private static final String JIJ_DIR = "jij";
 	/** A bundled jar whose parent the extraction layout does not record. Still bundled; just unattributed. */
 	static final String UNKNOWN_PARENT = "?";

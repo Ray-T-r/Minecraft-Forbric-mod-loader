@@ -42,6 +42,7 @@ import net.forbric.api.CompatibilityFindings;
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
 import net.forbric.api.ModCatalog;
+import net.forbric.kernel.discovery.EarlyServiceJars;
 import net.forbric.kernel.discovery.MetadataFailures;
 
 /**
@@ -56,6 +57,7 @@ class NeoStartupServiceAuditTest {
 
 	@BeforeEach @AfterEach void reset() {
 		DuplicateModArbiter.reset(); MultiLoaderArbiter.reset(); CompatibilityFindings.reset(); MetadataFailures.reset();
+		EarlyServiceJars.reset();
 		ModCatalog.publish(List.of());
 	}
 
@@ -81,6 +83,24 @@ class NeoStartupServiceAuditTest {
 		assertEquals(ModCatalog.Status.OK, status("plain"));
 		assertEquals(ModCatalog.Status.DEGRADED, status("inner"), "the wrapper's locator is its carried mod's");
 		assertTrue(detail("inner").contains("IDependencyLocator"), detail("inner"));
+	}
+
+	/**
+	 * An audit that knows a jar only by its file name (the ABI audit, an access directive's source) reaches the mods an
+	 * early-service wrapper carries the same way: the wrapper has no row of its own, so marking it by name alone was lost.
+	 */
+	@Test void aFindingNamingTheWrapperByFileNameLandsOnTheModItCarries() throws Exception {
+		install("wrapper.jar", jar("wrapper_dummy", Map.of(SERVICES + "earlywindow.GraphicsBootstrapper", "w.Boot\n"), true));
+		install("plain.jar", jar("plain", Map.of(), false));
+		DuplicateModArbiter.arbitrate(mods(), EnvType.SERVER);
+		publishCatalog();
+
+		KernelModCatalog.markByJar("wrapper.jar", ModCatalog.Status.DEGRADED, "compiled against a different NeoForge");
+		KernelModCatalog.markByJar("nowhere.jar", ModCatalog.Status.DEGRADED, "invents nothing");
+
+		assertEquals(ModCatalog.Status.DEGRADED, status("inner"), "the wrapper's own classes are its carried mod's");
+		assertTrue(detail("inner").contains("compiled against a different NeoForge"), detail("inner"));
+		assertEquals(ModCatalog.Status.OK, status("plain"));
 	}
 
 	/** A jar another family owns is not looked at: its NeoForge services would not run on that loader either. */

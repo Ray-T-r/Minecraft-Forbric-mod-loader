@@ -150,6 +150,50 @@ class EarlyServiceJarMetadataTest {
 		}
 	}
 
+	/**
+	 * The same, when the bounded search gives up before the pin is settled and the selection falls back: the wrapper
+	 * still follows the mod it carries, as the model's clause has it, rather than loading because it has no identity.
+	 */
+	@Test void theFallbackSelectionKeepsAWrapperWithTheModItCarries() throws Exception {
+		Path kiln = install("kiln-2.0.jar", wrapper("kiln", true, true, false));
+		Path fabric = install("kiln-fabric-2.0.jar", zip(Map.of("fabric.mod.json",
+				"{\"schemaVersion\":1,\"id\":\"kiln\",\"version\":\"2.0\"}".getBytes(StandardCharsets.UTF_8))));
+		System.setProperty("forbric.modOwner", "kiln=fabric");
+		System.setProperty("forbric.arbitrationMaxNodes", "1");
+		try {
+			DuplicateModArbiter.Decision decision = decide();
+			assertFalse(decision.suppressed(fabric), "pinned: the Fabric build loads");
+			assertTrue(decision.suppressed(kiln), "and the wrapper of the build that lost stays out with it");
+		} finally {
+			System.clearProperty("forbric.modOwner");
+			System.clearProperty("forbric.arbitrationMaxNodes");
+		}
+	}
+
+	/**
+	 * A universal jar — fabric.mod.json, a NeoForge @Mod and its toml — that also lists an early service. NeoForge loads
+	 * it as a service jar with no mod, so its NeoForge half has nothing to load; it loads as its Fabric mod, as on native
+	 * Fabric. RED before: NeoForge won by preference, the Fabric half was suppressed, and the mod loaded on neither side.
+	 */
+	@Test void aUniversalJarListingAnEarlyServiceLoadsAsItsFabricMod() throws Exception {
+		Map<String, byte[]> entries = new LinkedHashMap<>();
+		entries.put("fabric.mod.json", ("{\"schemaVersion\":1,\"id\":\"foo\",\"version\":\"1.0\","
+				+ "\"entrypoints\":{\"main\":[\"foo.FooFabric\"]}}").getBytes(StandardCharsets.UTF_8));
+		entries.put("META-INF/neoforge.mods.toml", toml("foo", "").getBytes(StandardCharsets.UTF_8));
+		entries.put(BOOTSTRAPPER, "foo.Boot\n".getBytes(StandardCharsets.UTF_8));
+		entries.put("foo/FooFabric.class", type("foo/FooFabric", "net/fabricmc/api/ModInitializer", null));
+		entries.put("foo/FooNeo.class", type("foo/FooNeo", null, "Lnet/neoforged/fml/common/Mod;"));
+		Path foo = install("foo-universal.jar", zip(entries));
+		DuplicateModArbiter.Decision decision = decide();
+
+		assertEquals(new JarClaim.Owned(net.forbric.api.Ecosystem.FABRIC), MultiLoaderArbiter.claimOf(foo),
+				"the half that can load a mod from it");
+		assertFalse(MultiLoaderArbiter.suppressedFor(foo, net.forbric.api.Ecosystem.FABRIC));
+		assertFalse(decision.suppressed(foo));
+		assertEquals(foo.toAbsolutePath(), DuplicateModArbiter.loadedClaimant("foo"), "foo loads, from this jar");
+		assertEquals(List.of(), forgeFamilyIds(), "and not as a NeoForge mod, which genuine FML never reads from it");
+	}
+
 	/** A wrapper carrying no mod — only its services — is still the player's install: on the class path, never suppressed. */
 	@Test void aServiceJarCarryingNoModStillLoadsItsClasses() throws Exception {
 		Map<String, byte[]> entries = new LinkedHashMap<>();
@@ -225,8 +269,19 @@ class EarlyServiceJarMetadataTest {
 	}
 
 	private static byte[] type(String name) {
+		return type(name, null, null);
+	}
+
+	/** A class {@code name} implementing {@code itf} (or nothing) and annotated {@code annotation(value = "foo")}. */
+	private static byte[] type(String name, String itf, String annotation) {
 		org.objectweb.asm.ClassWriter writer = new org.objectweb.asm.ClassWriter(0);
-		writer.visit(org.objectweb.asm.Opcodes.V21, org.objectweb.asm.Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+		writer.visit(org.objectweb.asm.Opcodes.V21, org.objectweb.asm.Opcodes.ACC_PUBLIC, name, null, "java/lang/Object",
+				itf == null ? null : new String[] {itf});
+		if (annotation != null) {
+			var visitor = writer.visitAnnotation(annotation, true);
+			visitor.visit("value", "foo");
+			visitor.visitEnd();
+		}
 		writer.visitEnd();
 		return writer.toByteArray();
 	}
