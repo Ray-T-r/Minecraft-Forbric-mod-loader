@@ -32,6 +32,10 @@ import net.forbric.kernel.TestFixtures;
  *
  * <p>{@link #KNOWN} is what differs today and is accepted, and the comparison must match it exactly: a new
  * difference is red, and so is one closed without taking it off the list.
+ *
+ * <p>The internals mods link against despite their package — the launcher and the status window — are held to Fabric
+ * Loader the same way ({@link #INTERNALS}, {@link #KNOWN_INTERNALS}): they used to carry only the members someone had
+ * seen called, and the next member a mod called was a crash.
  */
 class FabricLoaderApiSurfaceTest {
 	private static final Path KERNEL = Path.of("build/classes/java/main");
@@ -57,16 +61,55 @@ class FabricLoaderApiSurfaceTest {
 			"net/fabricmc/loader/api/metadata/version/VersionInterval#static not(Lnet/fabricmc/loader/api/metadata/version/VersionInterval;)Ljava/util/List;",
 			"net/fabricmc/loader/api/metadata/version/VersionInterval#static or(Ljava/util/Collection;Lnet/fabricmc/loader/api/metadata/version/VersionInterval;)Ljava/util/List;");
 
+	/**
+	 * The internals mods link against although they are not API: the launcher a mod reaches for to put a jar it
+	 * unpacked on the classpath or to load a class into the game's loader ({@code FabricLauncherBase.getLauncher()}),
+	 * and the status window a mod opens to tell the player something went wrong ({@code impl.gui}). Their whole public
+	 * surface, as for the API: a mod linking any member of it -- OneConfig's {@code loadIntoTarget}, Kiwi's
+	 * {@code new FabricStatusTree} -- links against Fabric Loader's, not against the part someone once saw called.
+	 */
+	private static final List<String> INTERNALS = List.of("net/fabricmc/loader/impl/launch/FabricLauncher.class",
+			"net/fabricmc/loader/impl/launch/FabricLauncherBase.class", "net/fabricmc/loader/impl/gui/");
+
+	/**
+	 * Accepted on 2026-11-25: none of the 1066 jars and 1152 nested jars of the mod census names any of these outside
+	 * Fabric Loader's own copy. Each is a type the kernel does not carry -- the mapping configuration Knot reads its
+	 * mapping tree from, and the formatted exception a launcher's main catches -- or plumbing only a launcher subclass
+	 * calls while it starts the game, which here is the kernel's own boot ({@code KernelMixinBootstrap}, the boot's own
+	 * crash handling). A mod calling one still fails by name, at the call.
+	 */
+	private static final Set<String> KNOWN_INTERNALS = Set.of(
+			"net/fabricmc/loader/impl/launch/FabricLauncher#getMappingConfiguration()Lnet/fabricmc/loader/impl/launch/MappingConfiguration;",
+			"net/fabricmc/loader/impl/launch/FabricLauncherBase#getMappingConfiguration()Lnet/fabricmc/loader/impl/launch/MappingConfiguration;",
+			"net/fabricmc/loader/impl/launch/FabricLauncherBase#static finishMixinBootstrapping()V",
+			"net/fabricmc/loader/impl/launch/FabricLauncherBase#static handleFormattedException(Lnet/fabricmc/loader/impl/FormattedException;)V",
+			"net/fabricmc/loader/impl/launch/FabricLauncherBase#static setupUncaughtExceptionHandler()V");
+
 	@Test
 	void theKernelsFabricLoaderApiIsFabricLoaders() throws IOException {
+		Set<String> differences = new TreeSet<>();
+		int classes = compareWithFabricLoader(PACKAGES, differences);
+		assertEquals(true, classes > 20, "Fabric Loader's API was not found in " + TestFixtures.fabricLoaderJar());
+		assertEquals(KNOWN, differences, "the kernel's Fabric Loader API differs from Fabric Loader's");
+	}
+
+	@Test
+	void theInternalsModsLinkAgainstAreFabricLoaders() throws IOException {
+		Set<String> differences = new TreeSet<>();
+		int classes = compareWithFabricLoader(INTERNALS, differences);
+		assertEquals(true, classes >= 8, "Fabric Loader's launcher and status window were not found in " + TestFixtures.fabricLoaderJar());
+		assertEquals(KNOWN_INTERNALS, differences, "the kernel's Fabric Loader internals differ from Fabric Loader's");
+	}
+
+	/** Compares every public class of Fabric Loader's jar under {@code prefixes}; returns how many there were. */
+	private static int compareWithFabricLoader(List<String> prefixes, Set<String> differences) throws IOException {
 		Path jar = TestFixtures.fabricLoaderJar();
 		TestFixtures.requireFiles(TestFixtures.Fixture.THIRD_PARTY, "Fabric Loader 0.19.3 in a local launcher's libraries", jar);
-		Set<String> differences = new TreeSet<>();
 		int classes = 0;
 		try (ZipFile fabric = new ZipFile(jar.toFile())) {
 			for (ZipEntry entry : fabric.stream().toList()) {
 				String name = entry.getName();
-				if (!name.endsWith(".class") || PACKAGES.stream().noneMatch(name::startsWith) || name.matches(".*\\$\\d.*")) continue;
+				if (!name.endsWith(".class") || prefixes.stream().noneMatch(name::startsWith) || name.matches(".*\\$\\d.*")) continue;
 				ClassNode theirs = read(fabric.getInputStream(entry).readAllBytes());
 				if ((theirs.access & Opcodes.ACC_PUBLIC) == 0) continue;
 				classes++;
@@ -78,8 +121,7 @@ class FabricLoaderApiSurfaceTest {
 				compare(theirs, read(Files.readAllBytes(own)), differences);
 			}
 		}
-		assertEquals(true, classes > 20, "Fabric Loader's API was not found in " + jar);
-		assertEquals(KNOWN, differences, "the kernel's Fabric Loader API differs from Fabric Loader's");
+		return classes;
 	}
 
 	private static void compare(ClassNode theirs, ClassNode ours, Set<String> differences) {

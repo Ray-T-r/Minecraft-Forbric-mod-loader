@@ -26,7 +26,9 @@ import java.util.Set;
  * {@code FabricLoaderImpl}'s entrypoint storage, its mixin plugin reads the legacy
  * {@code net.fabricmc.loader.FabricLoader}, pets-mod calls {@code StringUtil.capitalize}, and owo anchors on
  * {@code Hooks.startServer}. Each is shipped as the narrowest surface those mods use, by exact name, so anything beyond
- * it still fails by name.
+ * it still fails by name. Two are shipped whole, because a mod links whatever member of them it likes: the launcher
+ * ({@code impl.launch.FabricLauncher} and its base), and the status window a mod opens to tell the player what went
+ * wrong ({@code impl.gui}) — Kiwi builds a {@code FabricStatusTree} before it even knows whether it has anything to say.
  *
  * <p><b>Pinned to the parent, by exact name.</b> There must be one copy, the kernel's: a mod that shaded Fabric
  * Loader's real {@code FabricLoaderImpl} would otherwise win child-first and run Fabric's own static initialiser in
@@ -64,10 +66,22 @@ public final class FabricLoaderInternals {
 			"net.fabricmc.loader.impl.metadata.DependencyOverrides",
 			"net.fabricmc.loader.impl.metadata.DependencyOverrides$Entry",
 			"net.fabricmc.loader.impl.metadata.DependencyOverrides$Operation",
-			"net.fabricmc.loader.impl.discovery.ModCandidateImpl");
+			"net.fabricmc.loader.impl.discovery.ModCandidateImpl",
+			"net.fabricmc.loader.impl.gui.FabricGuiEntry",
+			"net.fabricmc.loader.impl.gui.FabricStatusTree",
+			"net.fabricmc.loader.impl.gui.FabricStatusTree$FabricStatusTab",
+			"net.fabricmc.loader.impl.gui.FabricStatusTree$FabricStatusNode",
+			"net.fabricmc.loader.impl.gui.FabricStatusTree$FabricStatusButton",
+			"net.fabricmc.loader.impl.gui.FabricStatusTree$FabricTreeWarningLevel",
+			"net.fabricmc.loader.impl.gui.FabricStatusTree$FabricBasicButtonType");
 
-	/** Shipped internals the game itself calls; pinned, never withheld. */
-	static final Set<String> ALWAYS = Set.of("net.fabricmc.loader.impl.game.minecraft.Hooks");
+	/**
+	 * Shipped internals pinned and never withheld: the hook the game itself calls, and the launcher, which the kernel
+	 * shipped before the switch existed (CustomSkinLoader's {@code addToClassPath}), so the switch's "as before" keeps it.
+	 */
+	static final Set<String> ALWAYS = Set.of("net.fabricmc.loader.impl.game.minecraft.Hooks",
+			"net.fabricmc.loader.impl.launch.FabricLauncher",
+			"net.fabricmc.loader.impl.launch.FabricLauncherBase");
 
 	private FabricLoaderInternals() {
 	}

@@ -25,8 +25,10 @@ import java.awt.GraphicsEnvironment;
 import java.awt.HeadlessException;
 import java.awt.Rectangle;
 import java.awt.Window;
+import java.io.DataInputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -43,6 +45,7 @@ import javax.swing.JTextArea;
 import javax.swing.SwingUtilities;
 import javax.swing.UIManager;
 
+import net.fabricmc.loader.impl.gui.FabricStatusTree;
 import net.forbric.kernel.util.Caught;
 
 /**
@@ -171,8 +174,17 @@ public final class DependencyDialogMain {
 		System.setProperty("sun.java2d.d3d", "false");
 	}
 
+	/** The child's flag for a Fabric mod's status window ({@code FabricGuiEntry.open}); the launch goes on after it. */
+	static final String STATUS_FLAG = "--status-tree";
+	/** The same window when the game ends right after it ({@code displayError} with {@code exitAfter}). */
+	static final String STATUS_FINAL_FLAG = "--status-tree-final";
+
 	public static void main(String[] args) {
 		avoidOverlayRenderingCorruption();
+		if (args.length > 1 && (STATUS_FLAG.equals(args[1]) || STATUS_FINAL_FLAG.equals(args[1]))) {
+			statusMain(Path.of(args[0]), STATUS_FINAL_FLAG.equals(args[1]));
+			return;
+		}
 		if (args.length > 1 && "--compatibility".equals(args[1])) {
 			confirmationMain(Path.of(args[0]));
 			return;
@@ -289,6 +301,70 @@ public final class DependencyDialogMain {
 					+ " every mod", report);
 		}
 		System.exit(answer);
+	}
+
+	private static void statusMain(Path report, boolean last) {
+		FabricStatusTree tree;
+		try (DataInputStream in = new DataInputStream(Files.newInputStream(report))) {
+			tree = new FabricStatusTree(in);
+		} catch (Throwable unreadable) {
+			Caught.warn(unreadable, "[Forbric/Deps] could not read the status window %s; nothing to show", report);
+			System.exit(CONTINUE);
+			return;
+		}
+		showStatusAndExit(tree, last);
+	}
+
+	/**
+	 * Shows a Fabric mod's status window in this process and exits when it is closed: what the window's own process
+	 * runs ({@code FabricGuiEntry.main} too, for the tree on standard input). Nothing is asked: the one button closes
+	 * it, and every way it ends — that button, a closed window, no display — is {@link #CONTINUE}.
+	 *
+	 * @param last whether the game ends after it: the button then says quit instead of launch
+	 */
+	public static void showStatusAndExit(FabricStatusTree tree, boolean last) {
+		try {
+			DialogLang lang = language();
+			try { UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName()); }
+			catch (Exception ignored) {
+				Caught.warn(ignored, "[Forbric/Deps] could not set the system look and feel; the dialog uses the"
+						+ " cross-platform one");
+			}
+			onEventThread(() -> showContent(lang, statusBlocks(lang, tree), StatusTreeText.text(tree), tree.title,
+					content -> statusPane(lang, tree, content, last), value -> CONTINUE));
+		} catch (NoDisplayAsked cannotDraw) {
+			// The dry run's child: it was started to find that it cannot draw.
+			Caught.expected(cannotDraw);
+		} catch (Throwable unavailable) {
+			Caught.warn(unavailable, "[Forbric/Deps] the status window \"%s\" could not be shown; it is in the log",
+					tree.title);
+		}
+		System.exit(CONTINUE);
+	}
+
+	/** The mod's own text, then the messages it put directly under its tabs, capped as the dependency summary is. */
+	static List<String> statusBlocks(DialogLang lang, FabricStatusTree tree) {
+		List<StatusTreeText.Line> messages = StatusTreeText.messages(tree);
+		StringBuilder bullets = new StringBuilder();
+		int shown = Math.min(messages.size(), SUMMARY_BULLETS);
+		for (int i = 0; i < shown; i++) bullets.append(BULLET).append(messages.get(i).text()).append('\n');
+		if (messages.size() > shown) {
+			bullets.append(MORE).append(lang.get("summary.more", messages.size() - shown)).append('\n');
+		}
+		return List.of(tree.mainText, bullets.toString());
+	}
+
+	/** One button, which closes the window; its icon is the tree's most serious level. */
+	static JOptionPane statusPane(DialogLang lang, FabricStatusTree tree, Component content, boolean last) {
+		FabricStatusTree.FabricTreeWarningLevel level = FabricStatusTree.FabricTreeWarningLevel.NONE;
+		for (FabricStatusTree.FabricStatusTab tab : tree.tabs) {
+			level = FabricStatusTree.FabricTreeWarningLevel.getHighest(level, tab.node.getMaximumWarningLevel());
+		}
+		int type = level == FabricStatusTree.FabricTreeWarningLevel.ERROR ? JOptionPane.ERROR_MESSAGE
+				: level == FabricStatusTree.FabricTreeWarningLevel.WARN ? JOptionPane.WARNING_MESSAGE
+				: JOptionPane.INFORMATION_MESSAGE;
+		Object close = lang.get(last ? "button.quit" : "button.continue");
+		return new JOptionPane(content, type, JOptionPane.DEFAULT_OPTION, null, new Object[] { close }, close);
 	}
 
 	/**

@@ -100,7 +100,7 @@ class FabricLoaderInternalsTest {
 		try (Stream<Path> files = Files.walk(internals)) {
 			unpinned = files.filter(p -> p.toString().endsWith(".class"))
 					.map(p -> root.relativize(p).toString().replace('\\', '/'))
-					.filter(p -> !p.startsWith("net/fabricmc/loader/api/") && !p.startsWith("net/fabricmc/loader/impl/launch/"))
+					.filter(p -> !p.startsWith("net/fabricmc/loader/api/"))
 					.map(p -> p.substring(0, p.length() - ".class".length()).replace('/', '.'))
 					.filter(name -> !FabricLoaderInternals.pinned(name))
 					.toList();
