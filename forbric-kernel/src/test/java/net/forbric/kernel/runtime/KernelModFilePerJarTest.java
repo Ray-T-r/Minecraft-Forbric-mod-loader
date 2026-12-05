@@ -238,7 +238,7 @@ class KernelModFilePerJarTest {
 		}
 		try (URLClassLoader runtime = runtimeLoader()) {
 			Object file = Class.forName("net.forbric.kernel.runtime.KernelModFile", true, runtime)
-					.getConstructor(String.class, Path.class).newInstance("badmod", bad);
+					.getMethod("of", String.class, Path.class).invoke(null, "badmod", bad);
 			Object contents = invoke(file, "getContents");
 			assertNotNull(contents, "IModFile.getContents() is never null");
 			// Through the interface: the implementations are package-private.
