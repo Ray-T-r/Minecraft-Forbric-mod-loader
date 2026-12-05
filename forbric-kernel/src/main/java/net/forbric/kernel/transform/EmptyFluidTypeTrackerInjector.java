@@ -27,8 +27,8 @@ import org.objectweb.asm.tree.VarInsnNode;
  * minecraft:lava} nor a Fabric behaviour's tag (KernelFluidTypes) — meaning "entities do not interact with it", which
  * is what vanilla does with such a fluid. But the walk made a tracker for it all the same, and NeoForge's entity code
  * reads any tracker with height as "in a fluid": {@code shouldTravelInFluid} asks {@code isInFluidType(state)}, so a
- * body in such a fluid moved as through lava (NeoForge's {@code travelInFluid} sends every fluid but water there),
- * where on Fabric it falls through it as through air.
+ * body in such a fluid was held still (NeoForge's {@code travelInFluid} asks the type to {@code move} it, which the empty
+ * type does not, and has a branch for water and lava only), where on Fabric it falls through it as through air.
  *
  * <p>NeoForge's private {@code getTrackerFor(FluidType)}, which only the walk calls, answers null for the empty type —
  * the walk already passes over a cell with no tracker. That is keyed on the type, not on whether the kernel gave it: a
@@ -56,7 +56,7 @@ public final class EmptyFluidTypeTrackerInjector implements ClassTransformer {
 	@Override public AnchorSet anchors() {
 		if (!enabled()) return AnchorSet.scanned("NeoForge's empty fluid type keeps a tracker with -D" + PROPERTY + "=off");
 		return AnchorSet.of(new AnchorSet.Anchor(INTERACTION, AnchorSet.Severity.REQUIRED,
-				"a body in a Fabric fluid in no tag moves as through lava instead of falling through it"));
+				"a body in a Fabric fluid in no tag is held still instead of falling through it"));
 	}
 
 	@Override public byte[] transform(String className, byte[] bytes, TransformContext context) {
