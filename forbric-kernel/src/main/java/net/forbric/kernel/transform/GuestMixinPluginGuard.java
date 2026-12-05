@@ -69,6 +69,9 @@ import net.forbric.kernel.util.ForbricLog;
  *
  * <p>The failure is still reported, once per plugin and method, naming the mod's class. That line is the whole
  * point: it says which plugin misbehaved, at the moment it did.
+ *
+ * <p>One answer is also read on its way out: what {@code getMixins} adds goes through {@link #pluginAdded}, which takes
+ * out a mixin extending one the kernel left out of the mod's configs — Mixin would only reject it, naming no reason.
  */
 public final class GuestMixinPluginGuard implements ClassTransformer {
 
@@ -322,6 +325,13 @@ public final class GuestMixinPluginGuard implements ClassTransformer {
 		// handler below would swallow, so every answer of the plugin became the no-opinion fallback.
 		code.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, owner.name, method.name, method.desc, (owner.access & Opcodes.ACC_INTERFACE) != 0));
 		if (observed) code.add(postApplyHook("afterPostApply"));
+		if ("getMixins".equals(original) && GET_MIXINS_DESC.equals(method.desc)) {
+			// The answer, then the plugin under it, swapped into pluginAdded's (plugin, answer) order. Inside the try, so a
+			// hook that throws is answered like a plugin that throws; it does not throw (see pluginAdded).
+			code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+			code.add(new InsnNode(Opcodes.SWAP));
+			code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, GUARD, "pluginAdded", PLUGIN_ADDED_DESC, false));
+		}
 		code.add(new InsnNode(returnType.getOpcode(Opcodes.IRETURN)));
 		code.add(end);
 
@@ -370,6 +380,26 @@ public final class GuestMixinPluginGuard implements ClassTransformer {
 		for (int slot = 0; slot <= 3; slot++) call.add(new VarInsnNode(Opcodes.ALOAD, slot));
 		call.add(new MethodInsnNode(Opcodes.INVOKESTATIC, GUARD, hook, HOOK_DESC, false));
 		return call;
+	}
+
+	/** {@code List getMixins()}: the mixins a plugin adds to its config. */
+	static final String GET_MIXINS_DESC = "()Ljava/util/List;";
+	private static final String PLUGIN_ADDED_DESC = "(Ljava/lang/Object;Ljava/util/List;)Ljava/util/List;";
+
+	/**
+	 * Called from a guarded {@code getMixins} with what the plugin answered: the answer less every mixin in it that
+	 * extends a mixin the kernel left out ({@link net.forbric.kernel.mixin.KernelGuestMixinAdapter#pluginAddedWithoutLeftOutParents}),
+	 * which Mixin would only reject. Never throws into the guest: a failure answers as the plugin did.
+	 */
+	@SuppressWarnings({"unchecked", "rawtypes"})
+	public static java.util.List pluginAdded(Object plugin, java.util.List added) {
+		try {
+			return net.forbric.kernel.mixin.KernelGuestMixinAdapter.pluginAddedWithoutLeftOutParents(plugin, added);
+		} catch (Throwable ignored) {
+			Caught.warn(ignored, "[Forbric/Mixin] could not check the mixins %s adds for ones extending a left-out mixin; "
+					+ "its answer stands", plugin == null ? null : plugin.getClass().getName());
+			return added;
+		}
 	}
 
 	/** Called from a guarded {@code postApply} before its body runs. Never throws into the guest. */

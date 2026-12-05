@@ -692,7 +692,7 @@ public final class ForbricMixinService
 				// the shipped table speaks for that base at all (NativeAbsentTargets).
 				for (String owned : KernelGuestMixinAdapter.unfitMixins(name, bytes,
 						r -> readAdapterClass(r), envType, ForbricMixinService::readGameResource,
-						ForbricMixinService::servingBase)) {
+						ForbricMixinService::servingBase, ForbricMixinService::servingRoot, ForbricMixinService::jarIndex)) {
 					if (!drop.contains(owned)) drop.add(owned);
 				}
 			}
@@ -807,6 +807,50 @@ public final class ForbricMixinService
 	}
 
 	private static final java.util.Map<java.nio.file.Path, String> BASE_DIGESTS = new java.util.concurrent.ConcurrentHashMap<>();
+
+	/**
+	 * Where the game loader serves {@code resourcePath} from: the location the resource was found in, less the path
+	 * itself ({@code jar:file:/…/mod.jar!/}, or a directory's root), so two resources of one jar share it and a jar a
+	 * mod nests has its own. Null when the game loader's own jars do not serve it. What keeps the cast closure's walk
+	 * through a mod's plain classes in that mod's jar ({@link KernelGuestMixinAdapter}).
+	 */
+	/**
+	 * What the jar an origin names constructs ({@link KernelGuestMixinAdapter.JarIndex}), read from it once: the jar
+	 * file the {@code jar:} URL of a mod's or a nested library's root opens (shared with the loader's own reads, so not
+	 * closed here). Null for a root that is no jar, such as a directory.
+	 */
+	private static final java.util.Map<String, KernelGuestMixinAdapter.JarIndex> JAR_INDEXES = new java.util.concurrent.ConcurrentHashMap<>();
+
+	private static KernelGuestMixinAdapter.JarIndex jarIndex(String root) {
+		return JAR_INDEXES.computeIfAbsent(root, one -> {
+			try {
+				if (!one.startsWith("jar:")) return null;
+				if (!(java.net.URI.create(one).toURL().openConnection() instanceof java.net.JarURLConnection connection)) return null;
+				java.util.jar.JarFile jar = connection.getJarFile();
+				java.util.List<byte[]> classes = new java.util.ArrayList<>();
+				java.util.Enumeration<java.util.jar.JarEntry> entries = jar.entries();
+				while (entries.hasMoreElements()) {
+					java.util.jar.JarEntry entry = entries.nextElement();
+					if (entry.isDirectory() || !entry.getName().endsWith(".class")) continue;
+					try (java.io.InputStream in = jar.getInputStream(entry)) {
+						classes.add(in.readAllBytes());
+					}
+				}
+				return KernelGuestMixinAdapter.JarIndex.of(classes);
+			} catch (java.io.IOException | RuntimeException unreadable) {
+				Caught.warn(unreadable, "[Forbric/Mixin] could not index the jar at %s; instance calls into it are all "
+						+ "followed", one);
+				return null;
+			}
+		});
+	}
+
+	private static String servingRoot(String resourcePath) {
+		java.net.URL url = loader().findResource(resourcePath);
+		if (url == null) return null;
+		String where = url.toString();
+		return where.endsWith(resourcePath) ? where.substring(0, where.length() - resourcePath.length()) : where;
+	}
 
 	/** Cache for {@link #readAdapterClass}: ~70 configs re-request the same base targets. */
 	private record AdapterClass(ForbricClassLoader loader,ForbricClassLoader.BytecodeGeneration generation,byte[] bytes){}
@@ -941,6 +985,21 @@ public final class ForbricMixinService
 	}
 
 	/** Which list put {@code configName:mixin} in {@link #suppressedMixinsFor}, in the words the report uses. */
+	/**
+	 * Whether {@code mixin} of {@code configName} is left out by hand ({@code -Dforbric.suppressMixins}) and by nothing
+	 * else: no kernel repair stands in for it (MergedBaseMixinCompat's list, whose pinned contracts say what such a
+	 * repair keeps alive), so what it implants is lost like what any mixin the kernel leaves out implants.
+	 */
+	static boolean suppressedByHandOnly(String configName, String mixin) {
+		String entry = configName + ":" + mixin;
+		if (MergedBaseMixinCompat.enabled() && MergedBaseMixinCompat.SUPPRESSED_MIXINS.contains(entry)) return false;
+		String csv = System.getProperty("forbric.suppressMixins");
+		if (csv == null || csv.isEmpty()) return false;
+		List<String> named = new ArrayList<>();
+		collectSuppressed(List.of(csv.split(",")), configName, named);
+		return named.contains(mixin);
+	}
+
 	static String suppressionSource(String configName, String mixin) {
 		String entry = configName + ":" + mixin;
 		if (MergedBaseMixinCompat.enabled() && MergedBaseMixinCompat.SUPPRESSED_MIXINS.contains(entry)) {
