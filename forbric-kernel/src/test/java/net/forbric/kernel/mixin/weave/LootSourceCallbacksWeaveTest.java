@@ -174,6 +174,14 @@ class LootSourceCallbacksWeaveTest implements Opcodes {
     }
     private void runThroughTheTypedBridge(ClassNode source)throws Exception{
         var plan=LootSourceCallbacks.plan(source);assertNotNull(plan);
+        Path fixture=bridgeFixture(plan,Map.of());String config="loot-source.mixins.json";
+        var on=WeaveHarness.run(work,"on",fixture,List.of(new WeaveHarness.Config(config,"lootcallbacks",Ecosystem.FABRIC)),List.of(),EnvType.SERVER,"audit.LootProbe","run",Map.of());
+        for(String expected:List.of("mode=plain out=original calls=[neo, replace:DATA_PACK, copy, modify:DATA_PACK, build] woven=1","mode=replaced out=replacement calls=[neo, replace:DATA_PACK, copy, modify:REPLACED, build] woven=1","mode=recorded out=original calls=[neo, replace:VANILLA, copy, modify:VANILLA, build] woven=1","mode=neoCancel out=null calls=[neo] woven=0","mode=replaceThrow throw=replace failed calls=[neo, replace:DATA_PACK]","mode=modifyThrow throw=modify failed calls=[neo, replace:DATA_PACK, copy, modify:DATA_PACK]","mode=mutable out=original calls=[neo, newReplace, copy, modify:DATA_PACK, build] woven=1","mode=all calls=[tags, all, holder] holder=true source=0","mode=allThrow throw=all failed calls=[tags, all] source=1","mode=holderThrow throw=holder failed calls=[tags, all, holder] source=0"))assertTrue(on.printed(expected),on.describe());
+        WeaveHarness.assertWovenAndVerified(on,"net/minecraft/world/level/storage/loot/LootTable$Builder",fixture);
+        var off=WeaveHarness.run(work,"off",fixture,List.of(new WeaveHarness.Config(config,"lootcallbacks",Ecosystem.FABRIC)),List.of(),EnvType.SERVER,"audit.LootProbe","run",Map.of(LootTableEventBridgeInjector.PROPERTY,"off"));assertTrue(off.printed("mode=plain out=original calls=[neo] woven=0"),off.describe());assertTrue(off.printed("mode=all calls=[tags] holder=false source=1"),off.describe());
+    }
+    /** The stand-in game, fabric-loot-api and probe {@link #runThroughTheTypedBridge} weaves, with {@code plan}'s helper and {@code extra} resources. */
+    private Path bridgeFixture(LootSourceCallbacks.Plan plan,Map<String,Path> extra)throws Exception{
         Map<String,String> sources=new LinkedHashMap<>();
         sources.put("net.minecraft.resources.Identifier","package net.minecraft.resources;public record Identifier(String value){}");
         sources.put("net.minecraft.resources.ResourceKey","package net.minecraft.resources;public record ResourceKey(Object registry,Object id){public static ResourceKey create(ResourceKey registry,Identifier id){return new ResourceKey(registry,id);}}");
@@ -206,17 +214,111 @@ class LootSourceCallbacksWeaveTest implements Opcodes {
              for(String test:new String[]{"plain","replaced","recorded","neoCancel","replaceThrow","modifyThrow","mutable"}){mode=test;calls.clear();LootTable.Builder.woven=0;LootUtil.SOURCES.remove();if(test.equals("recorded"))LootUtil.SOURCES.get().put(id,LootTableSource.VANILLA);if(test.equals("mutable"))LootTableEvents.REPLACE.current=(key,table,source,p)->{calls.add("newReplace");return null;};try{LootTable out=KernelLootBridge.loadLootTable(provider,id,new LootTable("original"));System.out.println("[LootOriginal] mode="+test+" out="+(out==null?"null":out.value)+" calls="+calls+" woven="+LootTable.Builder.woven);}catch(IllegalStateException fail){System.out.println("[LootOriginal] mode="+test+" throw="+fail.getMessage()+" calls="+calls);}}
              LootTableEvents.ALL_LOADED.current=(resources,registry)->{calls.add("all");if(mode.equals("allThrow"))throw new IllegalStateException("all failed");};
              for(String test:new String[]{"all","allThrow","holderThrow"}){mode=test;calls.clear();LootUtil.SOURCES.get().put(id,LootTableSource.VANILLA);LootTable table=new LootTable("holder");Holder.Reference<LootTable>holder=new Holder.Reference<>(table);WritableRegistry<LootTable>registry=new WritableRegistry<>(){public java.util.stream.Stream<Holder.Reference<LootTable>>listElements(){return java.util.stream.Stream.of(holder);}public ResourceKey key(){return net.minecraft.core.registries.Registries.LOOT_TABLE;}};try{KernelLootBridge.loadTagsForRegistry(new net.minecraft.server.packs.resources.ResourceManager(){},registry);System.out.println("[LootOriginal] mode="+test+" calls="+calls+" holder="+(table.holder==holder)+" source="+LootUtil.SOURCES.get().size());}catch(IllegalStateException fail){System.out.println("[LootOriginal] mode="+test+" throw="+fail.getMessage()+" calls="+calls+" source="+LootUtil.SOURCES.get().size());}}
-            }}
+            }
+            public void fallback()throws Throwable{ClassLoader loader=getClass().getClassLoader();LootTableEventDispatch.bind(loader);
+             org.objectweb.asm.tree.ClassNode source=new org.objectweb.asm.tree.ClassNode();try(var in=loader.getResourceAsStream("audit/loot-source.bin")){new org.objectweb.asm.ClassReader(in.readAllBytes()).accept(source,org.objectweb.asm.ClassReader.EXPAND_FRAMES);}
+             System.out.println("[LootFallback] offered="+LootSourceCallbacks.offer(loader,source,path->null));
+             LootTableEvents.REPLACE.current=(key,table,source2,p)->{calls.add("replace:"+source2);return null;};
+             LootTableEvents.MODIFY.current=(key,builder,source2,p)->calls.add("modify:"+source2);
+             LootTableEvents.ALL_LOADED.current=(resources,registry)->calls.add("all");
+             for(String test:new String[]{"recorded","unrecorded"}){mode=test;calls.clear();LootUtil.SOURCES.remove();if(test.equals("recorded"))LootUtil.SOURCES.get().put(id,LootTableSource.VANILLA);try{LootTable out=KernelLootBridge.loadLootTable(provider,id,new LootTable("original"));System.out.println("[LootFallback] mode="+test+" out="+(out==null?"null":out.value)+" calls="+calls);}catch(Throwable fail){System.out.println("[LootFallback] mode="+test+" threw="+fail+" calls="+calls);}}
+             mode="all";calls.clear();LootUtil.SOURCES.get().put(id,LootTableSource.VANILLA);LootTable table=new LootTable("holder");Holder.Reference<LootTable>holder=new Holder.Reference<>(table);WritableRegistry<LootTable>registry=new WritableRegistry<>(){public java.util.stream.Stream<Holder.Reference<LootTable>>listElements(){return java.util.stream.Stream.of(holder);}public ResourceKey key(){return net.minecraft.core.registries.Registries.LOOT_TABLE;}};
+             try{KernelLootBridge.loadTagsForRegistry(new net.minecraft.server.packs.resources.ResourceManager(){},registry);System.out.println("[LootFallback] mode=all calls="+calls+" holder="+(table.holder==holder)+" source="+LootUtil.SOURCES.get().size());}catch(Throwable fail){System.out.println("[LootFallback] mode=all threw="+fail+" calls="+calls+" source="+LootUtil.SOURCES.get().size());}}
+            }
             """.replace("HELPER",plan.helperName().replace('/','.')));
         sources.put("audit.mixin.BuildObserver","package audit.mixin;import org.spongepowered.asm.mixin.Mixin;import org.spongepowered.asm.mixin.injection.*;import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;@Mixin(net.minecraft.world.level.storage.loot.LootTable.Builder.class)public class BuildObserver{@Inject(method=\"build\",at=@At(\"RETURN\"))private void observed(CallbackInfoReturnable<net.minecraft.world.level.storage.loot.LootTable>ci){net.minecraft.world.level.storage.loot.LootTable.Builder.woven++;}}");
         List<Path> files=new ArrayList<>();for(var e:sources.entrySet()){Path file=work.resolve("src").resolve(e.getKey().replace('.','/')+".java");Files.createDirectories(file.getParent());Files.writeString(file,e.getValue());files.add(file);}
         Path realBridge=Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelLootBridge.java");if(!Files.exists(realBridge))realBridge=Path.of("forbric-kernel").resolve(realBridge);files.add(realBridge.toAbsolutePath());
         String config="loot-source.mixins.json";Path json=work.resolve(config);Files.writeString(json,"{\"required\":true,\"package\":\"audit.mixin\",\"mixins\":[\"BuildObserver\"]}");Path helper=work.resolve("helper.class");Files.write(helper,plan.helperBytes());
-        Path fixture=WeaveHarness.fixture(work,"loot-source",files,Map.of(config,json,plan.helperName()+".class",helper),List.of("-g"));
-        var on=WeaveHarness.run(work,"on",fixture,List.of(new WeaveHarness.Config(config,"lootcallbacks",Ecosystem.FABRIC)),List.of(),EnvType.SERVER,"audit.LootProbe","run",Map.of());
-        for(String expected:List.of("mode=plain out=original calls=[neo, replace:DATA_PACK, copy, modify:DATA_PACK, build] woven=1","mode=replaced out=replacement calls=[neo, replace:DATA_PACK, copy, modify:REPLACED, build] woven=1","mode=recorded out=original calls=[neo, replace:VANILLA, copy, modify:VANILLA, build] woven=1","mode=neoCancel out=null calls=[neo] woven=0","mode=replaceThrow throw=replace failed calls=[neo, replace:DATA_PACK]","mode=modifyThrow throw=modify failed calls=[neo, replace:DATA_PACK, copy, modify:DATA_PACK]","mode=mutable out=original calls=[neo, newReplace, copy, modify:DATA_PACK, build] woven=1","mode=all calls=[tags, all, holder] holder=true source=0","mode=allThrow throw=all failed calls=[tags, all] source=1","mode=holderThrow throw=holder failed calls=[tags, all, holder] source=0"))assertTrue(on.printed(expected),on.describe());
-        WeaveHarness.assertWovenAndVerified(on,"net/minecraft/world/level/storage/loot/LootTable$Builder",fixture);
-        var off=WeaveHarness.run(work,"off",fixture,List.of(new WeaveHarness.Config(config,"lootcallbacks",Ecosystem.FABRIC)),List.of(),EnvType.SERVER,"audit.LootProbe","run",Map.of(LootTableEventBridgeInjector.PROPERTY,"off"));assertTrue(off.printed("mode=plain out=original calls=[neo] woven=0"),off.describe());assertTrue(off.printed("mode=all calls=[tags] holder=false source=1"),off.describe());
+        Map<String,Path> resources=new LinkedHashMap<>(extra);resources.put(config,json);resources.put(plan.helperName()+".class",helper);
+        return WeaveHarness.fixture(work,"loot-source",files,resources,List.of("-g"));
+    }
+    /**
+     * Another mod's mixin observing the reload — a non-cancellable {@code @Inject} at the head of the proof's root, as Mixin
+     * weaves one (the target's arguments loaded, the CallbackInfo null when the handler never reads it, else made and kept
+     * in a fresh local, then the merged handler called) — changes nothing the bridge relies on, so the proof stands beside
+     * it. A callback that can cancel, one whose section writes a local the host reads, and a redirect of the serialization
+     * context stay unproved.
+     */
+    @Test void anObservingCallbackFromAnotherMixinLeavesTheProofStanding()throws Exception{
+        var plan=LootSourceCallbacks.plan(source());Path base=Path.of(System.getProperty("forbric.predicateBase",net.forbric.kernel.TestFixtures.stagedBase().toString()));net.forbric.kernel.TestFixtures.requireFiles(net.forbric.kernel.TestFixtures.Fixture.STAGED,"observed loot host",base);
+        try(ZipFile jar=new ZipFile(base.toFile())){
+            byte[] host=new LootTableEventBridgeInjector().transform(plan.targetName(),bytes(jar,plan.targetName().replace('.','/')+".class"),null);Path bridgePath=Path.of(System.getProperty("forbric.test.runtimeClasses","build/classes/java/runtime")).resolve("net/forbric/kernel/runtime/KernelLootBridge.class");byte[] bridge=Files.readAllBytes(bridgePath);var original=new NativeGameReferences(path->bytes(jar,path),null,net.forbric.kernel.TestFixtures.launchSources(base)).get(Ecosystem.FABRIC,plan.targetName().replace('.','/'));
+            java.util.function.Function<String,byte[]> reader=path->path.equals("net/forbric/kernel/runtime/KernelLootBridge.class")?bridge:path.equals(plan.targetName().replace('.','/')+".class")?host:bytes(jar,path);
+            Map<String,Boolean> verdicts=new LinkedHashMap<>();Map<String,List<String>> beside=new LinkedHashMap<>();
+            Map<String,byte[]> hosts=new LinkedHashMap<>();
+            hosts.put("unused info",write(observed(host,"reload",false,false,false)));
+            hosts.put("used info",write(observed(host,"reload",true,false,false)));
+            hosts.put("two observers",write(observed(observed(host,"reload",false,false,false),"reload",true,false,false)));
+            hosts.put("cancellable",write(observed(host,"reload",true,true,false)));
+            hosts.put("writes a host local",write(observed(host,"reload",true,false,true)));
+            hosts.put("redirected context",write(redirected(host)));
+            ClassNode unmerged=observed(host,"reload",false,false,false);unmerged.methods.getLast().visibleAnnotations=null;hosts.put("not merged by Mixin",write(unmerged));
+            for(var e:hosts.entrySet()){
+                LootSourceContracts.reset();try{
+                    assertTrue(LootSourceContracts.offer(plan,reader,original));
+                    LootSourceContracts.observeDefinition("net.forbric.kernel.runtime.KernelLootBridge",bridge);LootSourceContracts.observeDefinition(plan.helperName(),plan.helperBytes());LootSourceContracts.observeDefinition("net.minecraft.world.level.storage.loot.LootDataType",bytes(jar,"net/minecraft/world/level/storage/loot/LootDataType.class"));LootSourceContracts.observeDefinition("net.minecraft.core.registries.Registries",bytes(jar,"net/minecraft/core/registries/Registries.class"));
+                    LootSourceContracts.observeDefinition(plan.targetName(),e.getValue());verdicts.put(e.getKey(),LootSourceContracts.proved());
+                    beside.put(e.getKey(),LootSourceContracts.observersBeside().stream().map(o->o.replaceAll("handler\\$zz[0-9]+000","handler")).toList());
+                }finally{LootSourceContracts.reset();}
+            }
+            assertEquals(Map.of("unused info",true,"used info",true,"two observers",true,"cancellable",false,"writes a host local",false,"redirected context",false,"not merged by Mixin",false),verdicts);
+            // Each callback the proof stands beside is named, for the superseded line and the load report.
+            String one="other.mod.mixin.ObservesReload#handler$observer$reload at net.minecraft.server.ReloadableServerRegistries.reload";
+            assertEquals(List.of(one),beside.get("unused info"));assertEquals(List.of(one),beside.get("used info"));assertEquals(List.of(one,one),beside.get("two observers"));
+            assertEquals(List.of(),beside.get("cancellable"),"nothing is named beside a proof that does not stand");
+        }
+    }
+    /** {@code host} with a Mixin-shaped {@code @Inject(at=HEAD)} callback woven into {@code method}; see the test above. */
+    private static ClassNode observed(byte[] host,String method,boolean info,boolean cancellable,boolean writesHostLocal){return observed(node(host),method,info,cancellable,writesHostLocal);}
+    private static ClassNode observed(ClassNode n,String method,boolean info,boolean cancellable,boolean writesHostLocal){
+        String cir="org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable";
+        MethodNode target=n.methods.stream().filter(m->m.name.equals(method)).findFirst().orElseThrow();Type[] args=Type.getArgumentTypes(target.desc);
+        StringBuilder desc=new StringBuilder("(");for(Type a:args)desc.append(a.getDescriptor());desc.append("L").append(cir).append(";)V");
+        MethodNode handler=new MethodNode(ACC_PRIVATE|ACC_STATIC,"handler$zz"+n.methods.size()+"000$observer$"+method,desc.toString(),null,null);handler.instructions.add(new InsnNode(RETURN));
+        AnnotationNode merged=new AnnotationNode("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;");merged.values=new ArrayList<>(List.of("mixin","other.mod.mixin.ObservesReload","priority",1000,"sessionId","fixture"));handler.visibleAnnotations=new ArrayList<>(List.of(merged));n.methods.add(handler);
+        InsnList head=new InsnList();int slot=writesHostLocal?2:target.maxLocals;
+        if(info){head.add(new TypeInsnNode(NEW,cir));head.add(new InsnNode(DUP));head.add(new LdcInsnNode(method));head.add(new InsnNode(cancellable?ICONST_1:ICONST_0));head.add(new MethodInsnNode(INVOKESPECIAL,cir,"<init>","(Ljava/lang/String;Z)V",false));head.add(new VarInsnNode(ASTORE,slot));}
+        int at=0;for(Type a:args){head.add(new VarInsnNode(a.getOpcode(ILOAD),at));at+=a.getSize();}
+        head.add(info?new VarInsnNode(ALOAD,slot):new InsnNode(ACONST_NULL));head.add(new MethodInsnNode(INVOKESTATIC,n.name,handler.name,handler.desc,false));
+        if(cancellable){LabelNode go=new LabelNode();head.add(new VarInsnNode(ALOAD,slot));head.add(new MethodInsnNode(INVOKEVIRTUAL,cir,"isCancelled","()Z",false));head.add(new JumpInsnNode(IFEQ,go));head.add(new VarInsnNode(ALOAD,slot));head.add(new MethodInsnNode(INVOKEVIRTUAL,cir,"getReturnValue","()Ljava/lang/Object;",false));head.add(new TypeInsnNode(CHECKCAST,Type.getReturnType(target.desc).getInternalName()));head.add(new InsnNode(ARETURN));head.add(go);}
+        target.instructions.insert(head);target.maxLocals=Math.max(target.maxLocals,slot+1);return n;
+    }
+    /** {@code host} with the reload's one serialization-context creation redirected to a merged handler. */
+    private static ClassNode redirected(byte[] host){
+        ClassNode n=node(host);String provider="net/minecraft/core/HolderLookup$Provider";
+        MethodNode handler=new MethodNode(ACC_PRIVATE|ACC_STATIC,"redirect$zza000$other$context","(L"+provider+";Lcom/mojang/serialization/DynamicOps;)Lnet/minecraft/resources/RegistryOps;",null,null);
+        handler.instructions.add(new VarInsnNode(ALOAD,0));handler.instructions.add(new VarInsnNode(ALOAD,1));handler.instructions.add(new MethodInsnNode(INVOKEINTERFACE,provider,"createSerializationContext","(Lcom/mojang/serialization/DynamicOps;)Lnet/minecraft/resources/RegistryOps;",true));handler.instructions.add(new InsnNode(ARETURN));
+        AnnotationNode merged=new AnnotationNode("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;");merged.values=new ArrayList<>(List.of("mixin","other.mod.mixin.RedirectsContext","priority",1000,"sessionId","fixture"));handler.visibleAnnotations=new ArrayList<>(List.of(merged));
+        int swapped=0;for(MethodNode m:n.methods)for(AbstractInsnNode i:m.instructions)if(i instanceof MethodInsnNode c&&c.owner.equals(provider)&&c.name.equals("createSerializationContext")){m.instructions.set(c,new MethodInsnNode(INVOKESTATIC,n.name,handler.name,handler.desc,false));swapped++;break;}
+        assertEquals(1,swapped);n.methods.add(handler);return n;
+    }
+    /**
+     * The public-API fallback — the original group recognised but never claimed, so it never runs — still hands each table
+     * the source the group's own value callback would have read: the thread-local table its completion clears, which the
+     * mod's other mixin fills while the data pack is scanned. And it clears that table before the holders are bound, as the
+     * group's completion does. A table the scan never recorded stays DATA_PACK, the group's own default.
+     */
+    @Test void theFallbackOffersEachTableTheSourceTheGroupsOwnTableRecorded()throws Exception{
+        ClassNode source=source();Path bytes=work.resolve("loot-source.bin");Files.write(bytes,write(source));
+        Path fixture=bridgeFixture(LootSourceCallbacks.plan(source),Map.of("audit/loot-source.bin",bytes));
+        var on=WeaveHarness.run(work,"fallback",fixture,List.of(new WeaveHarness.Config("loot-source.mixins.json","lootcallbacks",Ecosystem.FABRIC)),List.of(),EnvType.SERVER,"audit.LootProbe","fallback",Map.of());
+        for(String expected:List.of("[LootFallback] offered=false","[LootFallback] mode=recorded out=original calls=[neo, replace:VANILLA, copy, modify:VANILLA, build]","[LootFallback] mode=unrecorded out=original calls=[neo, replace:DATA_PACK, copy, modify:DATA_PACK, build]","[LootFallback] mode=all calls=[tags, all, holder] holder=true source=0",
+                "[Forbric/LootBridge] offered 2 loot table(s) to fabric-loot-api-v3: REPLACE took 0, MODIFY fired 2, ALL_LOADED fired with -1 entries, tables by source {DATA_PACK=1, VANILLA=1}"))assertTrue(on.printed(expected),on.describe());
+        assertFalse(on.printed("could not be found"),on.describe());
+    }
+    /**
+     * A group whose source table is a field of its own mixin — merged into the target, perhaps renamed — is not the closed
+     * group: its callbacks would be copied into a helper that has no fields. It stays unclaimed, so no table is recorded
+     * that the fallback would then try, and fail, to read from the mixin class.
+     */
+    @Test void aSourceTableInTheMixinsOwnFieldLeavesTheGroupUnclaimed()throws Exception{
+        var released=LootSourceCallbacks.plan(source());assertNotNull(released);assertNotNull(released.sourceTable(),"the released group's table lives in another class");
+        ClassNode own=source();String owner=released.sourceTable().owner(),name=released.sourceTable().name();int moved=0;
+        for(MethodNode m:own.methods)for(AbstractInsnNode i:m.instructions)if(i instanceof FieldInsnNode f&&f.owner.equals(owner)&&f.name.equals(name)){f.owner=own.name;moved++;}
+        assertTrue(moved>=2,"the value callback reads and the completion clears the table");
+        own.fields.add(new FieldNode(ACC_PRIVATE|ACC_STATIC|ACC_FINAL,name,"Ljava/lang/ThreadLocal;",null,null));
+        assertNull(LootSourceCallbacks.plan(own));
     }
     private static ClassNode node(byte[] bytes){ClassNode n=new ClassNode();new ClassReader(bytes).accept(n,ClassReader.EXPAND_FRAMES);return n;}
     private static byte[] write(ClassNode n){ClassWriter w=new ClassWriter(0);n.accept(w);return w.toByteArray();}

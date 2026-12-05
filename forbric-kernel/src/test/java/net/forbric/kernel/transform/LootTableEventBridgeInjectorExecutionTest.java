@@ -361,6 +361,30 @@ class LootTableEventBridgeInjectorExecutionTest {
 				"routed sites are not routed again");
 	}
 
+	/**
+	 * No callback group was recognised here, so nothing says which table holds the sources: one that merely looks like
+	 * fabric-loot-api's, with the village chest recorded as VANILLA, is not read, and every table stays DATA_PACK.
+	 */
+	@SuppressWarnings({"unchecked", "rawtypes"})
+	@Test void withoutARecognisedGroupNoSourceTableIsGuessed(@TempDir Path work) throws Throwable {
+		Map<String, byte[]> original = compile(work);
+		String internal = TARGET.replace('.', '/');
+		Map<String, byte[]> classes = new HashMap<>(original);
+		classes.put(internal, InjectorExecution.transform(new LootTableEventBridgeInjector(), TARGET, original.get(internal), EnvType.SERVER));
+		ClassLoader loader = InjectorExecution.load(classes);
+		ThreadLocal<Map<Object, Object>> sources = (ThreadLocal<Map<Object, Object>>) InjectorExecution.getStatic(
+				loader.loadClass("net.fabricmc.fabric.impl.loot.LootUtil"), "SOURCES");
+		Object vanilla = Enum.valueOf((Class) loader.loadClass("net.fabricmc.fabric.api.loot.v3.LootTableSource"), "VANILLA");
+		try {
+			sources.get().put(InjectorExecution.construct(loader.loadClass("net.minecraft.resources.Identifier"), "minecraft:chests/village"), vanilla);
+			assertEquals(List.of("replace minecraft:chests/village from DATA_PACK", "modify minecraft:chests/village from REPLACED",
+					"replace minecraft:blocks/stone from DATA_PACK", "modify minecraft:blocks/stone from DATA_PACK",
+					"all loaded after [tags]"), reload(loader).get(1));
+		} finally {
+			sources.remove();
+		}
+	}
+
 	@Test void switchedOffTheClassIsLeftAsMerged(@TempDir Path work) throws Exception {
 		byte[] bytes = compile(work).get(TARGET.replace('.', '/'));
 		System.setProperty(LootTableEventBridgeInjector.PROPERTY, "off");
