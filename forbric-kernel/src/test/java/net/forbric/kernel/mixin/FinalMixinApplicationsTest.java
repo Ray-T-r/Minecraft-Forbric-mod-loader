@@ -10,7 +10,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
-@ResourceLock("ModCatalog") @ResourceLock("system-properties")
+@ResourceLock("ModCatalog") @ResourceLock("system-properties") @ResourceLock("native-game-references")
 class FinalMixinApplicationsTest {
  private static final String CONFIG="application-test.json", MIXIN="example.ProbeMixin", TARGET="game.Target";
  @BeforeEach @AfterEach void reset() {MixinCompatibility.reset();CompatibilityFindings.reset();MixinConfigOwners.publish(List.of(new MixinConfigOwners.Owned(CONFIG,"probe",Ecosystem.FABRIC)));}
@@ -209,6 +209,38 @@ class FinalMixinApplicationsTest {
   reset();System.setProperty(FinalMixinApplications.STUB_HOST_PROPERTY,"off");
   try{config(1);remember(-1,false,List.of(FUEL));observeFuel(fuel(false));assertFalse(stubSuspected(),"the switch");}
   finally{System.clearProperty(FinalMixinApplications.STUB_HOST_PROPERTY);}
+ }
+ /**
+  * The table names the method a carrier stub, but the class the pipeline handed Mixin carries a full body there (the kernel put
+  * the native method back): the handler attached in it is attached where the native mod's would be, not inside a stub. Where the
+  * pipeline's method still only forwards, it stays a stub host.
+  */
+ @Test void aTableStubThePipelineHandsOverAsAFullBodyIsNoStubHost(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temporary)throws Exception{
+  for(boolean restored:new boolean[]{true,false}){
+   reset();
+   java.nio.file.Path jar=temporary.resolve("fuel-"+restored+".jar");
+   try(var out=new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(jar))){out.putNextEntry(new java.util.zip.ZipEntry(FUEL.replace('.','/')+".class"));out.write(currentFuel(restored));out.closeEntry();}
+   try(var loader=new net.forbric.kernel.classloading.ForbricClassLoader(new java.net.URL[]{jar.toUri().toURL()},getClass().getClassLoader())){
+    NativeGameReferences.bind(loader);
+    config(1);remember(-1,false,List.of(FUEL));observeFuel(fuel(false));
+    if(restored){assertFalse(stubSuspected(),CompatibilityFindings.all().toString());assertTrue(FinalMixinApplications.discharged(MIXIN),"every injector attached");}
+    else{assertTrue(stubSuspected(),"a method the pipeline still hands over as a forwarder is a stub host");assertFalse(FinalMixinApplications.discharged(MIXIN));}
+   }finally{NativeGameReferences.bind(null);}
+  }
+ }
+ /** FuelValues as the pipeline hands it to Mixin: the old-signature method a full body ({@code restored}) or a forwarder to the new one. */
+ private static byte[] currentFuel(boolean restored){
+  String owner=FUEL.replace('.','/'),builder=owner+"$Builder";
+  ClassNode n=new ClassNode();n.visit(Opcodes.V21,Opcodes.ACC_PUBLIC,owner,null,"java/lang/Object",null);
+  MethodNode stub=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"vanillaBurnTimes",BURN_STUB,null,null);var c=stub.instructions;
+  c.add(new TypeInsnNode(Opcodes.NEW,builder));c.add(new InsnNode(Opcodes.DUP));c.add(new VarInsnNode(Opcodes.ALOAD,0));c.add(new VarInsnNode(Opcodes.ALOAD,1));
+  c.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,builder,"<init>","(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/world/flag/FeatureFlagSet;)V",false));
+  if(restored){c.add(new InsnNode(Opcodes.ACONST_NULL));c.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL,builder,"remove","(Lnet/minecraft/tags/TagKey;)L"+builder+";",false));
+   c.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL,builder,"build","()L"+owner+";",false));}
+  else{c.add(new VarInsnNode(Opcodes.ILOAD,2));c.add(new MethodInsnNode(Opcodes.INVOKESTATIC,owner,"vanillaBurnTimes",BURN_BODY,false));}
+  c.add(new InsnNode(Opcodes.ARETURN));n.methods.add(stub);
+  MethodNode body=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"vanillaBurnTimes",BURN_BODY,null,null);body.instructions.add(new InsnNode(Opcodes.ACONST_NULL));body.instructions.add(new InsnNode(Opcodes.ARETURN));n.methods.add(body);
+  ClassWriter w=new ClassWriter(ClassWriter.COMPUTE_MAXS);n.accept(w);return w.toByteArray();
  }
  /** The final FuelValues: vanillaBurnTimes' three-argument stub calls the merged handler; with {@code alsoBody}, so does the body. */
  private ClassNode fuel(boolean alsoBody){ClassNode n=target(false,true,"handler$000$probe","()V");n.name=FUEL.replace('.','/');
