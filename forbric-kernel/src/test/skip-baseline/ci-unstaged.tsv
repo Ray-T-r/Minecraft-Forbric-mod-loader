@@ -454,6 +454,7 @@ test	net.forbric.kernel.mixin.CarrierDecisionsStagedTest	threeEnchantingRedirect
 test	net.forbric.kernel.mixin.CarrierDefaultChainsStagedTest	aConstantsModifierMovesOntoTheCallWhoseDefaultPushesIt()	[fixture:staged] the NeoForge carrier declares the default
 test	net.forbric.kernel.mixin.CarrierDefaultChainsStagedTest	aGroupOrTheSwitchLeavesTheRedirectAsCompiled()	[fixture:staged] actual Fabric API fixture required
 test	net.forbric.kernel.mixin.CarrierDefaultChainsStagedTest	aRedirectBoundToTwoMethodsStaysWhenOneOfThemStillMakesTheVanillaCall()	[fixture:staged] actual Fabric API fixture required
+test	net.forbric.kernel.mixin.CarrierDefaultChainsStagedTest	anInjectorBeforeTheBreaksPlacementMovesOntoTheStatesOwnCall()	[fixture:staged] the NeoForge carrier declares the defaults
 test	net.forbric.kernel.mixin.CarrierDefaultChainsStagedTest	theBedRedirectBoundToTwoMethodsMovesOntoTheStatesSetterForBoth()	[fixture:staged] actual Fabric API fixture required
 test	net.forbric.kernel.mixin.CarrierDefaultChainsStagedTest	theMechanismKnowsNoNameTheSameRedirectRenamedAndChangedStillMoves()	[fixture:staged] actual Fabric API fixture required
 test	net.forbric.kernel.mixin.CarrierDefaultChainsStagedTest	theStreamRedirectMovesOntoTheSoundsOwnCallAndKeepsItsHandlerAsWritten()	[fixture:staged] actual Fabric API fixture required

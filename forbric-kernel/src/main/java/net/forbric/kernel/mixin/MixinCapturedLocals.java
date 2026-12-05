@@ -115,6 +115,41 @@ public final class MixinCapturedLocals {
 		List<AbstractInsnNode[]> pairs = pairs(at, originalOwner, before, currentOwner, after);
 		if (pairs == null) return null;
 		Type[] params = Type.getArgumentTypes(handler.desc);
+		List<Integer> captured = capturedParameters(handler, params);
+		if (captured == null) return null;
+		Frame<SourceValue>[] nativeFrames = sources(originalOwner.name, before), mergedFrames = sources(currentOwner.name, after);
+		if (nativeFrames == null || mergedFrames == null) return null;
+		// One index reads one slot at every point: each pair must prove the same slots. Where the current body lists the
+		// same locals in front at every point, the capture still matches as written: nothing to change.
+		Map<Integer, Integer> result = null;
+		boolean asWritten = true;
+		for (AbstractInsnNode[] pair : pairs) {
+			Map<Integer, Integer> proved = proveAt(params, captured, originalOwner.name, before, nativeFrames, pair[0], currentOwner.name, after, pair[1]);
+			if (proved == null || result != null && !result.equals(proved)) return null;
+			result = proved;
+			asWritten &= listedAsWritten(after, mergedFrames, pair[1], proved);
+		}
+		return asWritten ? null : result;
+	}
+
+	/**
+	 * Handler parameter → current slot for every parameter the handler captures the old way (after its callback, up to its
+	 * first sugared one), read at {@code nativePoint} of {@code before} and found, by the expression each holds there, at
+	 * {@code mergedPoint} of {@code after} — a point the caller has proved stands for the native one. Null when the handler
+	 * captures nothing or any captured parameter is not proved.
+	 */
+	static Map<Integer, Integer> captured(MethodNode handler, String originalOwner, MethodNode before, AbstractInsnNode nativePoint, String currentOwner,
+			MethodNode after, AbstractInsnNode mergedPoint) {
+		Type[] params = Type.getArgumentTypes(handler.desc);
+		List<Integer> captured = capturedParameters(handler, params);
+		if (captured == null) return null;
+		Frame<SourceValue>[] nativeFrames = sources(originalOwner, before);
+		if (nativeFrames == null) return null;
+		return proveAt(params, captured, originalOwner, before, nativeFrames, nativePoint, currentOwner, after, mergedPoint);
+	}
+
+	/** The handler parameters captured the old way: after its callback, up to its first sugared one; null when none. */
+	private static List<Integer> capturedParameters(MethodNode handler, Type[] params) {
 		int callback = -1;
 		for (int p = 0; p < params.length; p++) {
 			if (params[p].getSort() == Type.OBJECT && (params[p].getInternalName().equals(CALLBACK_INFO)
@@ -127,28 +162,17 @@ public final class MixinCapturedLocals {
 			captured.add(p);
 		}
 		if (captured.isEmpty()) return null;
-		Frame<SourceValue>[] nativeFrames = sources(originalOwner.name, before), mergedFrames = sources(currentOwner.name, after);
-		if (nativeFrames == null || mergedFrames == null) return null;
-		// One index reads one slot at every point: each pair must prove the same slots. Where the current body lists the
-		// same locals in front at every point, the capture still matches as written: nothing to change.
-		Map<Integer, Integer> result = null;
-		boolean asWritten = true;
-		for (AbstractInsnNode[] pair : pairs) {
-			Map<Integer, Integer> proved = proveAt(params, captured, originalOwner, before, nativeFrames, pair[0], currentOwner, after, pair[1]);
-			if (proved == null || result != null && !result.equals(proved)) return null;
-			result = proved;
-			asWritten &= listedAsWritten(after, mergedFrames, pair[1], proved);
-		}
-		return asWritten ? null : result;
+		return captured;
 	}
 
 	/** Handler parameter → current slot for every captured parameter at one native point and its current one; null when any is not proved. */
-	private static Map<Integer, Integer> proveAt(Type[] params, List<Integer> captured, ClassNode originalOwner, MethodNode before,
-			Frame<SourceValue>[] nativeFrames, AbstractInsnNode nativePoint, ClassNode currentOwner, MethodNode after, AbstractInsnNode mergedPoint) {
-		Map<Integer, NativeCallChanges.Expr> was = NativeCallChanges.localsAt(originalOwner.name, before, nativePoint);
-		Map<Integer, NativeCallChanges.Expr> now = NativeCallChanges.localsAt(currentOwner.name, after, mergedPoint);
+	private static Map<Integer, Integer> proveAt(Type[] params, List<Integer> captured, String originalOwner, MethodNode before,
+			Frame<SourceValue>[] nativeFrames, AbstractInsnNode nativePoint, String currentOwner, MethodNode after, AbstractInsnNode mergedPoint) {
+		Map<Integer, NativeCallChanges.Expr> was = NativeCallChanges.localsAt(originalOwner, before, nativePoint);
+		Map<Integer, NativeCallChanges.Expr> now = NativeCallChanges.localsAt(currentOwner, after, mergedPoint);
 		if (was == null || now == null) return null;
 		int nativeAt = before.instructions.indexOf(nativePoint), mergedAt = after.instructions.indexOf(mergedPoint);
+		if (nativeAt < 0 || mergedAt < 0) return null;
 		// The locals Mixin lists at the native point: every slot past the arguments holding a value there and in scope, in
 		// slot order (the second half of a long or double holds none). Each of the ones captured must have an expression.
 		Frame<SourceValue> nativeFrame = nativeFrames[nativeAt];

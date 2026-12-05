@@ -221,6 +221,82 @@ class CarrierDefaultChainsStagedTest {
 		new Analyzer<>(new BasicVerifier()).analyze(mixin.name, wrapper);
 	}
 
+	/**
+	 * An injector before vanilla's placement in {@code MultiPlayerGameMode.destroyBlock}, cancellable and capturing the level,
+	 * the old state and its block the old way: NeoForge asks the state's {@code onDestroyedByPlayer} there, whose default asks
+	 * the block's, which places on a client level and otherwise asks the level to {@code removeBlock}, which places in turn. The
+	 * injector moves onto the state's call, a hand-written mixin of a package of its own given no name: the new handler reads the
+	 * state and the level the defaults decide on, and the three locals, by slot; asks, for the state, its block and the level, whether
+	 * each inherits the implementation; and calls the handler as written on either way, never replaying the placement's operands.
+	 */
+	@Test void anInjectorBeforeTheBreaksPlacementMovesOntoTheStatesOwnCall() throws Exception {
+		TestFixtures.require(TestFixtures.Fixture.STAGED, Files.isRegularFile(TestFixtures.stagedRoot().resolve(TestFixtures.NEO_CARRIER_JAR)),
+				"the NeoForge carrier declares the defaults");
+		ClassNode mixin = breakHook("org/example/quarry/BreakHook");
+		assertEquals(1, adapt(mixin));
+		MethodNode wrapper = StagedFabricMixinFixture.method(mixin, "onBreak");
+		AnnotationNode inject = MixinFit.injectorOf(wrapper);
+		assertEquals(CarrierDecisions.INJECT, inject.desc);
+		assertEquals("Lnet/minecraft/world/level/block/state/BlockState;onDestroyedByPlayer(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;"
+				+ "Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/ItemStack;ZLnet/minecraft/world/level/material/FluidState;)Z",
+				MixinFit.value(MixinFit.atNodes(inject).getFirst(), "target"));
+		assertEquals(Boolean.TRUE, MixinFit.value(inject, "cancellable"));
+		assertNull(MixinFit.value(inject, "locals"), "the locals are read by slot, not captured");
+		assertEquals("(Lnet/minecraft/core/BlockPos;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;Lnet/minecraft/world/level/block/state/BlockState;"
+				+ "Lnet/minecraft/world/level/Level;Lnet/minecraft/world/level/block/Block;)V", wrapper.desc, "the state and level read, then the block captured");
+		assertEquals(List.of(5, 4, 6), java.util.Arrays.stream(wrapper.invisibleParameterAnnotations).skip(2)
+				.map(each -> MixinFit.value(each.getFirst(), "index")).toList(), "oldState, level and oldBlock where the current body keeps them");
+		MethodNode original = StagedFabricMixinFixture.method(mixin, "onBreak" + CarrierDecisions.SUFFIX);
+		assertNull(MixinFit.injectorOf(original));
+		assertEquals(3, calls(wrapper, CarrierDefaultChains.DISPATCH, "inherits"), "asked for the state, its block, and the level that removes the block");
+		assertEquals(2, calls(wrapper, mixin.name, original.name), "the handler on the client way and on the removal");
+		assertEquals(1, calls(wrapper, "net/minecraft/world/level/Level", "isClientSide"), "the one decision the block's default makes");
+		assertEquals(0, calls(wrapper, "net/minecraft/world/level/Level", "setBlock") + calls(wrapper, "net/minecraft/world/level/Level", "removeBlock")
+				+ calls(wrapper, "net/minecraft/world/level/material/FluidState", "createLegacyBlock") + calls(wrapper, "net/minecraft/world/level/Level", "getFluidState"),
+				"nothing the placement or the removal does is replayed");
+		new Analyzer<>(new BasicVerifier()).analyze(mixin.name, wrapper);
+		assertTrue(hasFrames(wrapper), "the new handler carries its stack map frames");
+		assertEquals(0, adapt(mixin), "a second pass changes nothing");
+		System.setProperty(CarrierDefaultChains.PROPERTY, "off");
+		assertEquals(0, adapt(breakHook("org/example/quarry/OtherHook")));
+	}
+
+	/** A Fabric mixin of {@code MultiPlayerGameMode} with one cancellable injector before the break's placement, capturing three locals. */
+	private static ClassNode breakHook(String name) {
+		org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, name, null, "java/lang/Object", null);
+		org.objectweb.asm.AnnotationVisitor annotation = cw.visitAnnotation("Lorg/spongepowered/asm/mixin/Mixin;", false);
+		org.objectweb.asm.AnnotationVisitor targets = annotation.visitArray("value");
+		targets.visit(null, org.objectweb.asm.Type.getObjectType("net/minecraft/client/multiplayer/MultiPlayerGameMode"));
+		targets.visitEnd();
+		annotation.visitEnd();
+		org.objectweb.asm.MethodVisitor handler = cw.visitMethod(Opcodes.ACC_PRIVATE, "onBreak", "(Lnet/minecraft/core/BlockPos;"
+				+ "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;Lnet/minecraft/world/level/Level;"
+				+ "Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/Block;)V", null, null);
+		org.objectweb.asm.AnnotationVisitor injector = handler.visitAnnotation(CarrierDecisions.INJECT, true);
+		org.objectweb.asm.AnnotationVisitor method = injector.visitArray("method");
+		method.visit(null, "destroyBlock");
+		method.visitEnd();
+		org.objectweb.asm.AnnotationVisitor points = injector.visitArray("at");
+		org.objectweb.asm.AnnotationVisitor at = points.visitAnnotation(null, "Lorg/spongepowered/asm/mixin/injection/At;");
+		at.visit("value", "INVOKE");
+		at.visit("target", "Lnet/minecraft/world/level/Level;setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z");
+		at.visitEnd();
+		points.visitEnd();
+		injector.visit("cancellable", Boolean.TRUE);
+		injector.visitEnum("locals", "Lorg/spongepowered/asm/mixin/injection/callback/LocalCapture;", "CAPTURE_FAILHARD");
+		injector.visitEnd();
+		handler.visitCode();
+		handler.visitInsn(Opcodes.RETURN);
+		handler.visitMaxs(0, 6);
+		handler.visitEnd();
+		cw.visitEnd();
+		ClassNode mixin = new ClassNode();
+		new ClassReader(cw.toByteArray()).accept(mixin, 0);
+		MixinStubRebind.noteEcosystem(mixin.name, Ecosystem.FABRIC);
+		return mixin;
+	}
+
 	private static ClassNode aea() throws Exception {
 		Path jar = Path.of("run/client-popular/mods/Origins-Legacy-1.12.18+26.2.jar");
 		TestFixtures.require(TestFixtures.Fixture.THIRD_PARTY, Files.isRegularFile(jar), "popular-pack Origins fixture absent");
