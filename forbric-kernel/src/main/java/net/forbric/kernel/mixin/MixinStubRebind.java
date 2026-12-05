@@ -1740,7 +1740,7 @@ public final class MixinStubRebind {
 	 * The one same-name overload {@code stub} forwards to, with the argument mapping, when {@code stub} is nothing else:
 	 * loads, constants, fields, lambdas, and calls and constructions whose results are arguments, feeding one call,
 	 * whose result is returned unchanged. Null otherwise — a call whose result goes nowhere does something besides
-	 * forwarding.
+	 * forwarding, except javac's null check of a bound method reference's receiver ({@link #nullCheckOfCopy}).
 	 */
 	static Delegation delegation(ClassNode owner, MethodNode stub) {
 		if (stub.instructions == null || stub.instructions.size() == 0) return null;
@@ -1786,6 +1786,8 @@ public final class MixinStubRebind {
 				computed = true;
 			} else if (op == Opcodes.DUP) {
 				if (stack.isEmpty()) return null;
+				AbstractInsnNode checked = nullCheckOfCopy(insn);
+				if (checked != null) { insn = checked; continue; }   // the stack as it was: the value it checked is still on top
 				stack.add(stack.getLast());
 			} else if (op == Opcodes.CHECKCAST) {
 				if (stack.isEmpty()) return null;
@@ -1806,7 +1808,8 @@ public final class MixinStubRebind {
 					// Argument construction: a call whose result is an argument of the forward — a zero-argument static
 					// factory, or what vanilla's body computed inline and the carrier now computes first
 					// (Player.doSweepAttack's target.getBoundingBox().inflate(1, 0.25, 1), Entity's getOnPosLegacy()).
-					// A call whose result is not passed on (void, or popped) is the stub doing something else: no stub.
+					// A call whose result is not passed on (void, or popped) is the stub doing something else: no stub. The
+					// one popped call read past is javac's null check of a copy (the DUP branch, nullCheckOfCopy).
 					if (Type.getReturnType(m.desc).getSort() == Type.VOID) return null;
 					if (m.owner.equals(owner.name) && m.name.equals(stub.name)) return null;   // another overload of its own
 					int consumed = args.length + (op == Opcodes.INVOKESTATIC ? 0 : 1);
@@ -1847,6 +1850,27 @@ public final class MixinStubRebind {
 		if (call == null || after == null || after.getOpcode() < Opcodes.IRETURN || after.getOpcode() > Opcodes.RETURN) return null;
 		for (AbstractInsnNode insn = after.getNext(); insn != null; insn = insn.getNext()) if (insn.getOpcode() >= 0) return null;
 		return new Delegation(found, mapping, computed, sources);
+	}
+
+	/**
+	 * The {@code pop} closing javac's null check of a bound method reference's receiver (JLS 15.13.3) that {@code dup}
+	 * opens — {@code dup; invokestatic Objects.requireNonNull(Object)Object; pop}, or {@code dup; invokevirtual
+	 * Object.getClass(); pop} as javac wrote it before 9 — with labels, line numbers and frames between skipped; null
+	 * otherwise. The three leave the stack as it was (or throw), so {@link #delegation} reads past them: the one popped
+	 * call that is no work of the stub's own. Any other call whose result is dropped still is.
+	 */
+	static AbstractInsnNode nullCheckOfCopy(AbstractInsnNode dup) {
+		AbstractInsnNode check = dup.getNext();
+		while (check != null && check.getOpcode() < 0) check = check.getNext();
+		if (!(check instanceof MethodInsnNode m)) return null;
+		boolean requireNonNull = m.getOpcode() == Opcodes.INVOKESTATIC && "java/util/Objects".equals(m.owner)
+				&& "requireNonNull".equals(m.name) && "(Ljava/lang/Object;)Ljava/lang/Object;".equals(m.desc);
+		boolean getClass = m.getOpcode() == Opcodes.INVOKEVIRTUAL && "java/lang/Object".equals(m.owner)
+				&& "getClass".equals(m.name) && "()Ljava/lang/Class;".equals(m.desc);
+		if (!requireNonNull && !getClass) return null;
+		AbstractInsnNode pop = check.getNext();
+		while (pop != null && pop.getOpcode() < 0) pop = pop.getNext();
+		return pop != null && pop.getOpcode() == Opcodes.POP ? pop : null;
 	}
 
 	/** A {@code @Local} that names nothing — no ordinal or index, not limited to the arguments: MixinExtras' implicit mode. */

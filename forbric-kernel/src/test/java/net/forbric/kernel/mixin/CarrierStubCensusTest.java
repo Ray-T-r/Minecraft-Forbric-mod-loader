@@ -57,9 +57,9 @@ class CarrierStubCensusTest {
 		boolean carriers = Files.isRegularFile(NEO);
 		Map<String, ClassNode> vanilla = read(VANILLA, true);
 		// Who calls what, by name and descriptor whatever the owner: in vanilla, and in the patched game the kernel runs.
-		Map<String, Set<String>> vanillaCalls = callers(List.of(VANILLA));
-		Map<String, Set<String>> mergedCalls = null;   // read on the first stub that works an argument out
-		TreeSet<String> rows = new TreeSet<>();
+		CallGraph vanillaCalls = callers(List.of(VANILLA));
+		CallGraph mergedCalls = null;   // read on the first stub that works an argument out
+		List<Candidate> candidates = new ArrayList<>();
 		try (ZipFile zip = new ZipFile(twinned.toFile()); ZipFile neo = carriers ? new ZipFile(NEO.toFile()) : null) {
 			for (ZipEntry entry : Collections.list(zip.entries())) {
 				if (!entry.getName().endsWith(".class") || !entry.getName().startsWith("net/minecraft/")) continue;
@@ -72,28 +72,48 @@ class CarrierStubCensusTest {
 					if ((stub.access & (org.objectweb.asm.Opcodes.ACC_BRIDGE | org.objectweb.asm.Opcodes.ACC_SYNTHETIC)) != 0) continue;
 					MixinStubRebind.Delegation delegation = MixinStubRebind.delegation(merged, stub);
 					if (delegation == null) continue;
-					// A stub that works an argument out heads a row only where the carrier pointed vanilla's own calls at
-					// the body and nothing else: every caller of the body in the patched game is a method that calls the
-					// stub's signature in vanilla. There a mod's injector runs exactly where it runs on vanilla; left on
-					// the stub, nothing reaches it (see MixinStubRebind.Delegation).
-					if (delegation.computed()) {
-						if (mergedCalls == null) {
-							TestFixtures.require(Fixture.GAME_SIDE, Files.isDirectory(KERNEL_RUNTIME), "the patched game's callers include the kernel's");
-							mergedCalls = callers(List.of(twinned, NEO_RUNTIME, KERNEL_MAIN, KERNEL_RUNTIME));
-						}
-						String self = merged.name + "#" + stub.name + stub.desc;
-						Set<String> fromVanilla = vanillaCalls.getOrDefault(stub.name + stub.desc, Set.of());
-						Set<String> fromMerged = new java.util.HashSet<>(mergedCalls.getOrDefault(
-								delegation.delegate().name + delegation.delegate().desc, Set.of()));
-						fromMerged.remove(self);
-						if (fromMerged.isEmpty() || !fromVanilla.containsAll(fromMerged)) continue;
-					}
 					String delegate = delegation.delegate().desc;
 					if (!declares(original, stub.name, stub.desc) || declares(original, delegation.delegate().name, delegate)) continue;
+					if (delegation.computed() && mergedCalls == null) {
+						TestFixtures.require(Fixture.GAME_SIDE, Files.isDirectory(KERNEL_RUNTIME), "the patched game's callers include the kernel's");
+						mergedCalls = callers(List.of(twinned, NEO_RUNTIME, KERNEL_MAIN, KERNEL_RUNTIME));
+					}
 					String row = merged.name + "#" + stub.name + stub.desc + " -> " + delegate;
-					rows.add(!carriers ? row : row
-							+ " neo=" + MixinStubRebind.Shape.of(entry(neo, merged.name), stub.name, stub.desc, delegate).token);
+					candidates.add(new Candidate(merged.name + "#" + stub.name + stub.desc, merged.name + "#" + stub.name + delegate,
+							delegation.computed(), !carriers ? row : row
+									+ " neo=" + MixinStubRebind.Shape.of(entry(neo, merged.name), stub.name, stub.desc, delegate).token));
 				}
+			}
+		}
+		// A stub that works an argument out heads a row only where the carrier pointed vanilla's own calls at the body and
+		// nothing else: every caller of the body in the patched game stands for a method that calls the stub's signature in
+		// vanilla. There a mod's injector runs exactly where it runs on vanilla; left on the stub, nothing reaches it (see
+		// MixinStubRebind.Delegation). A caller stands for a method by two of the carrier's own widenings, read the same in
+		// both games: a row's body stands for the row's stub (the carrier widened the caller along with the callee, as
+		// NeoForge's AlterGroundDecorator.placeCircle(Context, BlockPos, StateProvider) calls placeBlockAt's body), and a
+		// lambda for the method that binds it (one that captures one value more is a lambda of another name). Rows found
+		// that way make more bodies stand for stubs, so the rule is applied until it admits nothing new.
+		Map<String, Long> delegateUses = new HashMap<>();
+		for (Candidate candidate : candidates) delegateUses.merge(candidate.delegate(), 1L, Long::sum);
+		TreeSet<String> rows = new TreeSet<>();
+		Map<String, String> stubOfDelegate = new HashMap<>();
+		List<Candidate> pending = new ArrayList<>();
+		for (Candidate candidate : candidates) {
+			if (candidate.computed()) pending.add(candidate);
+			else admit(candidate, rows, stubOfDelegate, delegateUses);
+		}
+		for (boolean admitted = true; admitted; ) {
+			admitted = false;
+			for (java.util.Iterator<Candidate> it = pending.iterator(); it.hasNext(); ) {
+				Candidate candidate = it.next();
+				Set<String> fromVanilla = vanillaCalls.standingFor(vanillaCalls.callersOf(memberOf(candidate.stub())), stubOfDelegate);
+				Set<String> body = new java.util.HashSet<>(mergedCalls.callersOf(memberOf(candidate.delegate())));
+				body.remove(candidate.stub());
+				Set<String> fromMerged = mergedCalls.standingFor(body, stubOfDelegate);
+				if (fromMerged.isEmpty() || !fromVanilla.containsAll(fromMerged)) continue;
+				admit(candidate, rows, stubOfDelegate, delegateUses);
+				it.remove();
+				admitted = true;
 			}
 		}
 		List<String> shipped = new ArrayList<>();
@@ -144,6 +164,14 @@ class CarrierStubCensusTest {
 		assertRow(rows, "net/minecraft/world/entity/player/Player#doSweepAttack(", "neo=stub");
 		assertRow(rows, "net/minecraft/world/entity/EntityFluidInteraction#update(", "neo=stub");
 		assertRow(rows, "net/minecraft/world/entity/Entity#restituteMovementAfterCollisions(", "neo=stub");
+		// Computed stubs whose body's callers the carrier widened together with them, which nothing in the game calls:
+		// AlterGroundDecorator's two hand their overloads this.provider::getState (javac null-checks the bound receiver),
+		// and placeCircle's body calls placeBlockAt's, from a lambda of place that captures one value more than vanilla's.
+		assertRow(rows, "net/minecraft/world/level/levelgen/feature/treedecorators/AlterGroundDecorator#placeBlockAt(", "neo=stub");
+		assertRow(rows, "net/minecraft/world/level/levelgen/feature/treedecorators/AlterGroundDecorator#placeCircle(", "neo=stub");
+		// The same widening one level down: getTrackerFor(Fluid) hands its body the fluid's FluidType, and the body's only
+		// caller is update(Entity, Predicate), the body of the update(Entity, boolean) row that vanilla's caller was.
+		assertRow(rows, "net/minecraft/world/entity/EntityFluidInteraction#getTrackerFor(", "neo=stub");
 		// The rows gate-m46 and gate-m9 G1 rebind end to end.
 		for (String gated : List.of("net/minecraft/world/entity/LivingEntity#randomTeleport(", "net/minecraft/locale/Language#loadFromJson(",
 				"net/minecraft/locale/Language#parseTranslations(", "net/minecraft/client/resources/language/ClientLanguage#appendFrom(",
@@ -171,11 +199,55 @@ class CarrierStubCensusTest {
 	}
 
 	/**
-	 * Every method of {@code code} (jars or class directories) that calls a method or takes a handle to it, by the
-	 * callee's {@code name + descriptor} — whatever the owner, so a call through any type counts.
+	 * A stub this census may write a row for: its {@code owner#name+desc}, its body's {@code owner#name+desc}, whether it
+	 * works an argument out, and the row.
 	 */
-	private static Map<String, Set<String>> callers(List<Path> code) throws Exception {
-		Map<String, Set<String>> out = new HashMap<>();
+	private record Candidate(String stub, String delegate, boolean computed, String row) {}
+
+	/** {@code name+desc} of an {@code owner#name+desc}. */
+	private static String memberOf(String method) {
+		return method.substring(method.indexOf('#') + 1);
+	}
+
+	private static void admit(Candidate candidate, TreeSet<String> rows, Map<String, String> stubOfDelegate, Map<String, Long> delegateUses) {
+		rows.add(candidate.row());
+		// A body two stubs forward to stands for neither.
+		if (delegateUses.get(candidate.delegate()) == 1L) stubOfDelegate.put(candidate.delegate(), candidate.stub());
+	}
+
+	/**
+	 * Who calls what in some code. {@code calls}: by the callee's {@code name + descriptor}, whatever the owner, so a call
+	 * through any type counts, every {@code owner#name+desc} that calls it or takes a handle to it. {@code binders}: by a
+	 * synthetic method's {@code owner#name+desc}, the methods of its own class that bind it in an {@code invokedynamic};
+	 * {@code otherwise}: the methods called by an instruction, or taken a handle to some other way (a lambda named there
+	 * is no lambda only its binder reaches).
+	 */
+	private record CallGraph(Map<String, Set<String>> calls, Map<String, Set<String>> binders, Set<String> otherwise) {
+		Set<String> callersOf(String nameDesc) {
+			return calls.getOrDefault(nameDesc, Set.of());
+		}
+
+		/** Each of {@code callers} as the method it stands for: a row's body as its stub, a lambda as its binders. */
+		Set<String> standingFor(Set<String> callers, Map<String, String> stubOfDelegate) {
+			Set<String> out = new java.util.HashSet<>(), seen = new java.util.HashSet<>();
+			java.util.ArrayDeque<String> work = new java.util.ArrayDeque<>(callers);
+			while (!work.isEmpty()) {
+				String caller = work.pop();
+				if (!seen.add(caller)) continue;
+				String stub = stubOfDelegate.get(caller);
+				Set<String> bound = binders.get(caller);
+				if (stub != null) work.push(stub);
+				else if (bound != null && !otherwise.contains(caller)) work.addAll(bound);
+				else out.add(caller);
+			}
+			return out;
+		}
+	}
+
+	/** {@link CallGraph} of {@code code}, jars or class directories. */
+	private static CallGraph callers(List<Path> code) throws Exception {
+		Map<String, Set<String>> out = new HashMap<>(), binders = new HashMap<>();
+		Set<String> synthetic = new java.util.HashSet<>(), otherwise = new java.util.HashSet<>();
 		for (Path source : code) {
 			List<byte[]> classes = new ArrayList<>();
 			if (Files.isDirectory(source)) {
@@ -195,25 +267,33 @@ class CarrierStubCensusTest {
 				ClassNode node = new ClassNode();
 				new ClassReader(bytes).accept(node, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
 				for (MethodNode method : node.methods) {
+					if ((method.access & org.objectweb.asm.Opcodes.ACC_SYNTHETIC) != 0) synthetic.add(node.name + "#" + method.name + method.desc);
 					if (method.instructions == null) continue;
 					String caller = node.name + "#" + method.name + method.desc;
 					for (org.objectweb.asm.tree.AbstractInsnNode insn : method.instructions) {
 						List<org.objectweb.asm.Handle> handles = new ArrayList<>();
+						boolean bound = false;
 						if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call) {
 							out.computeIfAbsent(call.name + call.desc, k -> new java.util.HashSet<>()).add(caller);
+							otherwise.add(call.owner + "#" + call.name + call.desc);
 						} else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy) {
 							for (Object argument : indy.bsmArgs) if (argument instanceof org.objectweb.asm.Handle h) handles.add(h);
+							bound = true;
 						} else if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc && ldc.cst instanceof org.objectweb.asm.Handle h) {
 							handles.add(h);
 						}
 						for (org.objectweb.asm.Handle h : handles) {
 							out.computeIfAbsent(h.getName() + h.getDesc(), k -> new java.util.HashSet<>()).add(caller);
+							String target = h.getOwner() + "#" + h.getName() + h.getDesc();
+							if (bound && h.getOwner().equals(node.name)) binders.computeIfAbsent(target, k -> new java.util.HashSet<>()).add(caller);
+							else otherwise.add(target);
 						}
 					}
 				}
 			}
 		}
-		return out;
+		binders.keySet().retainAll(synthetic);
+		return new CallGraph(out, binders, otherwise);
 	}
 
 	private static boolean declares(ClassNode node, String name, String desc) {

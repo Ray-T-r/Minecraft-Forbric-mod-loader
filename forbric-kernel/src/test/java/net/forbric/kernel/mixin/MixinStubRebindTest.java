@@ -708,6 +708,110 @@ class MixinStubRebindTest {
 		assertNull(MixinStubRebind.delegation(language, stub), "a string concatenation");
 	}
 
+	/**
+	 * A stub handing its overload a method reference bound to a field: javac null-checks the receiver first (JLS 15.13.3)
+	 * with {@code dup; Objects.requireNonNull; pop}, which leaves the stack as it was. That is still a stub, and a computed
+	 * one; javac before 9 wrote the same check as {@code dup; getClass; pop}. A call of the stub's own whose result is
+	 * popped is not that idiom and still keeps the method from being a stub.
+	 */
+	@Test void aBoundReceiversNullCheckLeavesAStubAStub(@org.junit.jupiter.api.io.TempDir Path work) throws Exception {
+		Path source = work.resolve("Decorator.java"), classes = Files.createDirectories(work.resolve("classes"));
+		Files.writeString(source, """
+				package probe;
+				public class Decorator {
+					interface Provider { String state(int at); }
+					interface StateProvider { String get(int at); }
+					private final Provider provider;
+					Decorator(Provider provider) { this.provider = provider; }
+					private void placeAt(Object context, Object pos) { placeAt(context, pos, provider::state); }
+					private void placeAt(Object context, Object pos, StateProvider states) { System.out.println(states.get(1) + context + pos); }
+					private void checked(Object context, Object pos) { java.util.Objects.requireNonNull(context); checked(context, pos, null); }
+					private void checked(Object context, Object pos, StateProvider states) { System.out.println(context); }
+				}
+				""");
+		assertEquals(0, javax.tools.ToolProvider.getSystemJavaCompiler().run(null, null, null, "-proc:none", "--release", "21",
+				"-d", classes.toString(), source.toString()));
+		ClassNode owner = new ClassNode();
+		new ClassReader(Files.readAllBytes(classes.resolve("probe/Decorator.class"))).accept(owner, 0);
+		String two = "(Ljava/lang/Object;Ljava/lang/Object;)V", three = "(Ljava/lang/Object;Ljava/lang/Object;Lprobe/Decorator$StateProvider;)V";
+		MethodNode stub = owner.methods.stream().filter(m -> m.name.equals("placeAt") && m.desc.equals(two)).findFirst().orElseThrow();
+		MethodInsnNode check = Arrays.stream(stub.instructions.toArray()).filter(MethodInsnNode.class::isInstance).map(MethodInsnNode.class::cast)
+				.filter(m -> m.name.equals("requireNonNull")).findFirst().orElse(null);
+		assertNotNull(check, "premise: javac null-checks the bound receiver");
+		assertEquals(Opcodes.DUP, check.getPrevious().getOpcode(), "premise: on a copy");
+		assertEquals(Opcodes.POP, check.getNext().getOpcode(), "premise: and drops the result");
+
+		MixinStubRebind.Delegation delegation = MixinStubRebind.delegation(owner, stub);
+		assertNotNull(delegation, "the null check leaves the stack as it was");
+		assertEquals(three, delegation.delegate().desc);
+		assertArrayEquals(new int[] { 0, 1 }, delegation.positions());
+		assertTrue(delegation.computed(), "a lambda over a field");
+		assertArrayEquals(new int[] { 0, 1, MixinStubRebind.COMPUTED }, delegation.sources());
+
+		check.owner = "java/lang/Object";
+		check.name = "getClass";
+		check.desc = "()Ljava/lang/Class;";
+		check.setOpcode(Opcodes.INVOKEVIRTUAL);
+		check.itf = false;
+		assertNotNull(MixinStubRebind.delegation(owner, stub), "the check as javac 8 wrote it");
+		assertEquals(three, MixinStubRebind.delegation(owner, stub).delegate().desc);
+
+		check.owner = "probe/Decorator";
+		check.name = "remember";
+		check.desc = "(Ljava/lang/Object;)Ljava/lang/Object;";
+		check.setOpcode(Opcodes.INVOKESTATIC);
+		assertNull(MixinStubRebind.delegation(owner, stub), "another call on the copy, its result dropped: the stub does something else");
+
+		MethodNode checked = owner.methods.stream().filter(m -> m.name.equals("checked") && m.desc.equals(two)).findFirst().orElseThrow();
+		assertNull(MixinStubRebind.delegation(owner, checked), "a null check of the method's own, not on a copy: a popped result");
+	}
+
+	/**
+	 * NeoForge's AlterGroundDecorator stubs hand their overloads {@code this.provider::getState}, null-checked as javac does;
+	 * nothing in the game calls either stub. A Fabric mod's HEAD hook on vanilla's {@code placeBlockAt(Context, BlockPos)}
+	 * (terraform-dirt's podzol placement) moves to the body the game runs, and a NeoForge mod's stays on the stub NeoForge
+	 * keeps itself.
+	 */
+	@Test void aHeadHookOnAStubThatNullChecksItsBoundReceiverMovesToTheBody() throws Exception {
+		String decorator = "net/minecraft/world/level/levelgen/feature/treedecorators/AlterGroundDecorator";
+		String context = "Lnet/minecraft/world/level/levelgen/feature/treedecorators/TreeDecorator$Context;";
+		String states = "Lnet/neoforged/neoforge/event/level/AlterGroundEvent$StateProvider;";
+		ClassNode target = merged(decorator);
+		for (String name : List.of("placeBlockAt", "placeCircle")) {
+			MethodNode stub = target.methods.stream().filter(m -> m.name.equals(name) && m.desc.equals("(" + context + POS + ")V"))
+					.findFirst().orElseThrow();
+			MixinStubRebind.Delegation delegation = MixinStubRebind.delegation(target, stub);
+			assertNotNull(delegation, name);
+			assertEquals("(" + context + POS + states + ")V", delegation.delegate().desc, name);
+			assertArrayEquals(new int[] { 0, 1 }, delegation.positions(), name);
+			assertTrue(delegation.computed(), name);
+			assertTrue(MixinStubRebind.isCarrierStub(target, stub), name + " heads a carrier-stubs.txt row");
+
+			ClassNode mixin = headHook("com/example/" + name + "/AlterGroundMixin", decorator, name + "(" + context + POS + ")V", context);
+			MixinStubRebind.noteEcosystem(mixin.name, Ecosystem.FABRIC);
+			assertEquals(delegation.delegate(), MixinStubRebind.destination(mixin, mixin.methods.getFirst(), target), name);
+			assertEquals(1, MixinStubRebind.adapt(mixin, n -> target), name);
+			assertEquals(List.of(name + "(" + context + POS + states + ")V"), selectors(mixin, "allowCustomPlacement"), name);
+			assertEquals(0, MixinStubRebind.adapt(mixin, n -> target), "a second pass changes nothing");
+
+			ClassNode neo = headHook("com/example/" + name + "/NeoAlterGroundMixin", decorator, name + "(" + context + POS + ")V", context);
+			MixinStubRebind.noteEcosystem(neo.name, Ecosystem.NEOFORGE);
+			assertEquals(0, MixinStubRebind.adapt(neo, n -> target), "NeoForge keeps the same stub: " + name);
+		}
+	}
+
+	/** A cancellable {@code @Inject} at HEAD of {@code selector}, taking the stub's two arguments and the callback. */
+	private static ClassNode headHook(String name, String target, String selector, String context) {
+		AnnotationNode inject = injector(INJECT, selector, List.of(at("HEAD")));
+		inject.values.addAll(List.of("cancellable", true));
+		ClassNode mixin = synthetic(name, target, "allowCustomPlacement",
+				"(" + context + POS + "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", false, inject);
+		MethodNode handler = mixin.methods.getFirst();
+		handler.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		handler.maxLocals = 4;
+		return mixin;
+	}
+
 	/** An interface default forwarding to an abstract overload has nowhere to inject: no stub. */
 	@Test void aDefaultForwardingToAnAbstractOverloadIsNoStub() throws Exception {
 		ClassNode loader = merged("net/minecraft/client/renderer/texture/atlas/SpriteResourceLoader");

@@ -1302,6 +1302,7 @@ test	net.forbric.kernel.mixin.MixinStubRebindTest	aByTypeLocalIsLeftWhereTheBody
 test	net.forbric.kernel.mixin.MixinStubRebindTest	aByTypeLocalMixinLosesAtALoopsExitIsLeft()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinStubRebindTest	aCaptureTheStubPassesThroughInPlaceStillMoves()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinStubRebindTest	aDefaultForwardingToAnAbstractOverloadIsNoStub()	[fixture:staged] actual game required
+test	net.forbric.kernel.mixin.MixinStubRebindTest	aHeadHookOnAStubThatNullChecksItsBoundReceiverMovesToTheBody()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinStubRebindTest	aHookOnTheDetectorBodyNeoForgeKeptStaysThere()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinStubRebindTest	aLambdaStubIsAStubAndACapturingOneAComputedStub()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinStubRebindTest	aModifyVariableByNameMovesToTheBodyThatHasTheLocal()	[fixture:staged] actual game required
