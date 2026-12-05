@@ -359,6 +359,9 @@ public final class KernelBoot {
 		// Which installed jars read a vanilla field with a descriptor the base no longer declares (NoSuchFieldError
 		// at that access); reported after the catalog is published, so the rows reach load-report.txt.
 		FieldDriftAudit.scan(shadowCandidates);
+		// Which installed Fabric jars call a vanilla method NeoForge's game does not declare and no vanilla twin gives back
+		// (it fails to link when the call runs), confirmed against this launch's base; reported with the others below.
+		NativeOnlyMemberAudit.scan(fabricJars, gameJar, side.envType.name());
 		// Which base methods nothing in the game calls an installed mod calls itself: an injector bound
 		// there still runs. Read before Mixin prepares a config, so MixinFit's liveness verdict can ask.
 		net.forbric.kernel.mixin.MergedBaseUncalledMethods.scanGuests(shadowCandidates);
@@ -1146,6 +1149,7 @@ public final class KernelBoot {
 		PassiveSeeder.seedAll(loader, gameDir, side.api());
 		FabricApiModuleLossAudit.report(side.api());
 		FieldDriftAudit.report();
+		NativeOnlyMemberAudit.report();
 		// After Mixin has read every config (on registration, in KernelMixinBootstrap.init) and the adapter has dropped
 		// what it drops from them: the lint reads each config as Mixin was served it, so a mixin the kernel removed is not
 		// half of an overlap. Before writeEvidence, so its findings are in the first report.

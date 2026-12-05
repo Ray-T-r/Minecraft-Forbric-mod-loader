@@ -90,7 +90,7 @@ public final class PreMixinView {
 			String key = cacheKey(base, vanillaJar);
 			Path out = Path.of(System.getProperty("user.dir"), "build", "twinned-base", key, "base.jar");
 			Set<String> owners = new HashSet<>();
-			for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.ROWS) owners.add(row.owner());
+			for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.rows()) owners.add(row.owner());
 			if (!Files.isRegularFile(out)) {
 				Files.createDirectories(out.getParent());
 				// This JVM's own part file: the suite runs in several worker JVMs, and `synchronized` only orders this
@@ -111,7 +111,7 @@ public final class PreMixinView {
 				Files.move(partial, out, StandardCopyOption.REPLACE_EXISTING);
 			}
 			try (ZipFile twinned = new ZipFile(out.toFile())) {
-				for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.ROWS) {
+				for (VanillaMemberTwinInjector.Row row : VanillaMemberTwinInjector.rows()) {
 					ZipEntry entry = twinned.getEntry(row.owner() + ".class");
 					if (entry == null) throw new AssertionError("the twinned base lacks " + row.owner());
 					ClassNode node = new ClassNode();
@@ -146,7 +146,7 @@ public final class PreMixinView {
 		}
 		digest.update((base.toAbsolutePath().normalize() + "|" + Files.size(base) + "|" + Files.getLastModifiedTime(base).toMillis()
 				+ "|" + vanillaJar.toAbsolutePath().normalize() + "|" + Files.size(vanillaJar) + "|"
-				+ Files.getLastModifiedTime(vanillaJar).toMillis() + "|" + VanillaMemberTwinInjector.ROWS)
+				+ Files.getLastModifiedTime(vanillaJar).toMillis() + "|" + VanillaMemberTwinInjector.rows())
 				.getBytes(java.nio.charset.StandardCharsets.UTF_8));
 		java.util.List<Class<?>> nest = new java.util.ArrayList<>(java.util.List.of(VanillaMemberTwinInjector.class.getNestMembers()));
 		nest.sort(java.util.Comparator.comparing(Class::getName));
