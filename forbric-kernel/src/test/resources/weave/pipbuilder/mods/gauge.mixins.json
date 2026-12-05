@@ -1,0 +1,1 @@
+{"required": true, "package": "org.example.gauge.mixin", "compatibilityLevel": "JAVA_21", "client": ["GaugeMixin"], "injectors": {"defaultRequire": 1}}

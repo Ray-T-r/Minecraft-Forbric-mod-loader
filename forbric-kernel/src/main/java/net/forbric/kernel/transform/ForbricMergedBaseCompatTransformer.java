@@ -1896,12 +1896,20 @@ public final class ForbricMergedBaseCompatTransformer implements ClassTransforme
 			}
 		}
 
-		// Vanilla fills the map from ImmutableMap.builder(), the one point in this constructor a guest can hook: Create
-		// wraps it to add its renderers, SuperMartijn642's core lib injects before it to swap the renderer list, others
-		// modify or redirect it. NeoForge's constructor has no builder at all, so every such injector bound nothing. The
-		// map is built in vanilla's shape: the builder is made where a guest expects it, after the list is final, and the
-		// list's renderers are added to whatever builder the guests' injectors hand
-		// back. One injection point serves every injector form, and the kernel writes no adapter for any of them.
+		// Vanilla fills the map between two calls on one builder, and those are the points in this constructor a guest can
+		// hook it at: ImmutableMap.builder() first (Create wraps it to add its renderers, SuperMartijn642's core lib
+		// injects before it to swap the renderer list, others modify or redirect it), Builder.buildOrThrow() last (Physics
+		// Mod injects there and captures the builder local to put its renderers in). NeoForge's constructor has no builder
+		// at all, so every such injector bound nothing. The map is built in vanilla's shape: the builder is made where a
+		// guest expects it, after the list is final, and kept in vanilla's local; the list's renderers go into whatever
+		// builder the guests' injectors hand back (vanilla's loop, KernelForgePipRenderers.putRenderers); then the
+		// constructor builds the map itself with vanilla's last call on that local and assigns it. Each point serves every
+		// injector form there, and the kernel writes no adapter for any of them.
+		//
+		// The section is straight-line, so ClassWriter(0) needs no frame for it, and at buildOrThrow the locals are
+		// vanilla's: the constructor's arguments, then the builder (NeoForge's constructor keeps no locals of its own, so
+		// the builder takes vanilla's slot). A state class put twice throws there as it does on vanilla — vanilla's own
+		// renderers are NeoForge's pools on this base and never reach this map, so only a combination vanilla refuses can.
 		int builder = init.maxLocals;
 		int appended = 0;
 		for (AbstractInsnNode insn : init.instructions.toArray()) {
@@ -1912,13 +1920,14 @@ public final class ForbricMergedBaseCompatTransformer implements ClassTransforme
 					"()Lcom/google/common/collect/ImmutableMap$Builder;", false));
 			assign.add(new VarInsnNode(Opcodes.ASTORE, builder));
 			assign.add(live);
-			assign.add(new VarInsnNode(Opcodes.ALOAD, 0));
 			assign.add(new VarInsnNode(Opcodes.ALOAD, builder));
 			assign.add(new VarInsnNode(Opcodes.ALOAD, listSlot));
-			assign.add(new MethodInsnNode(Opcodes.INVOKESTATIC, PIP_BUILDER_OWNER, "build", "(Ljava/util/List;)Ljava/util/Map;",
-					false));
-			assign.add(new MethodInsnNode(Opcodes.INVOKESTATIC, PIP_BUILDER_OWNER, "complete",
-					"(Lcom/google/common/collect/ImmutableMap$Builder;Ljava/util/Map;)Ljava/util/Map;", false));
+			assign.add(new MethodInsnNode(Opcodes.INVOKESTATIC, PIP_BUILDER_OWNER, "putRenderers",
+					"(Ljava/lang/Object;Ljava/util/List;)V", false));
+			assign.add(new VarInsnNode(Opcodes.ALOAD, 0));
+			assign.add(new VarInsnNode(Opcodes.ALOAD, builder));
+			assign.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "com/google/common/collect/ImmutableMap$Builder",
+					"buildOrThrow", "()Lcom/google/common/collect/ImmutableMap;", false));
 			assign.add(new FieldInsnNode(Opcodes.PUTFIELD, node.name, renderers.name, renderers.desc));
 			assign.add(end);
 			init.instructions.insertBefore(insn, assign);
@@ -1928,7 +1937,7 @@ public final class ForbricMergedBaseCompatTransformer implements ClassTransforme
 		}
 		if (appended == 0) return false;
 		init.maxLocals = builder + 1;
-		init.maxStack = Math.max(init.maxStack, 3);
+		init.maxStack = Math.max(init.maxStack, 2);
 		for (MethodNode method : node.methods) {
 			if (!"close".equals(method.name) || !"()V".equals(method.desc)) continue;
 			for (AbstractInsnNode insn : method.instructions.toArray()) {
