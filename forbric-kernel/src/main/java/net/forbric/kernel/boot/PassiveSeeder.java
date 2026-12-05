@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
@@ -908,7 +909,7 @@ public final class PassiveSeeder {
 				Caught.warn(unsettable, "[Forbric/Seed] could not set ModFileDiscoveryAttributes.DEFAULT on the "
 						+ "synthetic ModFile for '%s' — leaving it null", id);
 			}
-			seedScanResult(modFileCls, modFile, gameLoader, jar, indexed);
+			seedScanResult(modFileCls, modFile, gameLoader, jar, indexed, fileInfo);
 			return modFile;
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/Seed] could not build a synthetic ModFile for '%s' — the ModFileInfo's "
@@ -940,13 +941,16 @@ public final class PassiveSeeder {
 	 * must not die on a neighbour's unreadable file. So {@code getScanResult()} does not throw while the carrier's
 	 * {@code ModFileScanData} can itself be instantiated; if even that fails, the carrier reports the failed scan.
 	 *
+	 * <p>The index lists {@code fileInfo} as its owner ({@link #ownedBy}), as FML's scanner lists the file's info in
+	 * every index it builds.
+	 *
 	 * <p>{@code -Dforbric.seededScanData=off} leaves the field null, which is the behaviour before this.
 	 */
 	private static void seedScanResult(Class<?> modFileCls, Object modFile, ClassLoader gameLoader, Path jar,
-			boolean indexed) {
+			boolean indexed, Object fileInfo) {
 		if (!ModFileScanner.seededIndexEnabled()) return;
 		try {
-			setInstanceField(modFileCls, "futureScanResult", modFile, seededScan(gameLoader, jar, indexed));
+			setInstanceField(modFileCls, "futureScanResult", modFile, seededScan(gameLoader, jar, indexed, fileInfo));
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/Seed] could not give the seeded NeoForge ModFile for %s a scan result — "
 					+ "its getScanResult() throws \"Scanning of this mod file has not started yet.\", which kills "
@@ -955,9 +959,13 @@ public final class PassiveSeeder {
 		}
 	}
 
-	/** The lazy future {@link #seedScanResult} installs: the jar's shared index, or an empty one. */
-	private static CompletableFuture<Object> seededScan(ClassLoader gameLoader, Path jar, boolean indexed) {
-		return new LazyScanFuture(() -> {
+	/**
+	 * The lazy future {@link #seedScanResult} installs: the jar's shared index, or an empty one, owned by
+	 * {@code fileInfo} unless the shared index already names an owner.
+	 */
+	private static CompletableFuture<Object> seededScan(ClassLoader gameLoader, Path jar, boolean indexed,
+			Object fileInfo) {
+		Supplier<Object> index = () -> {
 			if (indexed) {
 				Object real = null;
 				// The switch, when it is the reason, rather than a scan that failed: ModFileScanner names it once too.
@@ -986,7 +994,38 @@ public final class PassiveSeeder {
 			} catch (ReflectiveOperationException e) {
 				throw new IllegalStateException("could not build an empty " + empty, e);
 			}
-		});
+		};
+		return new LazyScanFuture(() -> ownedBy(index.get(), fileInfo, jar));
+	}
+
+	/**
+	 * {@code index}, listing {@code fileInfo} as the file info it belongs to if it lists none yet: what FML's
+	 * {@code Scanner.scan} does for every index it builds, real or empty, and the twin of the game side's
+	 * {@code KernelScanData.ownedBy}, which names {@code ModList}'s file info for the same shared index. Both lock the
+	 * index itself, so the first owner stays and is listed once. Through the carrier's own two methods rather than the
+	 * game-side helper, so an index answers with its owner on any loader that has {@code ModFileScanData}.
+	 */
+	private static Object ownedBy(Object index, Object fileInfo, Path jar) {
+		if (index == null || fileInfo == null) return index;
+		try {
+			Method owners = index.getClass().getMethod("getIModInfoData");
+			Method add = null;
+			for (Method method : index.getClass().getMethods()) {
+				if (method.getName().equals("addModFileInfo") && method.getParameterCount() == 1
+						&& method.getParameterTypes()[0].isInstance(fileInfo)) {
+					add = method;
+				}
+			}
+			if (add == null) throw new NoSuchMethodException(index.getClass().getName() + ".addModFileInfo");
+			synchronized (index) {
+				if (((List<?>) owners.invoke(index)).isEmpty()) add.invoke(index, fileInfo);
+			}
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/Seed] could not name the seeded file info of %s as the owner of its scan index — "
+					+ "a mod mapping the index back to its mods through getIModInfoData() finds none for this jar",
+					jar.getFileName());
+		}
+		return index;
 	}
 
 	/**

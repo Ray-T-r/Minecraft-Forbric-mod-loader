@@ -209,13 +209,19 @@ public final class KernelModFile extends ModFile {
 		return self;
 	}
 
+	/**
+	 * The jar's contents, or empty contents over its path when it cannot be opened — never null, as
+	 * {@code IModFile.getContents()} never is natively (FML refuses a jar it cannot open at discovery, and so does
+	 * the kernel's discoverer, so this is a jar that went missing or unreadable in between). Null aborted every mod
+	 * walking all files' contents on this one; empty reads as a jar with no files, as a jar-less alias's does.
+	 */
 	private static JarContents contentsOf(Path jar) {
 		try {
 			return JarContents.ofPath(jar);
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/Container] no JarContents for %s — a mod reading files out of its own jar gets "
 					+ "nothing", jar.getFileName());
-			return null;
+			return JarContents.empty(jar);
 		}
 	}
 
@@ -247,6 +253,10 @@ public final class KernelModFile extends ModFile {
 	 * ({@code ModFileScanner.scanShared}): natively {@code ModList} is built out of {@code LoadingModList}, so
 	 * both hand out the same {@code ModFile} and therefore the same index — and the jar is walked once, however
 	 * many entries of the two lists ask.
+	 *
+	 * <p>And it lists the file info that owns it ({@link KernelScanData#ownedBy}), as every index FML's scanner builds
+	 * does — the empty one too. Named on every hand-out rather than once, so a file whose info is filled in after a
+	 * first ask still gets one; the first owner of a shared index stays.
 	 */
 	@Override
 	public synchronized ModFileScanData getScanResult() {
@@ -254,7 +264,7 @@ public final class KernelModFile extends ModFile {
 			Object real = jar == null ? null : ModFileScanner.scanShared(jar, getClass().getClassLoader());
 			scanResult = real instanceof ModFileScanData data ? data : new ModFileScanData();
 		}
-		return scanResult;
+		return KernelScanData.ownedBy(scanResult, modFileInfo);
 	}
 
 	/**
