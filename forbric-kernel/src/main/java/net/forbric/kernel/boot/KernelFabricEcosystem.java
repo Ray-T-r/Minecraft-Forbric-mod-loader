@@ -1175,9 +1175,14 @@ public final class KernelFabricEcosystem {
 			// ModLoadingContext for the active container, got NeoForge's "minecraft" fallback whose
 			// getEventBus() is null by design, and threw out of its first line — losing the whole entrypoint.
 			// The MOD's loader, not the kernel's: the runtime half and NeoForge itself are transform-loaded,
-			// and the kernel's own boot classloader cannot see either of them.
-			KernelForeignShimContext.with(entrypoint.getClass().getClassLoader(), id,
-					() -> action.accept(entrypoint));
+			// and the kernel's own boot classloader cannot see either of them. The loader the entrypoint was
+			// RESOLVED through, not the instance's class's: an "Owner::method" or "Owner::<init>" value is bound
+			// to the entrypoint interface by MethodHandleProxies, whose proxy class is defined in the interface's
+			// loader — the kernel's. Asked through that, a mod whose first entrypoint was a method reference got
+			// no container at all, and one whose method reference came after a class entrypoint failed to set it.
+			KernelFabricLoader current = loader;
+			ClassLoader resolving = current != null ? current.entrypointLoader() : entrypoint.getClass().getClassLoader();
+			KernelForeignShimContext.with(resolving, id, () -> action.accept(entrypoint));
 			ForbricLog.info("[Forbric/Fabric] invoked %s entrypoint of %s", key, id);
 			reportSwallowedFailure(key, id, entrypoint);
 			return null;

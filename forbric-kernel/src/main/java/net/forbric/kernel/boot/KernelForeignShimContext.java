@@ -53,7 +53,13 @@ final class KernelForeignShimContext {
 	private KernelForeignShimContext() {
 	}
 
-	/** The container for {@code modId}, minting one on first use. Null if the NeoForge runtime is not present. */
+	/**
+	 * The container for {@code modId}, minting one on first use. Null if the NeoForge runtime is not present.
+	 *
+	 * <p>"Not present" is an answer about {@code cl}, not about the mod, so it is not remembered against the mod's
+	 * id: a loader that cannot see the runtime (the kernel's own, say) asked first used to cost the mod its container
+	 * for the rest of the process, silently, even when every later ask came through the loader that can.
+	 */
 	static synchronized KernelModLoader.NeoIdentity identityFor(ClassLoader cl, String modId) {
 		if ("off".equalsIgnoreCase(System.getProperty(SWITCH, "on"))) return null;
 		if (CONTAINERS.containsKey(modId)) return CONTAINERS.get(modId);
@@ -66,7 +72,9 @@ final class KernelForeignShimContext {
 			identity = new KernelModLoader.NeoIdentity(bus, container);
 		} catch (ClassNotFoundException | NoClassDefFoundError absent) {
 			Caught.expected(absent);
-			ForbricLog.debug("[Forbric/ShimContext] no NeoForge runtime — '%s' gets no container", modId);
+			ForbricLog.debug("[Forbric/ShimContext] no NeoForge runtime visible from %s — '%s' gets no container "
+					+ "this time", cl, modId);
+			return null;
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/ShimContext] could not build a container for '%s'; it runs with NeoForge's "
 					+ "null-bus \"minecraft\" fallback", modId);
