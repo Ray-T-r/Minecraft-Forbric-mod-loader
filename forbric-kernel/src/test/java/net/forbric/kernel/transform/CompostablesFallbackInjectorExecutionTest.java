@@ -20,13 +20,15 @@ import net.fabricmc.api.EnvType;
  * {@link CompostablesFallbackInjector}'s output, run: a compostable a Fabric mod put in vanilla's {@code COMPOSTABLES}
  * goes into a composter by hand, by hopper and through fabric-transfer, at its own chance — where as merged only
  * NeoForge's data map was asked and it never composted. A datapack that takes a vanilla item out of the data map still
- * keeps it out, and fabric-transfer now agrees with the block about it.
+ * keeps it out, and fabric-transfer now agrees with the block about it. A farmer villager offers its composter what a
+ * Fabric mod added to vanilla's villager-compostable list, where as merged it asked only the data map.
  *
  * <p>The hook is the kernel's real {@code KernelCompostables}, compiled from {@code src/runtime/java} against stand-ins:
  * fastutil's float maps (not on the test classpath), items and their registry, NeoForge's compostables data map, and the
- * three classes in the merged shapes the edits key on — the composter's {@code bootStrap} adds and its three
- * {@code getValue} sites, its {@code InputContainer}, and a mod's pipe ({@code org.quarry.pipes.Chute}, as
- * fabric-transfer's {@code TopStorage} does) reading {@code COMPOSTABLES} once.
+ * four classes in the merged shapes the edits key on — the composter's {@code bootStrap} adds and its three
+ * {@code getValue} sites, its {@code InputContainer}, a mod's pipe ({@code org.quarry.pipes.Chute}, as
+ * fabric-transfer's {@code TopStorage} does) reading {@code COMPOSTABLES} once, and the farmer's {@code WorkAtComposter}
+ * asking the data map's {@code canVillagerCompost} and reading its own list only for a size.
  */
 @ExecutesInjector(CompostablesFallbackInjector.class)
 @ResourceLock("system-properties")
@@ -34,7 +36,11 @@ class CompostablesFallbackInjectorExecutionTest {
 	private static final Path HOOK_SOURCE = Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelCompostables.java");
 	/** A mod's pipe that reads vanilla's map before it inserts, under a name of no loader's (fabric-transfer's TopStorage is one). */
 	private static final String CHUTE = "org.quarry.pipes.Chute";
+	/** The farmer's composting behaviour, whose NeoForge body asks only the data map whether a villager may compost an item. */
+	private static final String VILLAGER = "net.minecraft.world.entity.ai.behavior.WorkAtComposter";
 	private static final List<String> TARGETS = List.of(CompostablesFallbackInjector.COMPOSTER, CompostablesFallbackInjector.INPUT, CHUTE);
+	private static final List<String> ALL_TARGETS = List.of(CompostablesFallbackInjector.COMPOSTER, CompostablesFallbackInjector.INPUT, CHUTE,
+			VILLAGER);
 
 	private static final Map<String, String> STAND_INS = new HashMap<>(Map.of(
 			"it.unimi.dsi.fastutil.objects.ObjectSet", "package it.unimi.dsi.fastutil.objects; public interface ObjectSet<E> extends java.util.Set<E> { }",
@@ -177,8 +183,15 @@ class CompostablesFallbackInjectorExecutionTest {
 						public final Map<R, T> values = new HashMap<>();
 					}
 					""",
-			"net.neoforged.neoforge.registries.datamaps.builtin.Compostable",
-			"package net.neoforged.neoforge.registries.datamaps.builtin; public record Compostable(float chance) { }",
+			"net.neoforged.neoforge.registries.datamaps.builtin.Compostable", """
+					package net.neoforged.neoforge.registries.datamaps.builtin;
+
+					public record Compostable(float chance, boolean canVillagerCompost) {
+						public Compostable(float chance) {
+							this(chance, false);
+						}
+					}
+					""",
 			"net.neoforged.neoforge.registries.datamaps.builtin.NeoForgeDataMaps", """
 					package net.neoforged.neoforge.registries.datamaps.builtin;
 
@@ -222,9 +235,16 @@ class CompostablesFallbackInjectorExecutionTest {
 		STAND_INS.put("net.minecraft.world.item.ItemStack", """
 				package net.minecraft.world.item;
 
+				import net.neoforged.neoforge.registries.datamaps.DataMapType;
+
 				public record ItemStack(Item item) {
 					public Item getItem() {
 						return item;
+					}
+
+					/** NeoForge's IItemStackExtension: the item's data map value. */
+					public <T> T getData(DataMapType<Item, T> type) {
+						return item.builtInRegistryHolder().getData(type);
 					}
 				}
 				""");
@@ -236,16 +256,20 @@ class CompostablesFallbackInjectorExecutionTest {
 				import net.neoforged.neoforge.registries.datamaps.builtin.NeoForgeDataMaps;
 
 				public class Items {
-					public static final Item WHEAT_SEEDS = register("minecraft:wheat_seeds", 0.3F);
-					public static final Item APPLE = register("minecraft:apple", 0.65F);
-					public static final Item DIRT = register("minecraft:dirt", -1);
-					public static final Item BERRY = register("fabricmod:berry", -1);
+					public static final Item WHEAT_SEEDS = register("minecraft:wheat_seeds", 0.3F, true);
+					public static final Item APPLE = register("minecraft:apple", 0.65F, false);
+					public static final Item DIRT = register("minecraft:dirt", -1, false);
+					public static final Item BERRY = register("fabricmod:berry", -1, false);
+					public static final Item PEBBLE = register("fabricmod:pebble", -1, false);
 
-					/** Registered, and listed in NeoForge's compostables data map (which mirrors vanilla's own) when it has a chance. */
-					private static Item register(String id, float chance) {
+					/**
+					 * Registered, and listed in NeoForge's compostables data map (which mirrors vanilla's own) when it has a chance;
+					 * a farmer may compost it there only where vanilla's villager list had it (the seeds).
+					 */
+					private static Item register(String id, float chance, boolean villager) {
 						Item item = new Item(id);
 						BuiltInRegistries.ITEM.add(item);
-						if (chance > 0) NeoForgeDataMaps.COMPOSTABLES.values.put(item, new Compostable(chance));
+						if (chance > 0) NeoForgeDataMaps.COMPOSTABLES.values.put(item, new Compostable(chance, villager));
 						return item;
 					}
 				}
@@ -338,6 +362,68 @@ class CompostablesFallbackInjectorExecutionTest {
 					}
 				}
 				""");
+		STAND_INS.put(VILLAGER, """
+				package net.minecraft.world.entity.ai.behavior;
+
+				import java.util.ArrayList;
+				import java.util.IdentityHashMap;
+				import java.util.List;
+				import java.util.Map;
+				import net.minecraft.world.item.Item;
+				import net.minecraft.world.item.ItemStack;
+				import net.minecraft.world.item.Items;
+				import net.neoforged.neoforge.registries.datamaps.builtin.Compostable;
+				import net.neoforged.neoforge.registries.datamaps.builtin.NeoForgeDataMaps;
+
+				/** A farmer at its composter, in NeoForge's shape: the data map decides, vanilla's list only sizes the tally. */
+				public class WorkAtComposter {
+					/** Vanilla's villager-compostable list; not final, as a Fabric mod's @Mutable accessor leaves it. */
+					private static List<Item> COMPOSTABLE_ITEMS = List.of(Items.WHEAT_SEEDS);
+
+					/** What a farmer offers the composter from its inventory, last slot first, with the chance it was told. */
+					public List<String> compostItems(List<ItemStack> inventory) {
+						Map<Item, Integer> tally = new IdentityHashMap<>(COMPOSTABLE_ITEMS.size() * 2);
+						List<String> offered = new ArrayList<>();
+						for (int slot = inventory.size() - 1; slot >= 0; slot--) {
+							ItemStack stack = inventory.get(slot);
+							Compostable compostable = stack.getData(NeoForgeDataMaps.COMPOSTABLES);
+							if (compostable != null && compostable.canVillagerCompost()) {
+								tally.put(stack.getItem(), tally.getOrDefault(stack.getItem(), 0) + 1);
+								offered.add(stack.getItem() + "@" + compostable.chance());
+							}
+						}
+						return offered;
+					}
+				}
+				""");
+		STAND_INS.put("fixture.FabricVillagerCompostables", """
+				package fixture;
+
+				import java.lang.reflect.Field;
+				import java.util.ArrayList;
+				import java.util.List;
+				import net.minecraft.world.entity.ai.behavior.WorkAtComposter;
+				import net.minecraft.world.item.Item;
+				import net.minecraft.world.item.Items;
+
+				/**
+				 * fabric-api's VillagerInteractionRegistries.registerCompostable: a mutable copy of vanilla's list put back through
+				 * a @Mutable accessor, then the berry (block-compostable too), the apple (in the data map, villagers not allowed)
+				 * and the pebble (in no composter table at all).
+				 */
+				public class FabricVillagerCompostables {
+					@SuppressWarnings("unchecked")
+					public static void register() throws ReflectiveOperationException {
+						Field field = WorkAtComposter.class.getDeclaredField("COMPOSTABLE_ITEMS");
+						field.setAccessible(true);
+						List<Item> list = new ArrayList<>((List<Item>) field.get(null));
+						field.set(null, list);
+						list.add(Items.BERRY);
+						list.add(Items.APPLE);
+						list.add(Items.PEBBLE);
+					}
+				}
+				""");
 		STAND_INS.put("fixture.FabricBerries", """
 				package fixture;
 
@@ -389,16 +475,78 @@ class CompostablesFallbackInjectorExecutionTest {
 		}
 
 		void dropFromDataMap(String name) throws Throwable {
+			dataMap().remove(item(name));
+		}
+
+		/** A datapack's entry for {@code name} in NeoForge's compostables data map. */
+		@SuppressWarnings("unchecked") void putInDataMap(String name, float chance, boolean villager) throws Throwable {
+			Object value = InjectorExecution.construct(loader.loadClass("net.neoforged.neoforge.registries.datamaps.builtin.Compostable"), chance, villager);
+			((Map<Object, Object>) dataMap()).put(item(name), value);
+		}
+
+		private Map<?, ?> dataMap() throws Throwable {
 			Object map = InjectorExecution.getStatic(loader.loadClass("net.neoforged.neoforge.registries.datamaps.builtin.NeoForgeDataMaps"), "COMPOSTABLES");
-			((Map<?, ?>) map.getClass().getField("values").get(map)).remove(item(name));
+			return (Map<?, ?>) map.getClass().getField("values").get(map);
+		}
+
+		/** What a farmer with these stacks in its inventory (first slot first) offers its composter, as {@code id@chance}. */
+		Object farmer(String... names) throws Throwable {
+			List<Object> inventory = new java.util.ArrayList<>();
+			for (String name : names) inventory.add(stack(name));
+			return InjectorExecution.invoke(InjectorExecution.construct(loader.loadClass(VILLAGER)), "compostItems", inventory);
 		}
 	}
 
 	private static Game game(Map<String, byte[]> classes) throws Throwable {
+		return game(classes, false);
+	}
+
+	/** Bootstrapped, the Fabric mod's berry in the composter's table, and its villager compostables registered when asked. */
+	private static Game game(Map<String, byte[]> classes, boolean fabricVillagers) throws Throwable {
 		ClassLoader loader = InjectorExecution.load(classes);
 		InjectorExecution.invokeStatic(loader.loadClass(CompostablesFallbackInjector.COMPOSTER), "bootStrap");
 		InjectorExecution.invokeStatic(loader.loadClass("fixture.FabricBerries"), "register");
+		if (fabricVillagers) InjectorExecution.invokeStatic(loader.loadClass("fixture.FabricVillagerCompostables"), "register");
 		return new Game(loader);
+	}
+
+	/** Every class the injector edits, the farmer's included, as the chain would hand them over. */
+	private static Map<String, byte[]> repaired(Map<String, byte[]> original) {
+		Map<String, byte[]> classes = new HashMap<>(original);
+		for (String target : ALL_TARGETS) {
+			String internal = target.replace('.', '/');
+			classes.put(internal, InjectorExecution.transform(new CompostablesFallbackInjector(), target, original.get(internal), EnvType.SERVER));
+		}
+		return classes;
+	}
+
+	@Test void aFarmerCompostsWhatAFabricModAddedToTheVillagerList(@TempDir Path work) throws Throwable {
+		Map<String, byte[]> original = compile(work);
+		Map<String, byte[]> classes = repaired(original);
+		Game game = game(classes, true);
+		assertEquals(List.of("fabricmod:pebble@0.0", "fabricmod:berry@0.5", "minecraft:apple@0.65", "minecraft:wheat_seeds@0.3"),
+				game.farmer("WHEAT_SEEDS", "APPLE", "BERRY", "PEBBLE", "DIRT"),
+				"a farmer offers what a Fabric mod registered as villager-compostable: its own berry at the composter's chance for it, "
+						+ "a data-map apple at the data map's chance, a pebble no composter table lists at none; the seeds as NeoForge has them");
+		assertEquals(List.of("minecraft:wheat_seeds@0.3"), game.farmer("WHEAT_SEEDS"), "a data-map villager compostable is offered once, as NeoForge has it");
+		assertEquals("", InjectorExecution.verify(classes.get(VILLAGER.replace('.', '/')), game.loader()));
+
+		game.dropFromDataMap("WHEAT_SEEDS");
+		assertEquals(List.of(), game.farmer("WHEAT_SEEDS"), "a datapack that removes vanilla's seeds from the data map keeps them out of the farmer's hands");
+		game.putInDataMap("WHEAT_SEEDS", 0.3F, false);
+		assertEquals(List.of(), game.farmer("WHEAT_SEEDS"), "a datapack that forbids villagers the seeds is obeyed");
+
+		assertEquals(List.of(), game(classes, false).farmer("BERRY", "APPLE", "PEBBLE"), "nothing changes until a mod adds to the villager list");
+
+		Game stock = game(original, true);
+		assertEquals(List.of("minecraft:wheat_seeds@0.3"), stock.farmer("WHEAT_SEEDS", "APPLE", "BERRY", "PEBBLE", "DIRT"),
+				"premise: as merged, the farmer asks only the data map and the Fabric mod's villager list goes unread");
+
+		String villager = VILLAGER.replace('.', '/');
+		byte[] once = classes.get(villager);
+		assertNotSame(original.get(villager), once, "WorkAtComposter is the reviewed shape");
+		assertSame(once, InjectorExecution.transform(new CompostablesFallbackInjector(), VILLAGER, once, EnvType.SERVER),
+				"WorkAtComposter already asks the kernel");
 	}
 
 	@Test void aFabricModsCompostableGoesInEveryWay(@TempDir Path work) throws Throwable {
@@ -437,12 +585,14 @@ class CompostablesFallbackInjectorExecutionTest {
 		}
 	}
 
-	@Test void switchedOffAllThreeClassesAreLeftAsMerged(@TempDir Path work) throws Exception {
+	@Test void switchedOffEveryClassIsLeftAsMerged(@TempDir Path work) throws Throwable {
 		Map<String, byte[]> original = compile(work);
 		System.setProperty(CompostablesFallbackInjector.PROPERTY, "off");
-		for (String target : TARGETS) {
+		for (String target : ALL_TARGETS) {
 			byte[] bytes = original.get(target.replace('.', '/'));
 			assertSame(bytes, InjectorExecution.transform(new CompostablesFallbackInjector(), target, bytes, EnvType.SERVER), target);
 		}
+		assertEquals(List.of("minecraft:wheat_seeds@0.3"), game(repaired(original), true).farmer("WHEAT_SEEDS", "BERRY", "APPLE"),
+				"switched off, the farmer asks only the data map, as merged");
 	}
 }

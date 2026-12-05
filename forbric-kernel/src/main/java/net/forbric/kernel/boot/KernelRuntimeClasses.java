@@ -199,7 +199,8 @@ public final class KernelRuntimeClasses {
 		// Fabric's fluid models for NeoForge's completeness check; FabricFluidModelsInjector calls hasModel.
 		CLASSES.put("net.forbric.kernel.runtime.KernelFabricFluidModels", new Entry(Origin.COMPILED, List.of()));
 		// Vanilla's compostables map behind NeoForge's data map: NeoForge's ComposterBlock's bootStrap records vanilla's
-		// own entries and its four composter sites ask the rest (CompostablesFallbackInjector); no boot-side call.
+		// own entries and its four composter sites ask the rest; WorkAtComposter's initialiser records vanilla's villager
+		// list and its data-map ask lets a mod's additions through (CompostablesFallbackInjector); no boot-side call.
 		CLASSES.put("net.forbric.kernel.runtime.KernelCompostables", new Entry(Origin.COMPILED, List.of()));
 		// NeoForge's item tooltip appenders, built once from postRegisterEvents' own tail step (RegisterEventsSeam); also the
 		// per-container delivery NeoTooltipAppendersInjector sends ItemTooltipHandler.init's event through.

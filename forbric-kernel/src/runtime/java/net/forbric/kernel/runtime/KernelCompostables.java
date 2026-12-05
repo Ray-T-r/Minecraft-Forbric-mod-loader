@@ -2,7 +2,9 @@
 package net.forbric.kernel.runtime;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import it.unimi.dsi.fastutil.objects.AbstractObject2FloatMap;
@@ -14,6 +16,7 @@ import it.unimi.dsi.fastutil.objects.ObjectSet;
 import net.forbric.kernel.util.ForbricLog;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ItemLike;
 import net.minecraft.world.level.block.ComposterBlock;
 import net.neoforged.neoforge.registries.datamaps.builtin.Compostable;
@@ -37,12 +40,19 @@ import net.neoforged.neoforge.registries.datamaps.builtin.NeoForgeDataMaps;
  *
  * <p>The one thing this cannot honour: a mod removing or re-weighting a VANILLA compostable in the map. The data map
  * still lists it and answers first. That is said once, the first time the fallback is used.
+ *
+ * <p>The farmer villager the same way: NeoForge's {@code WorkAtComposter} asks only the data map's
+ * {@code canVillagerCompost}, while fabric-api's {@code VillagerInteractionRegistries.registerCompostable} adds to
+ * vanilla's {@code COMPOSTABLE_ITEMS}. {@link #orVillager} lets what was added after the class's own initialiser
+ * ({@link #villagerVanilla}) through; a mod taking a vanilla entry out of that list cannot be honoured either.
  */
 public final class KernelCompostables {
 	private static final Object2FloatMap<Object> VANILLA = new Object2FloatOpenHashMap<>();
 	private static volatile boolean recorded;
 	private static final AtomicBoolean DIVERGENCE_CHECKED = new AtomicBoolean();
 	private static volatile Delta<ItemLike> view;
+	/** The villager-compostable list {@code WorkAtComposter}'s static initialiser stored; null until it was seen. */
+	private static volatile Set<Object> vanillaVillagerItems;
 
 	private KernelCompostables() {
 	}
@@ -80,6 +90,30 @@ public final class KernelCompostables {
 	/** The composter's chance from NeoForge's value and the fallback's {@code getFloat}; the data map decides when it listed the item. */
 	public static float orChance(float neoForge, float fallback) {
 		return neoForge >= 0.0F ? neoForge : fallback;
+	}
+
+	/**
+	 * Called by {@code WorkAtComposter}'s static initialiser with the villager-compostable list it is about to store:
+	 * vanilla's own entries, which stay the data map's to decide.
+	 */
+	public static void villagerVanilla(List<?> items) {
+		vanillaVillagerItems = items == null ? Set.of() : new HashSet<>(items);
+	}
+
+	/**
+	 * The farmer's "may I compost this" from NeoForge's data-map answer and vanilla's {@code COMPOSTABLE_ITEMS.indexOf}
+	 * for the stack's item. The data map's yes stands. Otherwise an item the list has ({@code index >= 0}) that the
+	 * static initialiser's list did not is one a mod added — fabric-api's {@code registerCompostable} — and the answer is
+	 * a yes at the data map's chance, or at the composter's own chance for an item the data map does not list (none: 0).
+	 * The data map's no is not overruled for vanilla's own entries, nor for anything before the initialiser was seen.
+	 */
+	public static Compostable orVillager(Compostable neoForge, ItemStack stack, int index) {
+		if (neoForge != null && neoForge.canVillagerCompost() || index < 0) return neoForge;
+		Set<Object> vanilla = vanillaVillagerItems;
+		Item item = stack.getItem();
+		if (vanilla == null || vanilla.contains(item)) return neoForge;
+		float chance = neoForge != null ? neoForge.chance() : Math.max(0.0F, fallback().getFloat(item));
+		return new Compostable(chance, true);
 	}
 
 	/**
