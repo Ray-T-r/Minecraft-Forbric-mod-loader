@@ -36,6 +36,7 @@ import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.commons.AnalyzerAdapter;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
@@ -103,6 +104,22 @@ import net.forbric.kernel.util.ForbricLog;
  * and local-variable ranges that ended at the tail are cut to end before the blocks, so the new code is covered by
  * exactly the ranges the tail is.
  *
+ * <p><b>Inside out.</b> The decompiler also turns a guard the other way: vanilla's
+ * {@code if (x == null || !ok(x)) return 0; ...body...; return v;} can come back as
+ * {@code if (x != null && ok(x)) { ...body...; return v; } return 0;}. Then the guard's return is the LAST one — TAIL runs
+ * only where vanilla returned early, and never after the body ({@code Hud.getVehicleMaxHearts}, {@code VideoMode.equals}:
+ * 336 methods of NeoForge's 26.2 base) — and every edge into it is one vanilla sends to an early return, which no split
+ * can move (the tail would keep no path). Where the edges vanilla sends to its tail all reach one other return, that
+ * return becomes the tail again ({@link #migration}): it turns into a {@code goto} to a return appended at the end of the
+ * method, whose full frame is exactly the state the body's return had and over which the body's locals stay in scope; the
+ * guard's return stays where it was, an early return now. A path vanilla returns early from that the body's return also
+ * took then gets a block of its own, as above. The census writes such a row with the keys of both returns' edges, and the
+ * run proves the move again from them alone.
+ *
+ * <p>A {@code goto} alone in its block — entered by other branches right before it, and by the block before falling into
+ * it ({@code Mob.burnUndead}'s {@code setItemSlot}) — is keyed as that fall: its own block has nothing to key it by, and
+ * vanilla, returning right there, keys the same path as a fall out of the same block.
+ *
  * <p><b>Who sees it.</b> TAIL now means what vanilla means, which is what a Fabric mod was compiled against. A
  * NeoForge mod was compiled against the folded body, where TAIL ran on every path;
  * {@code MixinNativeTail} rewrites those mods' TAIL to the returns that were the tail before, from
@@ -131,8 +148,42 @@ public final class VanillaEarlyReturns implements ClassTransformer {
 
 	private static final String CAMERA = "net/minecraft/client/Camera";
 
-	/** What a split left behind, for {@code MixinNativeTail}: returns before the new blocks, and how many blocks. */
-	public record Split(int inlineReturns, int blocks) {
+	/**
+	 * What a split left behind, for {@code MixinNativeTail}: returns before the new blocks, how many blocks, and — when the
+	 * body's own return was made the tail again ({@link #migrated()}) — that return's ordinal in the folded body, else
+	 * {@code -1}. Either way the folded body had {@code inlineReturns + 1} returns, its last one the tail.
+	 */
+	public record Split(int inlineReturns, int blocks, int moved) {
+		public Split(int inlineReturns, int blocks) {
+			this(inlineReturns, blocks, -1);
+		}
+
+		/** Whether the tail moved: the folded body's last return (a guard's) is an early one now, its body's return the last. */
+		public boolean migrated() {
+			return moved >= 0;
+		}
+
+		/**
+		 * The returns of the restored body (by ordinal) that the folded body's return {@code ordinal} stood for: its own
+		 * place, shifted past the return the tail moved from, or — for the return whose edges the blocks took — the blocks
+		 * and the tail. Empty for an ordinal the folded body did not have.
+		 */
+		public List<Integer> returnsFor(int ordinal) {
+			int last = inlineReturns;   // the folded body's last return
+			if (ordinal < 0 || ordinal > last) return List.of();
+			int split = migrated() ? moved : last;
+			if (ordinal == split) {
+				List<Integer> out = new ArrayList<>();
+				for (int k = inlineReturns; k <= inlineReturns + blocks; k++) out.add(k);
+				return out;
+			}
+			return List.of(ordinal < split ? ordinal : ordinal - 1);
+		}
+
+		/** The returns of the restored body that the folded body's TAIL stood for. */
+		public List<Integer> tailReturns() {
+			return returnsFor(inlineReturns);
+		}
 	}
 
 	private static final Map<String, Split> SPLITS = new ConcurrentHashMap<>();
@@ -218,11 +269,20 @@ public final class VanillaEarlyReturns implements ClassTransformer {
 			if (tail == null) continue;
 			List<Edge> edges = edges(method);
 			Map<Edge, Integer> decisions = decide(method, edges, tail, vanilla);
-			if (decisions.isEmpty()) continue;
-			int inline = returns(method).size() - 1;
-			int blocks = split(node.name, method, tail, edges, decisions);
-			if (blocks == 0) continue;
-			SPLITS.put(node.name + "#" + method.name + method.desc, new Split(inline, blocks));
+			int moved = -1;
+			if (decisions.isEmpty()) {
+				// Every edge into the tail is one vanilla returns early from: the body's own return is the tail vanilla has.
+				Migration migration = migration(node.name, method, edges, tail, vanilla);
+				if (migration == null) continue;
+				moved = returns(method).indexOf(migration.body());
+				migrate(method, migration);
+				tail = lastReturn(method);
+				edges = edges(method);
+				decisions = decide(method, edges, tail, vanilla);
+			}
+			int blocks = decisions.isEmpty() ? 0 : split(node.name, method, tail, edges, decisions);
+			if (blocks == 0 && moved < 0) continue;
+			SPLITS.put(node.name + "#" + method.name + method.desc, new Split(returns(method).size() - 1 - blocks, blocks, moved));
 			if (vanillaClasses != null && TailLocals.enabled()) {
 				if (!vanillaRead) {
 					vanillaRead = true;
@@ -377,7 +437,12 @@ public final class VanillaEarlyReturns implements ClassTransformer {
 					// A GOTO only other jumps reach is a link in their chain; they are counted at their sources.
 					AbstractInsnNode before = previousReal(jump);
 					if (before != null && !endsFlow(before)) {
-						out.add(new Edge(Kind.GOTO, jump, 0, hash("U|" + context(jump, entries, fixed)), target));
+						// A goto alone in its block (other branches enter right before it, or a branch falls past into it)
+						// only carries on the fall of the block before: keyed as that fall, which is how vanilla, returning
+						// right there, keys it (Mob.burnUndead's goto after setItemSlot was "U|"; vanilla's fall into its
+						// return 1 carries the call).
+						String key = fallsInAlone(jump, before, entries) ? fallKey(before, entries, fixed) : "U|" + context(jump, entries, fixed);
+						out.add(new Edge(Kind.GOTO, jump, 0, hash(key), target));
 					}
 				}
 			} else if (insn instanceof TableSwitchInsnNode table) {
@@ -393,13 +458,32 @@ public final class VanillaEarlyReturns implements ClassTransformer {
 			} else if (isReturn(insn)) {
 				AbstractInsnNode before = previousReal(insn);
 				if (before == null || endsFlow(before)) continue;
-				String key = before instanceof JumpInsnNode passed
-						? inverse(passed.getOpcode()) + "|" + context(passed, entries, fixed)
-						: "U|" + context(before.getNext(), entries, fixed);
-				out.add(new Edge(Kind.FALL, insn, 0, hash(key), insn));
+				out.add(new Edge(Kind.FALL, insn, 0, hash(fallKey(before, entries, fixed)), insn));
 			}
 		}
 		return out;
+	}
+
+	/**
+	 * The key of falling out of the block that ends with {@code before} (an instruction control passes): the inverse of
+	 * the condition it falls past, or "unconditional" and the block's own last instructions.
+	 */
+	private static String fallKey(AbstractInsnNode before, Set<LabelNode> entries, int fixed) {
+		return before instanceof JumpInsnNode passed
+				? inverse(passed.getOpcode()) + "|" + context(passed, entries, fixed)
+				: "U|" + context(before.getNext(), entries, fixed);
+	}
+
+	/**
+	 * Whether {@code jump}, a goto that {@code before} falls into, has no instruction of its own block in front of it: a
+	 * label other branches enter by stands between the two, or {@code before} is a branch it is the fall-through of.
+	 */
+	private static boolean fallsInAlone(AbstractInsnNode jump, AbstractInsnNode before, Set<LabelNode> entries) {
+		if (before instanceof JumpInsnNode) return true;
+		for (AbstractInsnNode insn = jump.getPrevious(); insn != null && insn != before; insn = insn.getPrevious()) {
+			if (insn instanceof LabelNode label && entries.contains(label)) return true;
+		}
+		return false;
 	}
 
 	private static void switchEdge(List<Edge> out, AbstractInsnNode table, int entry, String sense, LabelNode label,
@@ -499,9 +583,28 @@ public final class VanillaEarlyReturns implements ClassTransformer {
 	 * to the tail was taken for an early one.
 	 */
 	static Map<Edge, Integer> decide(MethodNode method, List<Edge> merged, AbstractInsnNode tail, Map<String, List<String>> vanilla) {
+		Map<Edge, String> paired = pairs(method, merged, vanilla);
+		Map<Edge, Integer> out = new IdentityHashMap<>();
+		for (Edge edge : merged) {
+			String label = paired.get(edge);
+			if (label != null && edge.target() == tail && !TAIL.equals(label)) out.put(edge, Integer.parseInt(label));
+		}
+		if (out.isEmpty()) return out;
+		for (Edge edge : merged) {
+			if (edge.target() == tail && !out.containsKey(edge)) return out;
+		}
+		return new IdentityHashMap<>();
+	}
+
+	/**
+	 * Every edge of {@code merged}, into any return, that an occurrence of its key in {@code vanilla} pairs with, and that
+	 * occurrence's label ({@value #TAIL} or a vanilla return index), by the rules {@link #decide} states: a key pairs only
+	 * where it occurs as often in both bodies, and occurrences that went different ways pair by their lead.
+	 */
+	static Map<Edge, String> pairs(MethodNode method, List<Edge> merged, Map<String, List<String>> vanilla) {
 		Map<String, List<Edge>> byKey = new LinkedHashMap<>();
 		for (Edge edge : merged) byKey.computeIfAbsent(edge.key(), k -> new ArrayList<>()).add(edge);
-		Map<Edge, Integer> out = new IdentityHashMap<>();
+		Map<Edge, String> out = new IdentityHashMap<>();
 		Set<LabelNode> entries = entries(method);
 		int fixed = fixedSlots(method);
 		byKey.forEach((key, here) -> {
@@ -510,7 +613,7 @@ public final class VanillaEarlyReturns implements ClassTransformer {
 			if (there.stream().noneMatch(label -> label.indexOf(LEAD_MARK) >= 0)) {
 				// Every occurrence went to the same return: any pairing is the same pairing, once the counts agree.
 				if (there.size() != here.size()) return;
-				for (int k = 0; k < here.size(); k++) pair(out, here.get(k), there.get(k), tail);
+				for (int k = 0; k < here.size(); k++) out.put(here.get(k), there.get(k));
 				return;
 			}
 			Map<String, List<String>> thereByLead = new LinkedHashMap<>();
@@ -531,18 +634,187 @@ public final class VanillaEarlyReturns implements ClassTransformer {
 				// What the lead cannot tell apart pairs in order only while none of it is vanilla's tail path: the tail
 				// stays right whichever way round, at worst two early returns swap ordinals.
 				if (labels.stream().distinct().count() > 1 && labels.contains(TAIL)) return;
-				for (int k = 0; k < edges.size(); k++) pair(out, edges.get(k), labels.get(k), tail);
+				for (int k = 0; k < edges.size(); k++) out.put(edges.get(k), labels.get(k));
 			});
 		});
-		if (out.isEmpty()) return out;
-		for (Edge edge : merged) {
-			if (edge.target() == tail && !out.containsKey(edge)) return out;
-		}
-		return new IdentityHashMap<>();
+		return out;
 	}
 
-	private static void pair(Map<Edge, Integer> out, Edge edge, String label, AbstractInsnNode tail) {
-		if (edge.target() == tail && !TAIL.equals(label)) out.put(edge, Integer.parseInt(label));
+	// --- the tail on the body's own return ---
+
+	/**
+	 * Moving the tail to {@code body}: the return vanilla's tail paths reach in the base, the edges a row keys it by (every
+	 * edge into the old tail, and every edge into {@code body}), and the verifier's locals and stack at {@code body}.
+	 */
+	record Migration(AbstractInsnNode body, List<Edge> keyed, List<Object> locals, List<Object> stack) {
+	}
+
+	/**
+	 * Where the recompiler turned a body inside out, the return the tail belongs on; null when nothing proves one.
+	 *
+	 * <p>{@code if (x == null || !ok(x)) return 0; ...body...; return v;} comes back as
+	 * {@code if (x != null && ok(x)) { ...body...; return v; } return 0;}: the guard's {@code return 0} is now the LAST
+	 * return — Mixin's TAIL — and the body's return an inline one. Then every edge into the tail is one vanilla sends to
+	 * an early return, and {@link #decide} cannot move them all (the tail would keep no path). What decides instead, all
+	 * of it required: every edge into the tail pairs with an early return of vanilla's; the edges vanilla sends to its
+	 * tail all reach one other return, {@code body}; every edge into {@code body} pairs (with vanilla's tail, or with an
+	 * early return a split then gives its own block); {@code body} is covered by no exception range, so no handler loses
+	 * it; and the verifier's state at {@code body} decodes from the method's own frames, with nothing uninitialised in it.
+	 * A key that is missing, counted differently or claimed by two returns leaves the method as the base has it.
+	 */
+	static Migration migration(String owner, MethodNode method, List<Edge> merged, AbstractInsnNode tail, Map<String, List<String>> vanilla) {
+		Map<Edge, String> paired = pairs(method, merged, vanilla);
+		List<Edge> keyed = new ArrayList<>();
+		for (Edge edge : merged) {
+			if (edge.target() != tail) continue;
+			String label = paired.get(edge);
+			if (label == null || TAIL.equals(label)) return null;
+			keyed.add(edge);
+		}
+		if (keyed.isEmpty()) return null;
+		AbstractInsnNode body = null;
+		for (Edge edge : merged) {
+			if (edge.target() == tail || !TAIL.equals(paired.get(edge))) continue;
+			if (body != null && body != edge.target()) return null;
+			body = edge.target();
+		}
+		if (body == null) return null;
+		for (Edge edge : merged) {
+			if (edge.target() != body) continue;
+			if (paired.get(edge) == null) return null;
+			keyed.add(edge);
+		}
+		InsnList code = method.instructions;
+		int at = code.indexOf(body);
+		if (method.tryCatchBlocks != null) {
+			for (TryCatchBlockNode range : method.tryCatchBlocks) {
+				if (code.indexOf(range.start) <= at && at < code.indexOf(range.end)) return null;
+			}
+		}
+		AbstractInsnNode last = code.getLast();
+		while (last != null && last.getOpcode() < 0) last = last.getPrevious();
+		if (last == null || !endsFlow(last)) return null;
+		List<List<Object>> state = stateBefore(owner, method, body);
+		if (state == null) return null;
+		return new Migration(body, keyed, state.get(0), state.get(1));
+	}
+
+	/**
+	 * Makes {@code migration.body()} the tail: it becomes a {@code goto} to a return appended after the method's last
+	 * instruction, which declares (as a full frame) exactly the state the body's return had, and every local in scope at
+	 * the body's return gets a range over the new one. Nothing the method computes changes: the same value leaves by a
+	 * return of the same opcode. The old tail stays where it is — an early return now, the last before the new one — so a
+	 * TAIL runs after the body, as on vanilla, and {@code RETURN} ordinals count vanilla's way.
+	 */
+	static void migrate(MethodNode method, Migration migration) {
+		InsnList code = method.instructions;
+		AbstractInsnNode body = migration.body();
+		int at = code.indexOf(body);
+		LabelNode start = new LabelNode(), end = new LabelNode();
+		List<Object> slots = new ArrayList<>();
+		for (Object entry : migration.locals()) {
+			slots.add(entry);
+			if (Opcodes.LONG.equals(entry) || Opcodes.DOUBLE.equals(entry)) slots.add(Opcodes.TOP);
+		}
+		List<LocalVariableNode> held = new ArrayList<>();
+		if (method.localVariables != null) {
+			for (LocalVariableNode local : method.localVariables) {
+				if (code.indexOf(local.start) <= at && at < code.indexOf(local.end) && local.index < slots.size()
+						&& holds(slots.get(local.index), local.desc)) {
+					held.add(new LocalVariableNode(local.name, local.desc, local.signature, start, end, local.index));
+				}
+			}
+		}
+		code.set(body, new JumpInsnNode(Opcodes.GOTO, start));
+		code.add(start);
+		code.add(new FrameNode(Opcodes.F_FULL, migration.locals().size(), migration.locals().toArray(),
+				migration.stack().size(), migration.stack().toArray()));
+		code.add(new InsnNode(body.getOpcode()));
+		code.add(end);
+		if (!held.isEmpty()) method.localVariables.addAll(held);
+	}
+
+	/** Whether a frame's type for a slot is one a local of {@code desc} can be in it. */
+	private static boolean holds(Object type, String desc) {
+		return switch (desc.charAt(0)) {
+			case 'Z', 'B', 'C', 'S', 'I' -> Opcodes.INTEGER.equals(type);
+			case 'F' -> Opcodes.FLOAT.equals(type);
+			case 'J' -> Opcodes.LONG.equals(type);
+			case 'D' -> Opcodes.DOUBLE.equals(type);
+			case 'L', '[' -> type instanceof String || Opcodes.NULL.equals(type);
+			default -> false;
+		};
+	}
+
+	/**
+	 * The locals and stack the verifier holds right before {@code at}, in a frame's form: the frame the method declares last
+	 * before it, with the instructions between replayed on it (ASM's {@link AnalyzerAdapter}: types from descriptors and
+	 * constants, nothing merged and no class loaded — a frame stands at every join). Null when a frame does not decode,
+	 * when {@code at} is not reached as declared, or when the state holds an uninitialised value.
+	 */
+	static List<List<Object>> stateBefore(String owner, MethodNode method, AbstractInsnNode at) {
+		AnalyzerAdapter replay = new AnalyzerAdapter(owner, method.access, method.name, method.desc, null);
+		List<Object> locals = initialLocals(owner, method);
+		List<Object> stack = new ArrayList<>();
+		AbstractInsnNode insn = method.instructions.getFirst();
+		for (; insn != null && insn != at; insn = insn.getNext()) {
+			if (!(insn instanceof FrameNode frame)) {
+				insn.accept(replay);
+				continue;
+			}
+			switch (frame.type) {
+				case Opcodes.F_NEW, Opcodes.F_FULL -> {
+					locals = new ArrayList<>(frame.local);
+					stack = new ArrayList<>(frame.stack);
+				}
+				case Opcodes.F_SAME -> stack = new ArrayList<>();
+				case Opcodes.F_SAME1 -> stack = new ArrayList<>(List.of(frame.stack.get(0)));
+				case Opcodes.F_APPEND -> {
+					locals.addAll(frame.local);
+					stack = new ArrayList<>();
+				}
+				case Opcodes.F_CHOP -> {
+					if (frame.local.size() > locals.size()) return null;
+					for (int k = 0; k < frame.local.size(); k++) locals.remove(locals.size() - 1);
+					stack = new ArrayList<>();
+				}
+				default -> {
+					return null;
+				}
+			}
+			replay.visitFrame(Opcodes.F_NEW, locals.size(), labels(locals), stack.size(), labels(stack));
+		}
+		if (insn == null || replay.locals == null || replay.stack == null) return null;
+		List<Object> outLocals = entries(replay.locals, true), outStack = entries(replay.stack, false);
+		for (List<Object> types : List.of(outLocals, outStack)) {
+			for (Object type : types) {
+				if (type instanceof org.objectweb.asm.Label || type instanceof LabelNode || Opcodes.UNINITIALIZED_THIS.equals(type)) return null;
+			}
+		}
+		return List.of(outLocals, outStack);
+	}
+
+	/** A frame list as the visitor API reads it: an uninitialised value by its {@code Label}. */
+	private static Object[] labels(List<Object> types) {
+		Object[] out = types.toArray();
+		for (int i = 0; i < out.length; i++) if (out[i] instanceof LabelNode label) out[i] = label.getLabel();
+		return out;
+	}
+
+	/** {@link AnalyzerAdapter}'s slots (a long or double's second one TOP) as a frame's entries; trailing TOPs dropped from locals. */
+	private static List<Object> entries(List<Object> slots, boolean locals) {
+		int last = slots.size() - 1;
+		if (locals) {
+			while (last >= 0 && Opcodes.TOP.equals(slots.get(last))
+					&& !(last > 0 && (Opcodes.LONG.equals(slots.get(last - 1)) || Opcodes.DOUBLE.equals(slots.get(last - 1))))) last--;
+		}
+		List<Object> out = new ArrayList<>();
+		for (int slot = 0; slot <= last; slot++) {
+			Object entry = slots.get(slot);
+			out.add(entry);
+			if (Opcodes.LONG.equals(entry) || Opcodes.DOUBLE.equals(entry)) slot++;
+		}
+		return out;
 	}
 
 	/**
@@ -601,10 +873,17 @@ public final class VanillaEarlyReturns implements ClassTransformer {
 
 	static String leadText(MethodNode method, Edge edge, Set<LabelNode> entries, int fixed, int length) {
 		AbstractInsnNode end = edge.source();
+		AbstractInsnNode fallsFrom = null;
 		if (edge.kind() == Kind.FALL) {
-			// The block that falls in, not the return: a label other edges reach may sit between the two.
+			fallsFrom = previousReal(edge.source());
+		} else if (edge.kind() == Kind.GOTO) {
 			AbstractInsnNode before = previousReal(edge.source());
-			end = before instanceof JumpInsnNode ? before : before.getNext();
+			if (before != null && !endsFlow(before) && fallsInAlone(edge.source(), before, entries)) fallsFrom = before;
+		}
+		if (fallsFrom != null) {
+			// The block that falls in, not the return (or the goto alone in its block, keyed as that fall): a label other
+			// edges reach may sit between the two.
+			end = fallsFrom instanceof JumpInsnNode ? fallsFrom : fallsFrom.getNext();
 		}
 		AbstractInsnNode boundary = end.getPrevious();
 		while (boundary != null) {
