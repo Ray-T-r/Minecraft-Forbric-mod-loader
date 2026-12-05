@@ -188,6 +188,50 @@ class KernelModLoaderPublishedOrderTest {
 				"the setup phases go to the NeoForge mods in ModList's order, as native NeoForge dispatches them");
 	}
 
+	/**
+	 * Against the real carrier: a {@code @Mod} constructor that asks {@code ModList} for the carrier's own mods by id finds
+	 * both, and NeoForge's own container leads the list the mod-bus fan-out walks.
+	 *
+	 * <p>Native NeoForge builds a container for every mod file it lists, the game's ({@code minecraft}, a
+	 * {@code MinecraftModContainer}) and its own ({@code neoforge}) among them, and hands them all to
+	 * {@code ModList.setLoadedMods} before {@code constructMods} runs the first constructor (javap of FML 11.0.16's
+	 * {@code ModLoader.gatherAndInitializeMods}). The kernel published only the guests before construction and added
+	 * NeoForge's container, and "minecraft" to the index, after every constructor had run, so a constructor reading the game
+	 * version the way REI does ({@code getModContainerById("minecraft").get().getModInfo().getVersion()}) threw, and the
+	 * mod was withdrawn. The test hands the layout the carrier's containers as the lifecycle does, before construction.
+	 */
+	@Test
+	void aConstructorFindsTheCarriersOwnModsInModList() throws Exception {
+		ClassLoader game = game();
+		Object neoForge = KernelModContainerFactory.create(game, CarrierOwnMod.NEOFORGE_ID, KernelBusSupport.makeModBus(game),
+				null, CarrierOwnMod.neoForge(List.of(STAGED.resolve(TestFixtures.NEO_CARRIER_JAR))));
+		Path base = TestFixtures.stagedBase().normalize();
+		TestFixtures.requireFiles(Fixture.STAGED, "the patched game jar, whose manifest describes \"minecraft\"", base);
+		KernelModLoader.publishCarriers(game, neoForge,
+				KernelModContainerFactory.minecraftContainer(game, CarrierOwnMod.minecraft(List.of(base))));
+
+		KernelModLoader.constructMods(game, List.of(carrierAskingJar), Side.DEDICATED_SERVER);
+
+		assertEquals(Set.of(CARRIER_ASKING_ID), KernelModLoader.publishedNeoMods().keySet(),
+				"its constructor asked ModList for \"minecraft\" and \"neoforge\" and found both, so it stays published");
+		Class<?> modListCls = Class.forName("net.neoforged.fml.ModList", false, game);
+		Object modList = modListCls.getMethod("get").invoke(null);
+		List<String> sorted = new ArrayList<>();
+		for (Object container : (List<?>) modListCls.getMethod("getSortedMods").invoke(modList)) {
+			sorted.add((String) container.getClass().getMethod("getModId").invoke(container));
+		}
+		assertEquals(List.of(CarrierOwnMod.NEOFORGE_ID, CARRIER_ASKING_ID), sorted,
+				"NeoForge's own container first, then the mods; \"minecraft\" is in the index only, as its container has no bus");
+		Object minecraft = ((java.util.Optional<?>) modListCls.getMethod("getModContainerById", String.class)
+				.invoke(modList, "minecraft")).orElseThrow();
+		Object info = minecraft.getClass().getMethod("getModInfo").invoke(minecraft);
+		assertEquals(CarrierOwnMod.minecraft(List.of(base)).getVersion(),
+				info.getClass().getMethod("getVersion").invoke(info).toString(),
+				"the game version as REI reads it: the game jar's own manifest, as genuine NeoForge describes the container");
+	}
+
+	private static final String CARRIER_ASKING_ID = "carriertest_asks";
+
 	// One game loader for the class. KernelModContainerFactory memoises its game-side method once per process —
 	// a boot has exactly one game loader — so a second loader would be handed the first one's method.
 	@TempDir
@@ -195,15 +239,56 @@ class KernelModLoaderPublishedOrderTest {
 	private static URLClassLoader gameLoader;
 	private static Path modsJar;
 	private static Path depsJar;
+	private static Path carrierAskingJar;
 
 	private static ClassLoader game() throws Exception {
 		if (gameLoader == null) {
 			modsJar = eightModJar(shared.resolve("mods/eight.jar"));
 			depsJar = libraryJar(shared.resolve("mods/deps.jar"));
-			gameLoader = gameLoader(modsJar, depsJar);
+			carrierAskingJar = carrierAskingJar(shared.resolve("mods/carrier-asking.jar"));
+			gameLoader = gameLoader(modsJar, depsJar, carrierAskingJar);
 			PassiveSeeder.seedNeoForgeModList(gameLoader);
 		}
 		return gameLoader;
+	}
+
+	/**
+	 * One mod, {@value #CARRIER_ASKING_ID}, whose {@code @Mod} constructor runs
+	 * {@code ModList.get().getModContainerById("minecraft").orElseThrow()} and the same for {@code "neoforge"}.
+	 */
+	private static Path carrierAskingJar(Path jar) throws IOException {
+		Files.createDirectories(jar.getParent());
+		String toml = "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n"
+				+ "[[mods]]\nmodId=\"" + CARRIER_ASKING_ID + "\"\nversion=\"1.0\"\n";
+		String name = "carriertest/AsksMod";
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+		AnnotationVisitor mod = cw.visitAnnotation("Lnet/neoforged/fml/common/Mod;", true);
+		mod.visit("value", CARRIER_ASKING_ID);
+		mod.visitEnd();
+		MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		init.visitCode();
+		init.visitVarInsn(Opcodes.ALOAD, 0);
+		init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		for (String carrier : new String[] {"minecraft", "neoforge"}) {
+			init.visitMethodInsn(Opcodes.INVOKESTATIC, "net/neoforged/fml/ModList", "get", "()Lnet/neoforged/fml/ModList;", false);
+			init.visitLdcInsn(carrier);
+			init.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "net/neoforged/fml/ModList", "getModContainerById",
+					"(Ljava/lang/String;)Ljava/util/Optional;", false);
+			init.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Optional", "orElseThrow", "()Ljava/lang/Object;", false);
+			init.visitInsn(Opcodes.POP);
+		}
+		init.visitInsn(Opcodes.RETURN);
+		init.visitMaxs(0, 0);
+		init.visitEnd();
+		cw.visitEnd();
+		try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(jar))) {
+			KernelModLoaderDeclaredTest.put(zip, "META-INF/neoforge.mods.toml", toml);
+			zip.putNextEntry(new ZipEntry(name + ".class"));
+			zip.write(cw.toByteArray());
+			zip.closeEntry();
+		}
+		return jar;
 	}
 
 	@AfterAll

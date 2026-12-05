@@ -895,6 +895,9 @@ public final class KernelBoot {
 		// Each family's ModList.isLoaded can only see its own family's mods, and that answer is a compatibility
 		// branch far more often than a display string — a wrong "no" disables an integration in silence.
 		chain.register(TransformPhase.COREMOD, new ForeignModPresenceInjector());
+		// NeoForge's "Mod List" crash-report section lists ModList.modFiles, which the kernel leaves empty: every crash report
+		// named no mod. It now lists the kernel's catalogue of every running mod when NeoForge's own list names none.
+		chain.register(TransformPhase.COREMOD, new net.forbric.kernel.transform.ModListCrashReportInjector());
 		// The same wall one step further: a library that finds its users by reading [modproperties] out of its own
 		// family's ModList never meets a Fabric mod, which is in no such list. In a class that does both, ModList
 		// also answers with the Fabric mods that declare something (CrossEcosystemDeclarations); nowhere else.
@@ -1064,6 +1067,7 @@ public final class KernelBoot {
 		// shutdown-hook idiom, a separate file, and it costs nothing on a boot that does not crash.
 		CrashAttribution.setRunDir(gameDir);
 		KernelLifecycle.setRuntimeJars(runtimeJars);
+		KernelLifecycle.setGameJars(gameJars);
 		KernelFabricEcosystem.bindGameLoader(loader);
 
 		// The FML loader IDENTITY must exist before Mixin starts, not with the rest of the seeding below.

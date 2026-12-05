@@ -77,11 +77,24 @@ public final class KernelContainers {
 	 * by-id index ONLY, and never into the list the mod-bus fan-out walks.
 	 *
 	 * <p>Its info describes the game as NeoForge's own does ({@code CarrierOwnMod.minecraft}): "Minecraft", the
-	 * running game's version, Mojang's license.
+	 * game's version, Mojang's license. A mod reading the game version as
+	 * {@code getModContainerById("minecraft").get().getModInfo().getVersion()} reads {@code 26.2}, not {@code 0.0}.
 	 */
 	public static Object minecraftContainer() {
-		return new MinecraftModContainer(KernelModInfo.of(CarrierOwnMod.MINECRAFT_ID, null,
-				CarrierOwnMod.minecraft(CarrierOwnMod.gameVersion())));
+		return minecraftContainer(null);
+	}
+
+	/**
+	 * {@link #minecraftContainer()} described by {@code declared}, the entry {@code CarrierOwnMod.minecraft(gameJars)}
+	 * built at the version the game jar's own manifest declares.
+	 *
+	 * @param declared a {@code net.forbric.api.DiscoveredMod}, or null to take the version the kernel's Fabric loader
+	 *                 registered for the game
+	 */
+	public static Object minecraftContainer(Object declared) {
+		DiscoveredMod mod = declared instanceof DiscoveredMod given ? given
+				: CarrierOwnMod.minecraft(CarrierOwnMod.gameVersion());
+		return new MinecraftModContainer(KernelModInfo.of(CarrierOwnMod.MINECRAFT_ID, null, mod));
 	}
 
 	/**

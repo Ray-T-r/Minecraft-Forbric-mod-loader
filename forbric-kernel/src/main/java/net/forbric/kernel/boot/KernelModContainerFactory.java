@@ -115,14 +115,18 @@ public final class KernelModContainerFactory {
 	 * {@code getModContainerById("minecraft").orElseThrow()}, so with none published a mod registering an
 	 * extension point outside a kernel-wrapped window got NeoForge's own "Where is minecraft???!" instead of a
 	 * container.
+	 *
+	 * @param declared the {@code [[mods]]} entry the game jar's own manifest declares for {@code minecraft}
+	 *                 ({@link CarrierOwnMod#minecraft}), or null, which describes it from its id alone (version
+	 *                 {@code 0.0})
 	 */
-	static Object minecraftContainer(ClassLoader cl) throws Exception {
+	static Object minecraftContainer(ClassLoader cl, DiscoveredMod declared) throws Exception {
 		Method m = minecraftMethod;
 		if (m == null) {
-			m = gameSide(cl).getMethod("minecraftContainer");
+			m = gameSide(cl).getMethod("minecraftContainer", Object.class);
 			minecraftMethod = m;
 		}
-		return invoke(m);
+		return invoke(m, declared);
 	}
 
 	private static Class<?> gameSide(ClassLoader cl) throws ClassNotFoundException {

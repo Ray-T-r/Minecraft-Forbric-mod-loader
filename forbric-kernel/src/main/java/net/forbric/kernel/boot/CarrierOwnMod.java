@@ -78,6 +78,17 @@ public final class CarrierOwnMod {
 				.withConfigElements(entry).withFileConfigElements(file);
 	}
 
+	/**
+	 * {@link #minecraft(String)} at the version the first of {@code gameJars} whose {@code neoforge.mods.toml} declares
+	 * {@code minecraft} gives it: NeoForge's patched game jar does ({@code modLoader="minecraft"}, the game's version).
+	 * Read from the jar, the version is known before the kernel's Fabric loader has registered its built-in
+	 * {@code minecraft}, which is when NeoForge's own containers are put in ModList. Null when no jar declares it.
+	 */
+	public static DiscoveredMod minecraft(List<Path> gameJars) {
+		DiscoveredMod declared = declared(gameJars, MINECRAFT_ID, Ecosystem.NEOFORGE, NEOFORGE_MANIFEST);
+		return declared == null ? null : minecraft(declared.getVersion());
+	}
+
 	/** The running game's version, as the kernel's Fabric loader registered its built-in {@code minecraft}; or null. */
 	public static String gameVersion() {
 		KernelFabricLoader fabric = KernelFabricLoader.getInstanceOrNull();

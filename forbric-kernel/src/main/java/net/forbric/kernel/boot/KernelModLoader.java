@@ -819,12 +819,12 @@ public final class KernelModLoader {
 	 * listeners — which is why the universal jars (FallingTree, collective) never showed it — but a library mod
 	 * typically resolves its OWN container to get its event bus, and got an exception instead.
 	 *
-	 * <p>Only {@code mods}/{@code sortedContainers}/{@code indexedMods} (via {@code setLoadedMods}) and
-	 * {@code sortedList} (via {@link #fillModInfos}) are written. {@code modFiles} stays empty, so the resource-pack
-	 * path ({@code ResourcePackLoader.findResourcePacks} → {@code getModFiles}) is unchanged.
+	 * <p>The guests are handed to the layout ({@link #layOutModList}), which writes them after the carrier's own containers.
+	 * Only {@code mods}/{@code sortedContainers}/{@code indexedMods} (via {@code setLoadedMods}), {@code sortedList} (via
+	 * {@link #fillModInfos}) and {@code fileById} are written. {@code modFiles} stays empty, so the resource-pack path
+	 * ({@code ResourcePackLoader.findResourcePacks} → {@code getModFiles}) is unchanged.
 	 */
 	private static void publishNeoModList(ClassLoader cl, Map<String, NeoIdentity> neo, boolean allowEmpty) {
-		if (neo.isEmpty() && !allowEmpty) return;
 		if ("off".equalsIgnoreCase(System.getProperty("forbric.publishModList", "on"))) {
 			ForbricLog.warn("[Forbric/ModLoader] ModList publishing DISABLED — mods that resolve their own "
 					+ "container will fail (-Dforbric.publishModList=off)");
@@ -832,28 +832,189 @@ public final class KernelModLoader {
 		}
 
 		try {
-			Class<?> modListCls = Class.forName(ForeignType.MOD_LIST.binary(Ecosystem.NEOFORGE), false, cl);
-			Object modList = modListCls.getMethod("get").invoke(null);
-			if (modList == null) return;
-
 			List<Object> containers = new ArrayList<>();
 			for (NeoIdentity identity : neo.values()) {
-				containers.add(identity.container());
+				if (identity.container() != null) containers.add(identity.container());
 			}
-			Method setLoadedMods = modListCls.getDeclaredMethod("setLoadedMods", List.class);
-			setLoadedMods.setAccessible(true);
-			setLoadedMods.invoke(modList, containers);
-			publishModInfos(cl, modListCls, modList, containers);
-			ForbricLog.info("[Forbric/ModLoader] published %d NeoForge mod(s) into ModList %s — mods that resolve "
-					+ "their own container (event bus, config) now find themselves", containers.size(), neo.keySet());
-			// Natively gatherAndInitializeMods fills the list and THEN hands it to ModLoader, before constructMods.
-			bindModLoaderModList(cl);
+			if (!holdGuests(cl, containers)) return;
+			layOutModList(cl);
+			// The line gate-m7-neo reads. Not for an empty first publish, which changes nothing: the carrier's own
+			// containers are already there (publishCarriers), and the empty list of mods is what the layout started with.
+			if (!neo.isEmpty() || allowEmpty) {
+				ForbricLog.info("[Forbric/ModLoader] published %d NeoForge mod(s) into ModList %s — mods that resolve "
+						+ "their own container (event bus, config) now find themselves", containers.size(), neo.keySet());
+			}
 		} catch (ClassNotFoundException absent) {
 			// NeoForge ModList not present — nothing to publish
 			Caught.expected(absent);
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/ModLoader] could not publish NeoForge ModList "
 					+ "(mods that look themselves up will fail)");
+		}
+	}
+
+	// --- the ModList layout ---------------------------------------------------------------------------------------
+
+	/**
+	 * What the kernel has put in NeoForge's {@code ModList}: the carrier's own containers and the guests, for one
+	 * {@code ModList} instance.
+	 *
+	 * <p>Native NeoForge builds a container for every mod file {@code LoadingModList} holds, the game's own
+	 * ({@code minecraft}, a {@code MinecraftModContainer}) and NeoForge's ({@code neoforge}) among them, and hands them all to
+	 * {@code ModList.setLoadedMods} BEFORE {@code constructMods} runs the first constructor (javap of FML 11.0.16's
+	 * {@code ModLoader.gatherAndInitializeMods}: {@code setLoadedMods} at bci 271, {@code constructMods} at 282). The kernel
+	 * had two writers that disagreed: the publish before construction put in the guests alone, and the lifecycle added
+	 * NeoForge's container, and {@code "minecraft"} to the index, only after every constructor had run. So a constructor
+	 * asking {@code ModList} for either carrier mod by id got an empty {@code Optional}: REI reads the game version as
+	 * {@code getModContainerById("minecraft").get().getModInfo().getVersion()} from its {@code @Mod} constructor, threw
+	 * {@code NoSuchElementException}, was withdrawn, and stopped the boot. Every write now goes through
+	 * {@link #layOutModList}, so every write lays out the same list.
+	 *
+	 * <p>Keyed by the {@code ModList} instance so a list seeded afresh (a test's own game loader) starts empty rather than
+	 * with another list's containers.
+	 */
+	private record Layout(Object modList, Object neoForge, Object minecraft, List<Object> guests) {
+		static Layout empty(Object modList) {
+			return new Layout(modList, null, null, List.of());
+		}
+	}
+
+	private static final Object LAYOUT_LOCK = new Object();
+	private static Layout layout;
+
+	/** The layout of {@code modList}, empty when the one held is another list's. Under {@link #LAYOUT_LOCK}. */
+	private static Layout layoutOf(Object modList) {
+		return layout != null && layout.modList() == modList ? layout : Layout.empty(modList);
+	}
+
+	/**
+	 * Hands the layout the carrier's own containers and writes {@code ModList} with them at once: before {@code NeoForgeMod}
+	 * and before any mod is constructed, where native NeoForge has them. Called by the lifecycle as soon as NeoForge's
+	 * container is built.
+	 *
+	 * @param neoForge  NeoForge's own container, the one {@code NeoForgeMod} is constructed with
+	 * @param minecraft the game's container, or null for the layout to build one that knows nothing of the game's manifest
+	 */
+	static void publishCarriers(ClassLoader cl, Object neoForge, Object minecraft) {
+		try {
+			Object modList = neoModList(cl);
+			if (modList == null) return;
+			synchronized (LAYOUT_LOCK) {
+				Layout now = layoutOf(modList);
+				layout = new Layout(modList, neoForge, minecraft != null ? minecraft : now.minecraft(), now.guests());
+			}
+			int containers = layOutModList(cl);
+			ForbricLog.info("[Forbric/ModLoader] ModList holds NeoForge's own container (%d container(s)) and \"minecraft\" "
+					+ "in its index before any mod is constructed — a constructor asking ModList for either finds it, as on "
+					+ "NeoForge", containers);
+		} catch (ClassNotFoundException absent) {
+			// No NeoForge ModList on this carrier: nothing to lay out.
+			Caught.expected(absent);
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/ModLoader] could not put the carrier's own containers into ModList — a mod constructor "
+					+ "asking ModList for \"minecraft\" or \"neoforge\" finds nothing");
+		}
+	}
+
+	/** Records the guest containers, in ModList order, for the live list; false when there is no list to hold them. */
+	private static boolean holdGuests(ClassLoader cl, List<Object> guests) throws Exception {
+		Object modList = neoModList(cl);
+		if (modList == null) return false;
+		synchronized (LAYOUT_LOCK) {
+			Layout now = layoutOf(modList);
+			layout = new Layout(modList, now.neoForge(), now.minecraft(), java.util.Collections.unmodifiableList(
+					new ArrayList<>(guests)));
+		}
+		return true;
+	}
+
+	/** {@code ModList.get()}, or null before it is seeded; throws ClassNotFoundException on a carrier without it. */
+	private static Object neoModList(ClassLoader cl) throws Exception {
+		Class<?> modListCls = Class.forName(ForeignType.MOD_LIST.binary(Ecosystem.NEOFORGE), false, cl);
+		return modListCls.getMethod("get").invoke(null);
+	}
+
+	/**
+	 * Writes the layout into {@code ModList}, the one writer of it after seeding, and returns how many containers the mod-bus
+	 * fan-out walks (0, writing nothing, before the list is seeded).
+	 *
+	 * <ul>
+	 *   <li>{@code mods} and {@code sortedContainers}: NeoForge's own container, then the guests in the order they were handed
+	 *       over (dependency order). {@code ModLoader.postEvent} fans every mod-bus event out over this list and the Mods
+	 *       screen lists it.</li>
+	 *   <li>{@code indexedMods}: those, and {@code "minecraft"}. Its container's {@code getEventBus()} is null by design,
+	 *       which native {@code acceptEvent} skips but the kernel's own fan-out over the list does not, so it is in the index
+	 *       and nowhere else; {@code getModContainerById}/{@code isLoaded} answer for it, and so does NeoForge's
+	 *       {@code ModLoadingContext.getActiveContainer()} fallback, which otherwise throws "Where is minecraft???!".</li>
+	 *   <li>{@code sortedList} ({@code getMods()}) and {@code fileById}: every one of them, {@code "minecraft"} included, as
+	 *       native NeoForge lists every mod it loaded.</li>
+	 * </ul>
+	 * Then {@code ModLoader.modList} is pointed at the list ({@link #bindModLoaderModList}).
+	 */
+	static int layOutModList(ClassLoader cl) throws Exception {
+		Class<?> modListCls = Class.forName(ForeignType.MOD_LIST.binary(Ecosystem.NEOFORGE), false, cl);
+		Object modList = modListCls.getMethod("get").invoke(null);
+		if (modList == null) return 0;
+		Layout now;
+		synchronized (LAYOUT_LOCK) {
+			now = layoutOf(modList);
+			if (now.minecraft() == null) {
+				now = new Layout(modList, now.neoForge(), minecraftContainerOrNull(cl), now.guests());
+			}
+			layout = now;
+		}
+
+		Class<?> containerCls = Class.forName(ForeignType.MOD_CONTAINER.binary(Ecosystem.NEOFORGE), false, cl);
+		Method getModId = containerCls.getMethod("getModId");
+		// One container per id, the carrier's own first: setLoadedMods indexes by id and throws on a second.
+		List<Object> containers = new ArrayList<>();
+		Set<String> ids = new LinkedHashSet<>();
+		if (now.neoForge() != null && ids.add((String) getModId.invoke(now.neoForge()))) containers.add(now.neoForge());
+		for (Object guest : now.guests()) {
+			if (ids.add((String) getModId.invoke(guest))) containers.add(guest);
+		}
+		Object minecraft = now.minecraft() != null && !ids.contains(MINECRAFT_ID) ? now.minecraft() : null;
+
+		Method setLoadedMods = modListCls.getDeclaredMethod("setLoadedMods", List.class);
+		setLoadedMods.setAccessible(true);
+		setLoadedMods.invoke(modList, List.copyOf(containers));
+		// setLoadedMods orders its fan-out list by each container's place in getMods(), which still holds the previous
+		// layout's mods here; the order is this layout's.
+		Field sorted = modListCls.getDeclaredField("sortedContainers");
+		sorted.setAccessible(true);
+		sorted.set(modList, List.copyOf(containers));
+		if (minecraft != null) {
+			Field indexedField = modListCls.getDeclaredField("indexedMods");
+			indexedField.setAccessible(true);
+			Map<Object, Object> indexed = new java.util.HashMap<>((Map<?, ?>) indexedField.get(modList));
+			indexed.put(MINECRAFT_ID, minecraft);
+			indexedField.set(modList, indexed);
+		}
+
+		List<Object> described = new ArrayList<>();
+		if (minecraft != null) described.add(minecraft);
+		described.addAll(containers);
+		publishModInfos(cl, modListCls, modList, described);
+		// Natively gatherAndInitializeMods fills the list and THEN hands it to ModLoader, before constructMods.
+		bindModLoaderModList(cl);
+		return containers.size();
+	}
+
+	private static final String MINECRAFT_ID = "minecraft";
+
+	/**
+	 * A plain {@code "minecraft"} container for a layout the lifecycle gave none (a boot never does: it hands one over with
+	 * NeoForge's), or null if it cannot be built. Null rather than a throw: failing to index it costs one fallback lookup,
+	 * while aborting the layout would cost every mod its container.
+	 */
+	private static Object minecraftContainerOrNull(ClassLoader cl) {
+		try {
+			return KernelModContainerFactory.minecraftContainer(cl, null);
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/ModLoader] could not build the 'minecraft' container — ModList does not answer for it, "
+					+ "and a mod outside a kernel window asking for the active container gets NeoForge's \"Where is "
+					+ "minecraft???!\"");
+			return null;
 		}
 	}
 
