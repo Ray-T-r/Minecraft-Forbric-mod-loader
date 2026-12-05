@@ -32,6 +32,7 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
 import net.forbric.api.Ecosystem;
+import net.forbric.kernel.discovery.EarlyServiceJars;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
 import net.forbric.kernel.discovery.LoaderHalfJudge;
 import net.forbric.kernel.discovery.LoaderKind;
@@ -166,6 +167,18 @@ public final class MultiLoaderArbiter {
 						jar.getFileName(), unreadable, readable);
 				declared = readable;
 			}
+		}
+		if (declared.size() > 1 && declared.contains(Ecosystem.NEOFORGE) && EarlyServiceJars.located(jar)) {
+			// The same flaw from the other side: genuine FML loads an early-service jar of mods/ by its manifest alone and
+			// lists no mod of its neoforge.mods.toml, so the NeoForge half has no mod to load. Chosen by preference, the
+			// Fabric half was suppressed as well and the mod loaded nowhere, without a word — where native Fabric loads
+			// the same file. Choose among the halves that can load a mod from it. Requires the walk to have run first:
+			// arbitration locates mods/ before it asks for any claim.
+			List<Ecosystem> others = declared.stream().filter(family -> family != Ecosystem.NEOFORGE).toList();
+			ForbricLog.info("[Forbric/MultiLoader] %s lists NeoForge early service(s) %s, so NeoForge loads it as a service "
+					+ "jar with no mod — choosing among %s", jar.getFileName(),
+					EarlyServiceJars.simpleNames(EarlyServiceJars.services(jar)), others);
+			declared = others;
 		}
 		Ecosystem owner = null;
 		if (declared.size() == 1) {

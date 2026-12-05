@@ -34,7 +34,9 @@ import java.util.zip.ZipEntry;
 import net.fabricmc.api.EnvType;
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
+import net.forbric.kernel.discovery.EarlyServiceJars;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
+import net.forbric.kernel.discovery.LoaderPluginJudge;
 import net.forbric.kernel.fabric.FabricModMetadataParser;
 import net.forbric.kernel.fabric.KernelModMetadata;
 import net.forbric.kernel.util.Caught;
@@ -224,6 +226,9 @@ public final class DuplicateModArbiter {
 	 * {@code minecraftVersion} ({@code null}: not judged). See {@link net.forbric.kernel.fabric.NestedFabricRequirements}.
 	 */
 	public static synchronized Decision arbitrate(Path modsDir, EnvType envType, String minecraftVersion) {
+		// Before any jar of mods/ is read as a mod, as genuine FML locates its early-service jars before its mod
+		// discovery: such a jar declares no mod, whichever pass asks (EarlyServiceJars).
+		EarlyServiceJars.locate(modsDir);
 		if ("off".equalsIgnoreCase(System.getProperty(SWITCH, "on"))) {
 			wholeInstancePlan = null;
 			cached = null; cachedDir = null; cachedSide = null;
@@ -372,7 +377,8 @@ public final class DuplicateModArbiter {
 		Map<Path, Set<Path>> builds = new LinkedHashMap<>();
 		for (var node : inventory.nodes().values()) {
 			if (result.selected().contains(node.path()) || node.excluded() || node.claim() == null || node.claim().modIds().isEmpty()) continue;
-			boolean reachable = node.root() || inventory.edges().stream().anyMatch(e -> e.child().equals(node.path()) && result.selected().contains(e.parent()));
+			boolean reachable = inventory.installed(node.path())
+					|| inventory.edges().stream().anyMatch(e -> e.child().equals(node.path()) && result.selected().contains(e.parent()));
 			boolean otherBuild = node.claim().modIds().stream().allMatch(id -> {
 				Set<Ecosystem> families = winners.get(JointCandidateSelector.key(id));
 				return families != null && !families.contains(node.claim().ecosystem());
@@ -1386,11 +1392,20 @@ public final class DuplicateModArbiter {
 		for (Path jar : jars) {
 			if (disabled.contains(jar.toAbsolutePath())) continue;
 			Claim claim = claimOf(discoverer, jar, envType, universalAliases);
+			// An early-service jar NeoForge owns declares no mod (FML never reads its toml), yet it is the file the player
+			// installed and the mod it carries is in its JarJar, with or without JarJar metadata (a service that locates
+			// it adds it on NeoForge). An empty identity keeps it a root: its own classes and services stay, its nested
+			// jars are inventoried, and the id its launcher toml repeats is claimed only by the mod that has it.
+			if (claim == null && EarlyServiceJars.located(jar) && MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE)) {
+				claim = new Claim(jar, Ecosystem.NEOFORGE, List.of(), Map.of());
+			}
 			// Language/runtime bundles (notably kotlinforforge's -all jar) have JarJar metadata but no
 			// mod manifest. Keep their physical root in the plan so their declared children are discovered.
 			// An empty identity claims no mod id and cannot compete with a real mod or invent its presence.
 			// Unowned, not merely without an owner: a refused jar's nested jars are not a library bundle's.
-			if (claim == null && MultiLoaderArbiter.claimOf(jar).unowned()) {
+			// But not a NeoForge loader plug-in shaped like one: its JarJar mod is built against the plug-in, which Forbric
+			// does not run, so neither loads, and the refusal is reported (LoaderPluginJudge).
+			if (claim == null && MultiLoaderArbiter.claimOf(jar).unowned() && !LoaderPluginJudge.refuse(jar)) {
 				try (JarFile zip = new JarFile(jar.toFile())) {
 					if (zip.getEntry("META-INF/jarjar/metadata.json") != null) {
 						claim = new Claim(jar, Ecosystem.NEOFORGE, List.of(), Map.of());

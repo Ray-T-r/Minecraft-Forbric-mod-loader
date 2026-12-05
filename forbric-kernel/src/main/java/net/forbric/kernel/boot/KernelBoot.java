@@ -140,6 +140,7 @@ public final class KernelBoot {
 		net.forbric.kernel.util.ForbricSwitches.announce();
 		net.forbric.api.CompatibilityFindings.reset();
 		net.forbric.kernel.discovery.MetadataFailures.reset();
+		net.forbric.kernel.discovery.EarlyServiceJars.reset();
 		net.forbric.kernel.ui.CompatibilityDecision.reset();
 		net.forbric.kernel.mixin.MixinCompatibility.reset();
 		List<URL> owned = new ArrayList<>();
@@ -1159,6 +1160,10 @@ public final class KernelBoot {
 		// half of an overlap. Before writeEvidence, so its findings are in the first report.
 		net.forbric.kernel.mixin.MixinOverlapLint.reportRegistered();
 		AbiLinkAudit.report();
+		// The NeoForge jars of mods/ listing a startup service the kernel does not run (FML's file locators, class
+		// processors): a WARN each and DEGRADED on their mods, after the catalogue is published so the marks land.
+		NeoStartupServiceAudit.report(topLevelForgeFamilyJars,
+				jar -> MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE));
 		// Evidence, not the end of loading: no mod has initialised yet, so this boundary may name what already
 		// failed but must not be the one that says every mod finished loading.
 		KernelLoadReport.writeEvidence();
@@ -1746,7 +1751,12 @@ public final class KernelBoot {
 				}
 			}
 		}
-		if (forgeFamily) jars.add(jar);
+		// An early-service jar of mods/ declares no mod (EarlyServiceJars), but it is a NeoForge jar of mods/ all the same:
+		// its classes go on the game as genuine FML's do, and the GraphicsBootstrapper it lists runs from this list.
+		if (forgeFamily || net.forbric.kernel.discovery.EarlyServiceJars.located(jar)
+				&& MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE)) {
+			jars.add(jar);
+		}
 	}
 
 	/**

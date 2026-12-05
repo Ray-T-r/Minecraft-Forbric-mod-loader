@@ -45,7 +45,8 @@ final class ReachableCandidateSelector {
 			for (String raw : node.claim().modIds()) {
 				String id = JointCandidateSelector.key(raw);
 				identities.computeIfAbsent(id, ignored -> new ArrayList<>()).add(node.path());
-				if (node.root()) rootIds.add(id);
+				// A mod an early-service wrapper carries is the player's own, and contends as a jar of mods/ does.
+				if (graph.installed(node.path())) rootIds.add(id);
 			}
 		}
 		for (var edge : graph.edges()) {
@@ -254,9 +255,18 @@ final class ReachableCandidateSelector {
 		for (var node : graph.nodes().values()) {
 			if (node.excluded()) { clause(solver, -variable(node.path())); continue; }
 			if (node.root() && node.claim() != null && node.claim().modIds().isEmpty()) {
-				// An installed runtime bundle has no identity group to require its root; its declared
-				// libraries are nevertheless requested by the user just like a mod's bundled libraries.
-				clause(solver, variable(node.path()));
+				List<Path> wrapped = graph.wrapped(node.path());
+				if (wrapped.isEmpty()) {
+					// An installed runtime bundle has no identity group to require its root; its declared
+					// libraries are nevertheless requested by the user just like a mod's bundled libraries.
+					clause(solver, variable(node.path()));
+				} else {
+					// An early-service wrapper is the file of the mod it carries: it loads when that mod does, and when
+					// another build of the mod wins, its classes and services stay out with it, as a losing jar's do.
+					List<Integer> carried = new ArrayList<>(List.of(-variable(node.path())));
+					for (Path child : wrapped) carried.add(variable(child));
+					clause(solver, carried);
+				}
 			}
 			if (!node.root()) {
 				List<Integer> reachable = new ArrayList<>(List.of(-variable(node.path())));
@@ -313,7 +323,7 @@ final class ReachableCandidateSelector {
 
 	private Comparator<Path> candidateOrder(boolean root, String id) {
 		return (a, b) -> {
-			if (root && graph.nodes().get(a).root() != graph.nodes().get(b).root()) return graph.nodes().get(a).root() ? -1 : 1;
+			if (root && graph.installed(a) != graph.installed(b)) return graph.installed(a) ? -1 : 1;
 			if (artifacts.containsKey(id)) {
 				String av = artifacts.get(id).get(a).iterator().next(), bv = artifacts.get(id).get(b).iterator().next();
 				int version = VersionPredicate.compare(bv, av); if (version != 0) return version;
@@ -388,18 +398,22 @@ final class ReachableCandidateSelector {
 	/** An explicit non-solution: retain chosen roots and only reachable descendants, never every losing jar. */
 	private Set<Path> fallback() {
 		Set<Path> selected = new LinkedHashSet<>();
+		// An identity-less root loads; an early-service wrapper only with the mod it carries, as the model has it.
 		for (var node : graph.nodes().values()) if (node.root() && !node.excluded()
-				&& node.claim() != null && node.claim().modIds().isEmpty()) selected.add(node.path());
+				&& node.claim() != null && node.claim().modIds().isEmpty() && graph.wrapped(node.path()).isEmpty()) selected.add(node.path());
 		for (String id : rootIds) {
 			List<Path> candidates = new ArrayList<>(identities.get(id)); candidates.sort(candidateOrder(true, id));
-			Path choice = candidates.stream().filter(p -> graph.nodes().get(p).root())
+			Path choice = candidates.stream().filter(graph::installed)
 					.filter(p -> !overrides.containsKey(id) || family(p) == overrides.get(id)).findFirst().orElse(candidates.getFirst());
-			selected.add(choice);
+			addWithParent(choice, selected, new HashSet<>());
 		}
 		for (var pin : overrides.entrySet()) {
 			Path forced = identities.getOrDefault(pin.getKey(), List.of()).stream().filter(p -> family(p) == pin.getValue()).findFirst().orElse(null);
 			if (forced != null) addWithParent(forced, selected, new HashSet<>());
 		}
+		// A carried mod chosen above brought a wrapper with it only when that wrapper was its first parent.
+		for (var node : graph.nodes().values()) if (node.root() && !node.excluded()
+				&& graph.wrapped(node.path()).stream().anyMatch(selected::contains)) selected.add(node.path());
 		for (int round = 0; round < graph.nodes().size(); round++) {
 			boolean changed = false;
 			for (var edge : graph.edges()) {

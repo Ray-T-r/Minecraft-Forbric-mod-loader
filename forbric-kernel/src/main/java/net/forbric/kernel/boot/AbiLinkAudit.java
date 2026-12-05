@@ -539,7 +539,7 @@ public final class AbiLinkAudit {
 		ForbricLog.warn("[Forbric/AbiAudit] %s was compiled against a different %s than this instance carries — a call into "
 				+ "%s, which it names and this instance lacks, failed", f.jar(), family, missing.replace('/', '.'));
 		String detail = "compiled against a different " + family + " — " + missing.replace('/', '.') + " is not in this instance";
-		ModCatalog.markByJar(f.jar(), ModCatalog.Status.DEGRADED, detail);
+		KernelModCatalog.markByJar(f.jar(), ModCatalog.Status.DEGRADED, detail);
 		List<String> evidence = new ArrayList<>(evidence(f));
 		evidence.add("observed: a call into " + missing.replace('/', '.') + " failed");
 		record(f, CompatibilityFinding.Confidence.CONFIRMED, detail, evidence);
@@ -565,10 +565,16 @@ public final class AbiLinkAudit {
 		return out;
 	}
 
-	/** The finding, once per row from the jar; under the jar's name when no row comes from it. */
+	/**
+	 * The finding, once per row from the jar (for an early-service jar, the rows of the mods it carries,
+	 * {@link KernelModCatalog#rowJarsOf(String)}); under the jar's name when no row comes from it.
+	 */
 	private static void record(Finding f, CompatibilityFinding.Confidence confidence, String detail, List<String> evidence) {
 		List<String> owners = new ArrayList<>();
-		for (ModCatalog.Entry e : ModCatalog.everything()) if (e.jar().equals(f.jar())) owners.add(e.modId());
+		List<String> rowJars = KernelModCatalog.rowJarsOf(f.jar());
+		for (ModCatalog.Entry e : ModCatalog.everything()) {
+			if (rowJars.contains(e.jar()) && !owners.contains(e.modId())) owners.add(e.modId());
+		}
 		if (owners.isEmpty()) owners.add(f.jar());
 		for (String modId : owners) {
 			CompatibilityFindings.record(new CompatibilityFinding(FINDING + f.jar(), modId, "Compile target", "AbiLinkAudit",

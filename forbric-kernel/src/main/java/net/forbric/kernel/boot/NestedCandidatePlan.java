@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.util.*;
 import net.forbric.api.CompatibilityFinding;
 import net.forbric.api.CompatibilityFindings;
+import net.forbric.kernel.discovery.EarlyServiceJars;
 import net.forbric.kernel.util.Caught;
 
 /** One selection, consumed by both actual discoveries; verification never chooses another winner. */
@@ -27,23 +28,53 @@ public final class NestedCandidatePlan {
 	 * {@code FabricUniqueIds}.
 	 */
 	public net.forbric.kernel.fabric.NestedFabricRequirements.Resolution<Path> oneModPerId() { return oneModPerId; }
-	/** Uses selected parent edges, never the digest directory's name, as display provenance. */
+	/**
+	 * Uses selected parent edges, never the digest directory's name, as display provenance.
+	 *
+	 * <p>A mod whose only carrier is an early-service jar of {@code mods/} ({@link EarlyServiceJars}) is the player's own:
+	 * that jar declares no mod of its own, so the mod it carries is what the player installed, as genuine FML lists it.
+	 */
 	Optional<String> bundledBy(Path file) {
 		Path path = file.toAbsolutePath().normalize();
 		var node = inventory.nodes().get(path);
 		if (node == null || !selected().contains(path)) return Optional.empty();
 		if (node.root()) return Optional.of("");
 		Set<String> owners = new LinkedHashSet<>(); Set<Path> visited = new HashSet<>();
+		boolean wrapped = false;
 		Deque<Path> pending = new ArrayDeque<>(); pending.add(path);
 		while (!pending.isEmpty()) {
 			Path child = pending.removeFirst(); if (!visited.add(child)) continue;
 			for (var edge : inventory.edges()) if (edge.child().equals(child) && selected().contains(edge.parent())) {
 				var parent = inventory.nodes().get(edge.parent());
 				if (parent.claim() != null && !parent.claim().modIds().isEmpty()) owners.addAll(parent.claim().modIds());
+				else if (parent.root() && EarlyServiceJars.located(parent.path())) wrapped = true;
 				else pending.add(edge.parent());
 			}
 		}
-		return Optional.of(owners.size() == 1 ? owners.iterator().next() : KernelModCatalog.UNKNOWN_PARENT);
+		if (owners.isEmpty() && wrapped) return Optional.of("");
+		return Optional.of(owners.size() == 1 && !wrapped ? owners.iterator().next() : KernelModCatalog.UNKNOWN_PARENT);
+	}
+
+	/**
+	 * The selected jars that carry a mod on behalf of the early-service jar {@code root}: its nested jars, reached through
+	 * jars without a mod of their own, up to and including the first that has one. Empty for any other jar — a jar with a
+	 * mod of its own answers for itself.
+	 */
+	List<Path> carriedFor(Path root) {
+		Path start = root.toAbsolutePath().normalize();
+		var node = inventory.nodes().get(start);
+		if (node == null || !node.root() || !selected().contains(start) || !EarlyServiceJars.located(start)) return List.of();
+		List<Path> carried = new ArrayList<>(); Set<Path> visited = new HashSet<>();
+		Deque<Path> pending = new ArrayDeque<>(); pending.add(start);
+		while (!pending.isEmpty()) {
+			Path parent = pending.removeFirst(); if (!visited.add(parent)) continue;
+			for (var edge : inventory.edges()) if (edge.parent().equals(parent) && selected().contains(edge.child())) {
+				var child = inventory.nodes().get(edge.child());
+				if (child.claim() != null && !child.claim().modIds().isEmpty()) { if (!carried.contains(child.path())) carried.add(child.path()); }
+				else pending.add(child.path());
+			}
+		}
+		return List.copyOf(carried);
 	}
 	public List<Path> nestedFiles() {
 		return inventory.nodes().values().stream().filter(n -> !n.root() && selected().contains(n.path()))
