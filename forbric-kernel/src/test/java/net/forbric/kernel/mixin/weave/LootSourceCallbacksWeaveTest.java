@@ -307,6 +307,19 @@ class LootSourceCallbacksWeaveTest implements Opcodes {
                 "[Forbric/LootBridge] offered 2 loot table(s) to fabric-loot-api-v3: REPLACE took 0, MODIFY fired 2, ALL_LOADED fired with -1 entries, tables by source {DATA_PACK=1, VANILLA=1}"))assertTrue(on.printed(expected),on.describe());
         assertFalse(on.printed("could not be found"),on.describe());
     }
+    /**
+     * A group whose source table is a field of its own mixin — merged into the target, perhaps renamed — is not the closed
+     * group: its callbacks would be copied into a helper that has no fields. It stays unclaimed, so no table is recorded
+     * that the fallback would then try, and fail, to read from the mixin class.
+     */
+    @Test void aSourceTableInTheMixinsOwnFieldLeavesTheGroupUnclaimed()throws Exception{
+        var released=LootSourceCallbacks.plan(source());assertNotNull(released);assertNotNull(released.sourceTable(),"the released group's table lives in another class");
+        ClassNode own=source();String owner=released.sourceTable().owner(),name=released.sourceTable().name();int moved=0;
+        for(MethodNode m:own.methods)for(AbstractInsnNode i:m.instructions)if(i instanceof FieldInsnNode f&&f.owner.equals(owner)&&f.name.equals(name)){f.owner=own.name;moved++;}
+        assertTrue(moved>=2,"the value callback reads and the completion clears the table");
+        own.fields.add(new FieldNode(ACC_PRIVATE|ACC_STATIC|ACC_FINAL,name,"Ljava/lang/ThreadLocal;",null,null));
+        assertNull(LootSourceCallbacks.plan(own));
+    }
     private static ClassNode node(byte[] bytes){ClassNode n=new ClassNode();new ClassReader(bytes).accept(n,ClassReader.EXPAND_FRAMES);return n;}
     private static byte[] write(ClassNode n){ClassWriter w=new ClassWriter(0);n.accept(w);return w.toByteArray();}
     private static byte[] bytes(ZipFile jar,String path){try{var e=jar.getEntry(path);return e==null?null:jar.getInputStream(e).readAllBytes();}catch(Exception e){throw new IllegalStateException(e);}}
