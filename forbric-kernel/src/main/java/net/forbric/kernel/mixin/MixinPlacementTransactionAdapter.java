@@ -9,6 +9,7 @@ import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 import org.objectweb.asm.tree.analysis.BasicValue;
 import org.objectweb.asm.tree.analysis.Frame;
+import org.objectweb.asm.tree.analysis.SourceValue;
 
 import net.forbric.api.Ecosystem;
 import net.forbric.kernel.util.Caught;
@@ -33,12 +34,20 @@ import net.forbric.kernel.util.Caught;
  * and the locals vanilla had at the call carried from the head in shared slots — only when the call was reached. It must
  * not read its callback (which now holds the returned value), nor its receiver (which the transaction may have
  * replaced), nor cancel.</li>
+ * <li>a handler at vanilla's {@code TAIL} — the end of the call alone in vanilla — runs at every return of {@code useOn},
+ * when the call was reached, called with that return's own callback: Mixin's TAIL in the base's {@code useOn} is only
+ * its last return, the client's, so on a server it never ran, and on a client it ran after a placement vanilla's checks
+ * refused. Nothing of vanilla's from the call to its tail is replayed — the transaction makes those calls itself after
+ * the call — and the callback holds what vanilla's tail held, the call's result as the transaction returns it, so the
+ * handler may read it and stays cancellable. Its {@code @Local}s may only be {@code useOn}'s parameters.</li>
  * </ul>
  * Shares of a handler move with it. The move is proved, not assumed: the base's {@code useOn} no longer makes the call
  * but reaches it through what it calls; vanilla's instructions up to the call store nothing and make only calls the
  * base's {@code useOn} makes anyway on its way to the call, so replaying them is not seen; the instructions from the call
- * to a later point store and call nothing, and are the only way to it. A handler alone at its point, written as Mixin
- * reads it, with the class the mod was compiled against at hand.
+ * to a later point store and call nothing, and are the only way to it; vanilla's tail is entered from the call alone, is
+ * the only way on from it, returns the call's result, and is reached through instructions that store nothing and make
+ * only calls the base's {@code useOn} makes anyway. A handler alone at its point, written as Mixin reads it, with the
+ * class the mod was compiled against at hand.
  */
 final class MixinPlacementTransactionAdapter {
 	private static final String STACK = "net/minecraft/world/item/ItemStack", CONTEXT = "net/minecraft/world/item/context/UseOnContext";
@@ -105,7 +114,16 @@ final class MixinPlacementTransactionAdapter {
 			if (!MixinCallbackProofs.unread(exit, slots[callback]) || MixinCallbackShape.instance(exit) && !MixinCallbackShape.noReceiver(exit)) continue;
 			Map<Integer, Type> stash = proofs.stash(at, locals);
 			if (stash == null) continue;
-			moves.add(() -> exit(mixin, exit, proofs, at, locals, stash, sites, classes));
+			moves.add(() -> exit(mixin, exit, proofs, at, locals, stash, sites, classes, false));
+		}
+		// Vanilla's tail is the end of the call alone, but Mixin's TAIL in the base's useOn is only the last of its returns.
+		List<MethodNode> tails = MixinCallbackProofs.alone(mixin, m -> vanilla, m -> MixinCallbackShape.kind(m, "Inject")
+				&& MixinCallbackShape.binds(m, target, USE_ON) && proofs.tail(m) >= 0);
+		for (MethodNode tail : tails) {
+			int at = proofs.tail(tail);
+			Map<Integer, Integer> locals = proofs.locals(tail, at);
+			if (locals == null || !operands(tail) || !proofs.arguments(locals)) continue;
+			moves.add(() -> exit(mixin, tail, proofs, at, locals, Map.of(), sites, classes, true));
 		}
 		moves.forEach(Runnable::run);
 		return moves.size();
@@ -170,6 +188,50 @@ final class MixinPlacementTransactionAdapter {
 			for (int i = callAt + 1; i < at; i++) if (vanilla.instructions.get(i) instanceof VarInsnNode load && load.var == 0
 					&& (vanilla.access & Opcodes.ACC_STATIC) == 0) return -1;
 			return at;
+		}
+
+		/**
+		 * Vanilla's last return, when the handler's one {@code @At} is {@code TAIL} and that return is the end of the call
+		 * alone: entered only from the call, the only way on from it, and returning the call's own result; and every
+		 * instruction between them stores nothing and makes only calls the base's {@code useOn} makes anyway on its way to the
+		 * call — its transaction makes them after the call itself, so nothing there is replayed. -1 otherwise.
+		 */
+		int tail(MethodNode handler) {
+			List<AnnotationNode> ats = MixinFit.atNodes(MixinFit.injectorOf(handler));
+			if (ats.size() != 1 || !before(ats.getFirst()) || !"TAIL".equals(MixinFit.asString(MixinFit.value(ats.getFirst(), "value")))) return -1;
+			List<AbstractInsnNode> points = MixinCallbackProofs.points(vanilla, ats.getFirst());
+			if (points == null || points.size() != 1) return -1;
+			int at = vanilla.instructions.indexOf(points.getFirst());
+			MixinNativeReplay replay = new MixinNativeReplay(owner, vanilla, 0);
+			if (at <= callAt || !replay.replayable(callAt + 1, at, repeated) || !replay.enteredOnlyFrom(callAt, at)
+					|| !replay.leftOnlyAt(callAt, at) || !reachable(at) || !returnsTheCall(at)) return -1;
+			return at;
+		}
+
+		/** Whether vanilla's return at {@code at} returns the call's result as it was: what the callback holds at every return of the transaction. */
+		private boolean returnsTheCall(int at) {
+			Frame<SourceValue>[] sources = MixinCallbackProofs.sources(owner, vanilla);
+			if (sources == null || sources[at] == null || sources[at].getStackSize() == 0) return false;
+			SourceValue returned = sources[at].getStack(sources[at].getStackSize() - 1);
+			if (returned.insns.size() != 1) return false;
+			AbstractInsnNode producer = returned.insns.iterator().next();
+			if (producer == call) return true;
+			if (!(producer instanceof VarInsnNode load) || load.getOpcode() != Opcodes.ALOAD) return false;
+			SourceValue held = sources[vanilla.instructions.indexOf(load)].getLocal(load.var);
+			if (held.insns.isEmpty()) return false;
+			for (AbstractInsnNode store : held.insns) {
+				if (store.getOpcode() != Opcodes.ASTORE) return false;
+				Frame<SourceValue> before = sources[vanilla.instructions.indexOf(store)];
+				SourceValue stored = before.getStack(before.getStackSize() - 1);
+				if (stored.insns.size() != 1 || stored.insns.iterator().next() != call) return false;
+			}
+			return true;
+		}
+
+		/** Whether every {@code @Local} reads a parameter of {@code useOn}: a return of the base's {@code useOn} has no vanilla local to give. */
+		boolean arguments(Map<Integer, Integer> locals) {
+			int first = new MixinNativeReplay(owner, vanilla, 0).firstLocal();
+			return locals.values().stream().allMatch(slot -> slot < first);
 		}
 
 		/** Whether instruction {@code at} is reached from the call at all (its frame was computed on a path from it). */
@@ -250,10 +312,11 @@ final class MixinPlacementTransactionAdapter {
 	/**
 	 * Replaces {@code exit} by a RETURN handler of its name that, when the call was reached, replays vanilla from the call to
 	 * the handler's point and calls it there; and adds the HEAD handler that records whether the call was reached and the
-	 * vanilla locals the replay needs.
+	 * vanilla locals the replay needs. At vanilla's tail ({@code atTail}) nothing is replayed: the handler is called with the
+	 * return's own callback, which holds the value vanilla's tail held, and keeps its {@code cancellable}.
 	 */
 	private static void exit(ClassNode mixin, MethodNode exit, Proofs proofs, int at, Map<Integer, Integer> locals, Map<Integer, Type> stash,
-			List<MethodNode> sites, Function<String, ClassNode> classes) {
+			List<MethodNode> sites, Function<String, ClassNode> classes, boolean atTail) {
 		AnnotationNode injector = MixinFit.injectorOf(exit);
 		String key = "forbric$" + Integer.toHexString((mixin.name + "." + exit.name + exit.desc).hashCode());
 		List<Integer> shares = shares(exit);
@@ -294,7 +357,8 @@ final class MixinPlacementTransactionAdapter {
 		code.add(before.skip);
 		code.add(new InsnNode(Opcodes.RETURN));
 
-		// At the return: if the call was reached, replay vanilla from it to the point, with its result the returned value.
+		// At the return: if the call was reached, replay vanilla from it to the point, with its result the returned value;
+		// at the tail the transaction has done all of that itself, and the return is vanilla's tail.
 		List<Type> tail = new ArrayList<>(List.of(Type.getObjectType(CONTEXT), Type.getObjectType(CIR)));
 		for (int share : shares) tail.add(parameters[share]);
 		int flag = tail.size();
@@ -326,11 +390,13 @@ final class MixinPlacementTransactionAdapter {
 			code.add(new TypeInsnNode(Opcodes.CHECKCAST, entry.getValue().getInternalName()));
 			code.add(new VarInsnNode(Opcodes.ASTORE, after.slot(entry.getKey())));
 		}
-		code.add(new VarInsnNode(Opcodes.ALOAD, 2));
-		code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, CIR, "getReturnValue", "()Ljava/lang/Object;", false));
-		code.add(new TypeInsnNode(Opcodes.CHECKCAST, Type.getReturnType(proofs.call.desc).getInternalName()));
-		after.copy(code, proofs.callAt + 1, at);
-		MixinNativeReplay.pop(code, after.frame(at));
+		if (!atTail) {
+			code.add(new VarInsnNode(Opcodes.ALOAD, 2));
+			code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, CIR, "getReturnValue", "()Ljava/lang/Object;", false));
+			code.add(new TypeInsnNode(Opcodes.CHECKCAST, Type.getReturnType(proofs.call.desc).getInternalName()));
+			after.copy(code, proofs.callAt + 1, at);
+			MixinNativeReplay.pop(code, after.frame(at));
+		}
 		invoke(code, mixin, exit, locals, after, shares, 3);
 		code.add(new JumpInsnNode(Opcodes.GOTO, after.skip));
 		after.trampolines(code);
