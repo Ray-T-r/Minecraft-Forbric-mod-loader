@@ -83,10 +83,18 @@ public final class ModsTomlParser {
 		}
 
 		List<String> mixinConfigs = new ArrayList<>();
+		// Each config's requiredMods, read here from night-config's own rows whatever shape tableValues later gives
+		// the same rows to mods. The first row naming a config is the one that counts, as for the condition lookup
+		// this replaces.
+		Map<String, List<String>> mixinRequiredMods = new java.util.LinkedHashMap<>();
 
 		for (UnmodifiableConfig mixin : getConfigList(config, "mixins")) {
 			String mixinConfig = getString(mixin, "config");
 			if (mixinConfig != null) mixinConfigs.add(mixinConfig);
+			Object required = mixin.get(Collections.singletonList("requiredMods"));
+			if (mixinConfig != null && required instanceof List<?> ids) {
+				mixinRequiredMods.putIfAbsent(mixinConfig, ids.stream().map(String::valueOf).toList());
+			}
 		}
 
 		// NeoForge declares Access Transformers as [[accessTransformers]] file="..." (Forge uses the default path).
@@ -99,7 +107,8 @@ public final class ModsTomlParser {
 
 		// The whole file's top level, shaped the same way: what the owning ModFileInfo's getConfigElement answers
 		// from. Unlit Campfire's ["lithium:options"] is a top-level table, so it is here and in no [[mods]] entry.
-		return new ForgeModsToml(modLoader, loaderVersion, mods, mixinConfigs, accessTransformers, tableValues(config));
+		return new ForgeModsToml(modLoader, loaderVersion, mods, mixinConfigs, accessTransformers, tableValues(config),
+				mixinRequiredMods);
 	}
 
 	/**

@@ -99,6 +99,10 @@ test	net.forbric.kernel.boot.NeoRegistryCreationPhaseTest	eachBusTakesNewRegistr
 test	net.forbric.kernel.boot.NeoRegistryCreationPhaseTest	registryModificationFollowsCreationAsOnNativeNeoForge()	[fixture:staged] staged runtime absent
 test	net.forbric.kernel.boot.PassiveSeederFileConfigTest	theRealLithiumFindsUnlitCampfiresOverride()	[fixture:third-party] the player's pack is not here
 test	net.forbric.kernel.boot.PassiveSeederFileConfigTest	theSeededFileAnswersLithiumsQuestionFromUnlitCampfiresManifest()	[fixture:staged] staged neoforge-runtime.jar absent
+test	net.forbric.kernel.boot.PassiveSeederFmlConfigTest	anAbsentFileIsCreatedWithNeoForgesDefaults()	[fixture:staged] staged neoforge-runtime.jar absent
+test	net.forbric.kernel.boot.PassiveSeederFmlConfigTest	anUnreadableFileLeavesEveryValueAtItsDefault()	[fixture:staged] staged neoforge-runtime.jar absent
+test	net.forbric.kernel.boot.PassiveSeederFmlConfigTest	theClientStillHearsNoEarlyWindowAndThePlayersFileNeverDoes()	[fixture:staged] staged neoforge-runtime.jar absent
+test	net.forbric.kernel.boot.PassiveSeederFmlConfigTest	thePlayersFmlTomlIsWhatNeoForgesConfigAnswers()	[fixture:staged] staged neoforge-runtime.jar absent
 test	net.forbric.kernel.boot.PassiveSeederLoadingModListTest	aModReadsItsOwnFilesThroughTheSeededList()	[fixture:staged] staged neoforge-runtime.jar absent — skipping real-bytecode LoadingModList seeding check
 test	net.forbric.kernel.boot.PassiveSeederLoadingModListTest	offSwitchRestoresTheEmptyList()	[fixture:staged] staged neoforge-runtime.jar absent — skipping real-bytecode LoadingModList seeding check
 test	net.forbric.kernel.boot.PassiveSeederLoadingModListTest	seedsARealModFileInfoAndModInfoForANeoForgeJar()	[fixture:staged] staged neoforge-runtime.jar absent — skipping real-bytecode LoadingModList seeding check

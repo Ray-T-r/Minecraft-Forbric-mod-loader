@@ -30,6 +30,7 @@ public final class ForgeModsToml {
 	private final List<String> mixinConfigs;
 	private final List<String> accessTransformers;
 	private final Map<String, Object> configElements;
+	private final Map<String, List<String>> mixinRequiredMods;
 
 	public ForgeModsToml(String modLoader, String loaderVersion, List<ForgeModEntry> mods, List<String> mixinConfigs) {
 		this(modLoader, loaderVersion, mods, mixinConfigs, Collections.emptyList());
@@ -42,12 +43,23 @@ public final class ForgeModsToml {
 
 	public ForgeModsToml(String modLoader, String loaderVersion, List<ForgeModEntry> mods,
 			List<String> mixinConfigs, List<String> accessTransformers, Map<String, Object> configElements) {
+		this(modLoader, loaderVersion, mods, mixinConfigs, accessTransformers, configElements, Map.of());
+	}
+
+	/**
+	 * @param mixinRequiredMods each {@code [[mixins]]} config's {@code requiredMods}, as the parser read them off the
+	 *                          manifest; a config without the key is absent
+	 */
+	public ForgeModsToml(String modLoader, String loaderVersion, List<ForgeModEntry> mods,
+			List<String> mixinConfigs, List<String> accessTransformers, Map<String, Object> configElements,
+			Map<String, List<String>> mixinRequiredMods) {
 		this.modLoader = modLoader;
 		this.loaderVersion = loaderVersion;
 		this.mods = mods == null ? Collections.emptyList() : Collections.unmodifiableList(mods);
 		this.mixinConfigs = mixinConfigs == null ? Collections.emptyList() : Collections.unmodifiableList(mixinConfigs);
 		this.accessTransformers = accessTransformers == null ? Collections.emptyList() : Collections.unmodifiableList(accessTransformers);
 		this.configElements = configElements == null ? Map.of() : Map.copyOf(configElements);
+		this.mixinRequiredMods = mixinRequiredMods == null ? Map.of() : Map.copyOf(mixinRequiredMods);
 	}
 
 	/**
@@ -80,17 +92,15 @@ public final class ForgeModsToml {
 		return mixinConfigs;
 	}
 
-	/** A conditional mixin config is enabled only when all its declared required mods are present. */
+	/**
+	 * A conditional mixin config is enabled only when all its declared required mods are present.
+	 *
+	 * <p>Read off the manifest when it was parsed, not out of {@link #getConfigElements}: that map is shaped for the mods
+	 * that read it back through FML, and {@code -Dforbric.nightConfigTables=off} flattens its {@code [[mixins]]} rows into
+	 * plain maps, where a lookup by night-config's {@code Config} found no row and every condition read as none.
+	 */
 	public List<String> getMixinRequiredMods(String configName) {
-		Object rows = configElements.get("mixins");
-		if (!(rows instanceof List<?> list)) return List.of();
-		for (Object row : list) {
-			if (!(row instanceof com.electronwill.nightconfig.core.UnmodifiableConfig config)) continue;
-			if (!configName.equals(config.get("config"))) continue;
-			Object required = config.get("requiredMods");
-			if (required instanceof List<?> mods) return mods.stream().map(String::valueOf).toList();
-		}
-		return List.of();
+		return mixinRequiredMods.getOrDefault(configName, List.of());
 	}
 
 	/** Top-level {@code [[accessTransformers]] file="..."} entries (NeoForge declares its ATs here). */

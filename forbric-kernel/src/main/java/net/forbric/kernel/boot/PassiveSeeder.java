@@ -107,7 +107,8 @@ public final class PassiveSeeder {
 	/**
 	 * Initializes NeoForge {@code FMLPaths} (GAMEDIR/CONFIGDIR/MODSDIR/…) so {@code FMLPaths.<X>.get()} returns a
 	 * real path instead of null. {@code ConfigTracker.<clinit>} reads {@code FMLPaths.CONFIGDIR.get()} during the
-	 * server-about-to-start hook. Pure path setup, no lifecycle.
+	 * server-about-to-start hook. Then reads NeoForge's {@code config/fml.toml}, as genuine FML does next (see
+	 * {@link #loadNeoForgeConfig}). No lifecycle.
 	 */
 	public static void seedNeoForgePaths(ClassLoader gameLoader, Path gameDir) {
 		try {
@@ -117,8 +118,64 @@ public final class PassiveSeeder {
 			ForbricLog.debug("[Forbric/Seed] initialized NeoForge FMLPaths at %s", gameDir.toAbsolutePath());
 		} catch (ClassNotFoundException absent) {
 			Caught.expected(absent);
+			return;
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/Seed] could not init FMLPaths");
+			return;
+		}
+		loadNeoForgeConfig(gameLoader);
+	}
+
+	/**
+	 * Reads NeoForge's own {@code config/fml.toml} into its {@code FMLConfig}, which is what genuine FML's launch does
+	 * right after {@code FMLPaths.loadAbsolutePaths} ({@code FMLLoader}: {@code loadAbsolutePaths(gameDir);
+	 * FMLConfig.load();}). The kernel replaces {@code FMLLoader}, and nothing else calls {@code load()}, so every
+	 * option of that file answered the enum's default whatever the player wrote there: the carrier's
+	 * {@code ConfigTracker} never saw {@code disableConfigWatcher} or {@code defaultConfigPath}, and neither did a mod
+	 * asking FML for them.
+	 *
+	 * <p>{@code load()} itself, so the file is read, corrected and written exactly as natively: created with the defaults
+	 * when absent, its {@code defaultConfigPath} directory created, its dependency overrides parsed (FML's
+	 * {@code ModSorter}, their only reader, does not run here). Once: the paths are seeded twice, before Mixin and again
+	 * in {@link #seedAll}, and a second read would drop what was answered in between ({@link #seedNeoForgeNoEarlyWindow}
+	 * runs after both). A file NeoForge cannot read leaves the config unloaded, so every value answers its default as
+	 * before; natively the launch would stop there.
+	 */
+	private static void loadNeoForgeConfig(ClassLoader gameLoader) {
+		Field data = null;
+		Object instance = null;
+		try {
+			Class<?> config = Class.forName(NEO_FML_CONFIG, true, gameLoader);
+			Field instanceField = config.getDeclaredField("INSTANCE");
+			instanceField.setAccessible(true);
+			instance = instanceField.get(null);
+			data = config.getDeclaredField("configData");
+			data.setAccessible(true);
+			if (data.get(instance) != null) return;
+			config.getMethod("load").invoke(null);
+			Class<?> valueType = Class.forName(NEO_FML_CONFIG + "$ConfigValue", true, gameLoader);
+			ForbricLog.info("[Forbric/Seed] read NeoForge's FML config from config/fml.toml, as FML's launch reads it "
+					+ "(disableConfigWatcher=%s, defaultConfigPath=%s)",
+					config.getMethod("getBoolConfigValue", valueType).invoke(null, enumConstant(valueType, "DISABLE_CONFIG_WATCHER")),
+					config.getMethod("defaultConfigPath").invoke(null));
+		} catch (ClassNotFoundException absent) {
+			// No NeoForge carrier: no config of NeoForge's to read.
+			Caught.expected(absent);
+		} catch (Throwable t) {
+			unloadNeoForgeConfig(data, instance);
+			Caught.warn(t instanceof java.lang.reflect.InvocationTargetException thrown && thrown.getCause() != null
+					? thrown.getCause() : t, "[Forbric/Seed] could not read NeoForge's FML config (config/fml.toml) — "
+					+ "every FML option answers its default");
+		}
+	}
+
+	/** Back to "no config loaded", where every value answers its default: what a failed read leaves behind. */
+	private static void unloadNeoForgeConfig(Field data, Object instance) {
+		if (data == null) return;
+		try {
+			data.set(instance, null);
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/Seed] could not set NeoForge's FML config aside after a failed read");
 		}
 	}
 
@@ -1269,19 +1326,21 @@ public final class PassiveSeeder {
 	 * NeoForge's early window never exists: nothing calls {@code ImmediateWindowHandler.load}, its provider stays null,
 	 * and the game creates its own window in {@code Minecraft.<init>}.
 	 *
-	 * <p>The kernel never loads {@code fml.toml} into NeoForge's config (it is MinecraftForge's file too, and
-	 * MinecraftForge's FML loads it), so every value read the enum's default — {@code true} for this one, a promise of a
-	 * window that is never opened. Whatever trusts it plans around a window that does not come. Sodium's NeoForge
-	 * {@code GraphicsBootstrapper} is the reader that matters: on {@code true} it applies its driver environment changes
-	 * for FML's window and starts a thread that waits thirty seconds for FML's early renderer before it puts them back
-	 * with a warning; on {@code false} — genuine NeoForge's answer when the early window is switched off — it leaves them to
-	 * its own wrap of the game's {@code glfwCreateWindow}, which is the window Forbric actually opens.
+	 * <p>The config was read from {@code config/fml.toml} just before ({@link #loadNeoForgeConfig}), where this entry is
+	 * the player's (by default {@code true}, a promise of a window that is never opened). Whatever trusts it plans around
+	 * a window that does not come. Sodium's NeoForge {@code GraphicsBootstrapper} is the reader that matters: on
+	 * {@code true} it applies its driver environment changes for FML's window and starts a thread that waits thirty
+	 * seconds for FML's early renderer before it puts them back with a warning; on {@code false} — genuine NeoForge's
+	 * answer when the early window is switched off — it leaves them to its own wrap of the game's
+	 * {@code glfwCreateWindow}, which is the window Forbric actually opens.
 	 *
-	 * <p>Only that one answer changes. The config the enum reads is given every other entry at its own default value, so
-	 * each other getter — read back here before and after, and compared — answers exactly what it answered with no config
-	 * loaded. In memory only: nothing is written, and a config someone already loaded is left alone. Not on a dedicated
-	 * server, where genuine FML reads {@code earlyWindowControl} from the file and goes headless regardless, so the value
-	 * a reader sees there is the default, as here.
+	 * <p>Only that one answer changes. FML is handed a copy of what it loaded with this entry set, so each other getter —
+	 * read back here before and after, and compared — answers exactly what the file said; with no config loaded (an
+	 * unreadable file) the copy is every entry at its own default, which is what each getter answered before. In memory
+	 * only: the file keeps the player's value, and the one writer the kernel ever lets run ({@code NeoFatalErrorWindow},
+	 * the early window's own {@code updateConfig}) runs with FML's config set aside. A config that already answers
+	 * {@code false} is left as it is. Not on a dedicated server, where genuine FML reads {@code earlyWindowControl} from
+	 * the file and goes headless regardless, so the value a reader sees there is the file's, as here.
 	 */
 	static void seedNeoForgeNoEarlyWindow(ClassLoader gameLoader) {
 		try {
@@ -1292,12 +1351,6 @@ public final class PassiveSeeder {
 			Object instance = instanceField.get(null);
 			Field data = config.getDeclaredField("configData");
 			data.setAccessible(true);
-			if (data.get(instance) != null) {
-				ForbricLog.info("[Forbric/Seed] NeoForge's FMLConfig was already loaded — its earlyWindowControl is left as "
-						+ "loaded (%s)", config.getMethod("getBoolConfigValue", valueType)
-								.invoke(null, enumConstant(valueType, NEO_EARLY_WINDOW_CONTROL)));
-				return;
-			}
 			Method read = valueType.getDeclaredMethod("getConfigValue", data.getType());
 			read.setAccessible(true);
 			Field entry = valueType.getDeclaredField("entry");
@@ -1306,15 +1359,29 @@ public final class PassiveSeeder {
 			defaultValue.setAccessible(true);
 			Object control = enumConstant(valueType, NEO_EARLY_WINDOW_CONTROL);
 
+			Object loaded = data.get(instance);
+			if (loaded != null && Boolean.FALSE.equals(read.invoke(control, loaded))) {
+				ForbricLog.info("[Forbric/Seed] NeoForge's FMLConfig already answers earlyWindowControl=false — left as it is");
+				return;
+			}
+
 			Object[] values = valueType.getEnumConstants();
 			Map<Object, Object> before = new LinkedHashMap<>();
-			for (Object value : values) before.put(value, read.invoke(value, (Object) null));
+			for (Object value : values) before.put(value, read.invoke(value, loaded));
 
-			// CommentedConfig.inMemory(): the type of the field itself, so the config is the one NightConfig the carrier has.
-			Object seeded = data.getType().getMethod("inMemory").invoke(null);
+			// The config's own type and its static factories, so the copy is the one NightConfig the carrier has.
+			Object seeded;
 			Method set = data.getType().getMethod("set", String.class, Object.class);
-			for (Object value : values) {
-				set.invoke(seeded, entry.get(value), value == control ? Boolean.FALSE : defaultValue.get(value));
+			if (loaded == null) {
+				seeded = data.getType().getMethod("inMemory").invoke(null);
+				for (Object value : values) {
+					set.invoke(seeded, entry.get(value), value == control ? Boolean.FALSE : defaultValue.get(value));
+				}
+			} else {
+				Class<?> readOnly = Class.forName(data.getType().getPackageName() + ".UnmodifiableCommentedConfig", false,
+						data.getType().getClassLoader());
+				seeded = data.getType().getMethod("copy", readOnly).invoke(null, loaded);
+				set.invoke(seeded, entry.get(control), Boolean.FALSE);
 			}
 			data.set(instance, seeded);
 
@@ -1324,9 +1391,9 @@ public final class PassiveSeeder {
 				if (!java.util.Objects.equals(before.get(value), now)) changed.add(entry.get(value) + "=" + now);
 			}
 			if (!changed.equals(List.of(entry.get(control) + "=false"))) {
-				data.set(instance, null);
+				data.set(instance, loaded);
 				ForbricLog.error("[Forbric/Seed] seeding NeoForge's FMLConfig changed %s, not earlyWindowControl alone — put "
-						+ "back to no config", changed);
+						+ "back to %s", changed, loaded == null ? "no config" : "the config read from fml.toml");
 				return;
 			}
 			ForbricLog.info("[Forbric/Seed] NeoForge's FMLConfig answers earlyWindowControl=false: the kernel never opens "

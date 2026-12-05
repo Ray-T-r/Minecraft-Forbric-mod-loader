@@ -99,7 +99,10 @@ public final class KernelForgeFamilyMixins {
 						+ "apply", decl.modId(), decl.config());
 				continue;
 			}
-			if (!decl.requiredMods().stream().allMatch(net.forbric.api.ModPresence::isLoaded)) {
+			// FML applies such a config when getModFileById answers every id, and NeoForge's own list holds the platform
+			// (minecraft, neoforge) as mod files. No list the kernel publishes carries the platform, so it is asked apart.
+			if (!decl.requiredMods().stream().allMatch(id -> net.forbric.api.ModPresence.isLoaded(id)
+					|| net.forbric.kernel.util.PlatformIds.presentAsMod(id))) {
 				ForbricLog.debug("[Forbric/Mixin] %s's optional config %s requires %s — not registered without its providers",
 						decl.modId(), decl.config(), decl.requiredMods());
 				continue;

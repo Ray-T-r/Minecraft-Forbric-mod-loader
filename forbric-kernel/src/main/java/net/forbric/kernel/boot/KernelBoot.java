@@ -1085,8 +1085,9 @@ public final class KernelBoot {
 		// Seeding here is safe precisely because the loader has no mixin transformer yet, so these loads cannot
 		// recurse into select(). The cost is that these few classes are never weavable — measured and acceptable:
 		// across every mod jar in the gates and the client, the only net/neoforged/fml class any guest mixin so much
-		// as names is ImmediateWindowHandler, which is not on this path. seedAll repeats both calls below, which are
-		// idempotent.
+		// as names is ImmediateWindowHandler, which is not on this path. FMLConfig is (the paths' seeding reads
+		// config/fml.toml right after them, as FML's launch does); natively it lives in FML's own loader and is not
+		// transformable either. seedAll repeats both calls below, which are idempotent.
 		//
 		// WHERE THE RACE ACTUALLY IS, because it is not where it looks: the transformer goes in inside
 		// KernelMixinBootstrap.init, but gotoPhase(INIT)/gotoPhase(DEFAULT) there does NOT prepare configs. Mixin

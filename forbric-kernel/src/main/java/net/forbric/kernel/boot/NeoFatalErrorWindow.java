@@ -185,9 +185,10 @@ public final class NeoFatalErrorWindow {
 	}
 
 	/**
-	 * Runs {@code call} with FML's config data set aside. The kernel's config is in memory; the provider's
-	 * {@code FMLConfig.updateConfig} would save it to {@code config/fml.toml}, which nothing under Forbric reads and which a
-	 * native NeoForge launch of the same folder would then read ({@code earlyWindowControl=false} among it).
+	 * Runs {@code call} with FML's config data set aside. On a client the config FML holds carries the kernel's in-memory
+	 * {@code earlyWindowControl=false} ({@code PassiveSeeder.seedNeoForgeNoEarlyWindow}); the provider's
+	 * {@code FMLConfig.updateConfig} would save it to {@code config/fml.toml}, which the next launch of the same folder,
+	 * Forbric's or native NeoForge's, then reads.
 	 */
 	private static void withoutKernelConfig(ClassLoader gameLoader, Call call) throws Exception {
 		Class<?> configType = Class.forName(ForeignType.FML_CONFIG.binary(Ecosystem.NEOFORGE), true, gameLoader);
