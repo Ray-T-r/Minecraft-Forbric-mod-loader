@@ -49,6 +49,8 @@ class MixinStubRebindTest {
 		System.clearProperty(MixinStubRebind.TYPED_LOCAL_PROPERTY);
 		System.clearProperty(MixinStubRebind.SHARED_PROPERTY);
 		System.clearProperty(MixinStubRebind.ALLOW_PROPERTY);
+		System.clearProperty(MixinStubRebind.UNREAD_ARGS_PROPERTY);
+		System.clearProperty(MixinStubRebind.WRAP_METHOD_PROPERTY);
 		MixinStubRebind.forget();
 	}
 
@@ -993,6 +995,261 @@ class MixinStubRebindTest {
 		assertEquals(0, MixinStubRebind.adapt(string, name -> player), "two calls of it in the body");
 		inject.values.set(inject.values.indexOf("allow") + 1, 2);
 		assertEquals(1, MixinStubRebind.adapt(string, name -> player), "within two");
+	}
+
+	// --- a captured stub argument the handler never reads; a @WrapMethod on a stub ---
+
+	private static final String FLUID = "net/minecraft/world/entity/EntityFluidInteraction";
+	private static final String ENTITY = "Lnet/minecraft/world/entity/Entity;";
+	private static final String TRACKER = "L" + FLUID + "$Tracker;";
+	private static final String FLUID_STATE = "Lnet/minecraft/world/level/material/FluidState;";
+	private static final String CALLBACK_INFO = "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;";
+	private static final String UPDATE_BODY = "update(" + ENTITY + "Ljava/util/function/Predicate;)V";
+	private static final String ACCUMULATE = TRACKER + "accumulateCurrent(Lnet/minecraft/world/phys/Vec3;)V";
+	private static final String WRAP_METHOD = "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;";
+	private static final String LOCAL = "Lcom/llamalad7/mixinextras/sugar/Local;";
+
+	/**
+	 * An {@code @Inject} written for vanilla's {@code EntityFluidInteraction.update(Entity, boolean)} — the shape of
+	 * subtle-effects' fluid-height hook: it captures both arguments and two locals by name, anchored on
+	 * {@code accumulateCurrent}. On NeoForge's base that signature is a stub wrapping the flag in the {@code Predicate}
+	 * the body takes, so the flag never reaches the body as itself. The handler never loads it, so nothing it does
+	 * depends on it: it moves to the body with the body's arguments, handed its type's zero for the flag. One that
+	 * loads the flag stays where it was.
+	 */
+	@Test void anInjectCapturingAStubArgumentItNeverReadsMovesWithTheBody() throws Exception {
+		ClassNode fluid = merged(FLUID);
+		MethodNode stub = fluid.methods.stream().filter(m -> m.name.equals("update") && m.desc.equals("(" + ENTITY + "Z)V")).findFirst().orElseThrow();
+		MixinStubRebind.Delegation delegation = MixinStubRebind.delegation(fluid, stub);
+		assertNotNull(delegation, "premise: the staged update(Entity, boolean) forwards");
+		assertEquals(UPDATE_BODY, delegation.delegate().name + delegation.delegate().desc);
+		assertEquals(-1, delegation.positions()[1], "premise: the flag does not reach the body as itself");
+
+		ClassNode mixin = fluidPairMixin(false);
+		MethodNode handler = mixin.methods.getFirst();
+		MixinStubRebind.noteEcosystem(mixin.name, Ecosystem.FABRIC);
+		MethodNode destination = MixinStubRebind.destination(mixin, handler, fluid);
+		assertNotNull(destination, "the flag is never read: nothing keeps the handler on the stub");
+		assertEquals(UPDATE_BODY, destination.name + destination.desc);
+		assertEquals(1, MixinStubRebind.adapt(mixin, name -> fluid));
+		assertEquals(List.of(UPDATE_BODY), selectors(mixin, "updateFluidPairHeight"));
+		MethodNode outer = mixin.methods.stream().filter(m -> m.name.equals("updateFluidPairHeight")).findFirst().orElseThrow();
+		assertEquals("(" + ENTITY + "Ljava/util/function/Predicate;" + CALLBACK_INFO + FLUID_STATE + TRACKER + ")V", outer.desc);
+		assertNotNull(MixinStubRebind.sugar(outer, 3, LOCAL), "the @Local fluidState moved with its parameter");
+		assertNotNull(MixinStubRebind.sugar(outer, 4, LOCAL), "the @Local tracker moved with its parameter");
+		// this, the entity, the flag's zero, the callback and the two locals, in the handler's order.
+		List<Integer> opcodes = new java.util.ArrayList<>();
+		for (var insn : outer.instructions) if (insn.getOpcode() >= 0) opcodes.add(insn.getOpcode());
+		assertEquals(List.of(Opcodes.ALOAD, Opcodes.ALOAD, Opcodes.ICONST_0, Opcodes.ALOAD, Opcodes.ALOAD, Opcodes.ALOAD,
+				Opcodes.INVOKESPECIAL, Opcodes.RETURN), opcodes);
+		new Analyzer<>(new BasicVerifier()).analyze(mixin.name, outer);
+		assertEquals(0, MixinStubRebind.adapt(mixin, name -> fluid), "a second pass changes nothing");
+
+		ClassNode reads = fluidPairMixin(true);
+		MixinStubRebind.noteEcosystem(reads.name, Ecosystem.FABRIC);
+		assertNull(MixinStubRebind.destination(reads, reads.methods.getFirst(), fluid), "a handler that loads the flag");
+		assertEquals(0, MixinStubRebind.adapt(reads, name -> fluid));
+
+		System.setProperty(MixinStubRebind.UNREAD_ARGS_PROPERTY, "off");
+		ClassNode off = fluidPairMixin(false);
+		MixinStubRebind.noteEcosystem(off.name, Ecosystem.FABRIC);
+		assertEquals(0, MixinStubRebind.adapt(off, name -> fluid), "the switch keeps it on the stub, as before");
+	}
+
+	/** The fluid-height hook's shape; {@code readsFlag}: its body also loads the captured flag. */
+	private static ClassNode fluidPairMixin(boolean readsFlag) {
+		ClassNode mixin = synthetic("com/example/FluidPairHeightMixin", FLUID, "updateFluidPairHeight",
+				"(" + ENTITY + "Z" + CALLBACK_INFO + FLUID_STATE + TRACKER + ")V", false,
+				injector(INJECT, "update", List.of(at("INVOKE", "target", ACCUMULATE))));
+		MethodNode handler = mixin.methods.getFirst();
+		@SuppressWarnings("unchecked")
+		List<AnnotationNode>[] parameters = new List[5];
+		parameters[3] = new java.util.ArrayList<>(List.of(named(LOCAL, "fluidState")));
+		parameters[4] = new java.util.ArrayList<>(List.of(named(LOCAL, "tracker")));
+		handler.invisibleParameterAnnotations = parameters;
+		if (readsFlag) {
+			handler.instructions.add(new VarInsnNode(Opcodes.ILOAD, 2));
+			handler.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.POP));
+		}
+		handler.instructions.add(new VarInsnNode(Opcodes.ALOAD, 4));
+		handler.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.POP));
+		handler.instructions.add(new VarInsnNode(Opcodes.ALOAD, 5));
+		handler.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.POP));
+		handler.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		handler.maxLocals = 6;
+		handler.maxStack = 1;
+		return mixin;
+	}
+
+	private static AnnotationNode named(String desc, String name) {
+		AnnotationNode annotation = new AnnotationNode(desc);
+		annotation.values = new java.util.ArrayList<>(List.of("name", new java.util.ArrayList<>(List.of(name))));
+		return annotation;
+	}
+
+	private static final String GENERATOR = "net/minecraft/client/resources/model/cuboid/ItemModelGenerator";
+	private static final String SIDE_FACES = "(Lnet/minecraft/client/resources/model/geometry/QuadCollection$Builder;"
+			+ "Lnet/minecraft/client/resources/model/ModelBaker$Interner;Lnet/minecraft/client/renderer/block/dispatch/ModelState;"
+			+ "Lnet/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo;";
+	private static final String FACE_DATA = "Lnet/neoforged/neoforge/client/model/ExtraFaceData;";
+	private static final String SIDE_FACES_BODY = "bakeSideFaces" + SIDE_FACES + FACE_DATA + ")V";
+	private static final String SODIUM_GENERATOR_MIXIN = "net/caffeinemc/mods/sodium/mixin/features/render/model/ItemModelGeneratorMixin";
+
+	/**
+	 * Sodium's {@code @WrapMethod} on vanilla's {@code ItemModelGenerator.bakeSideFaces}, written against the one method of
+	 * that name. Mixin binds the name to NeoForge's four-argument stub, which nothing calls: NeoForge's
+	 * {@code bakeExtrudedSprite} calls the five-argument body. The wrap moves there: the outer takes the body's arguments
+	 * and its {@code Operation}, and hands the handler vanilla's four with an {@code Operation} that puts back the
+	 * {@code ExtraFaceData} it was called with. Sodium's handler never calls its original — it replaces the method — so
+	 * the outer first checks that the call passed what the stub passes, {@code ExtraFaceData.DEFAULT}; a call with
+	 * other face data is NeoForge's own and runs the body as it is.
+	 */
+	@Test void sodiumsSideFaceWrapMovesToTheBodyTheGameCalls() throws Exception {
+		ClassNode generator = merged(GENERATOR);
+		ClassNode mixin = fromJar(POPULAR.resolve("sodium-fabric-0.9.2+mc26.2.jar"), SODIUM_GENERATOR_MIXIN);
+		MixinStubRebind.noteEcosystem(mixin.name, Ecosystem.FABRIC);
+		MethodNode handler = mixin.methods.stream().filter(m -> m.name.equals("improvedBakeSideFaces")).findFirst().orElseThrow();
+		MethodNode destination = MixinStubRebind.destination(mixin, handler, generator);
+		assertNotNull(destination, "a @WrapMethod on a pure stub moves to its body");
+		assertEquals(SIDE_FACES_BODY, destination.name + destination.desc);
+		assertEquals(1, MixinStubRebind.adapt(mixin, name -> generator));
+		assertEquals(List.of(SIDE_FACES_BODY), selectors(mixin, "improvedBakeSideFaces"));
+		MethodNode outer = mixin.methods.stream().filter(m -> m.name.equals("improvedBakeSideFaces")).findFirst().orElseThrow();
+		assertEquals(SIDE_FACES + FACE_DATA + OPERATION + ")V", outer.desc);
+		assertEquals(WRAP_METHOD, MixinFit.injectorOf(outer).desc);
+		MethodNode inner = mixin.methods.stream().filter(m -> m.name.equals(MixinHandlerShim.asideName(mixin.name,
+				"improvedBakeSideFaces", MixinHandlerShim.INNER_SUFFIX))).findFirst().orElseThrow();
+		assertNull(MixinFit.injectorOf(inner), "the handler's own body is a plain method now");
+		assertEquals(handler.desc, inner.desc, "and keeps the signature it was written with");
+		assertTrue(calls(outer, "java/util/Objects", "equals"), "a replacing handler runs only for calls that pass the stub's constant");
+		assertTrue(Arrays.stream(outer.instructions.toArray()).anyMatch(i -> i instanceof org.objectweb.asm.tree.FieldInsnNode f
+				&& f.name.equals("DEFAULT") && f.desc.equals(FACE_DATA)), "compared against the stub's own constant");
+		assertTrue(calls(outer, "net/forbric/kernel/runtime/KernelWrapOperations", "reordered"));
+		new Analyzer<>(new BasicVerifier()).analyze(mixin.name, outer);
+		assertEquals(0, MixinStubRebind.adapt(mixin, name -> generator), "a second pass changes nothing");
+
+		System.setProperty(MixinStubRebind.WRAP_METHOD_PROPERTY, "off");
+		ClassNode off = fromJar(POPULAR.resolve("sodium-fabric-0.9.2+mc26.2.jar"), SODIUM_GENERATOR_MIXIN);
+		MixinStubRebind.noteEcosystem(off.name, Ecosystem.FABRIC);
+		assertEquals(0, MixinStubRebind.adapt(off, name -> generator), "the switch leaves it on the stub");
+		System.clearProperty(MixinStubRebind.WRAP_METHOD_PROPERTY);
+
+		MixinStubRebind.forget();
+		ClassNode neo = fromJar(POPULAR.resolve("sodium-fabric-0.9.2+mc26.2.jar"), SODIUM_GENERATOR_MIXIN);
+		MixinStubRebind.noteEcosystem(neo.name, Ecosystem.NEOFORGE);
+		assertEquals(0, MixinStubRebind.adapt(neo, name -> generator), "the row is neo=stub: a NeoForge mod's stays");
+	}
+
+	/** MixinFit asks the rebind: Sodium's wrap reads FIT where it moves, and PARTIAL (it never runs) where it stays. */
+	@Test void sodiumsWrapVerdictFollowsTheRebind() throws Exception {
+		Path jar = POPULAR.resolve("sodium-fabric-0.9.2+mc26.2.jar");
+		TestFixtures.require(Fixture.THIRD_PARTY, Files.isRegularFile(jar), jar + " absent");
+		byte[] mixin;
+		try (ZipFile zip = new ZipFile(jar.toFile())) {
+			mixin = zip.getInputStream(zip.getEntry(SODIUM_GENERATOR_MIXIN + ".class")).readAllBytes();
+		}
+		TestFixtures.requireFile(Fixture.STAGED, MERGED, "actual game required");
+		byte[] generator;
+		try (ZipFile zip = new ZipFile(MERGED.toFile())) {
+			generator = zip.getInputStream(zip.getEntry(GENERATOR + ".class")).readAllBytes();
+		}
+		java.util.function.Function<String, byte[]> resolver = name -> name.equals(GENERATOR + ".class") ? generator : null;
+		MixinStubRebind.noteEcosystem(SODIUM_GENERATOR_MIXIN, Ecosystem.FABRIC);
+		MixinFit.Result fit = MixinFit.evaluate(mixin, resolver);
+		assertEquals(MixinFit.Verdict.FIT, fit.verdict(), fit.toString());
+		System.setProperty(MixinStubRebind.WRAP_METHOD_PROPERTY, "off");
+		MixinFit.Result off = MixinFit.evaluate(mixin, resolver);
+		assertEquals(MixinFit.Verdict.PARTIAL, off.verdict(), off.toString());
+	}
+
+	/**
+	 * Iris' two wraps on carrier stubs both call their original: the weather toggle on {@code WeatherEffectRenderer.render}
+	 * (NeoForge's caller passes a {@code LevelRenderState} the stub passes as {@code null}) and the glyph render type on
+	 * {@code GlyphRenderTypes.select}. A wrap that hands the call on passes the carrier's argument through with it, so it
+	 * moves without a guard, as an {@code @Inject} moves: it then runs for every call of the body.
+	 */
+	@Test void irisWrapsThatCallTheirOriginalMoveUnguarded() throws Exception {
+		Path jar = POPULAR.resolve("iris-fabric-1.11.4+mc26.2.jar");
+		ClassNode weather = merged("net/minecraft/client/renderer/WeatherEffectRenderer");
+		ClassNode weatherMixin = fromJar(jar, "net/irisshaders/iris/mixin/MixinWeatherRenderer");
+		MixinStubRebind.noteEcosystem(weatherMixin.name, Ecosystem.FABRIC);
+		assertEquals(1, MixinStubRebind.adapt(weatherMixin, name -> weather), "the render wrap; the particle one is on no stub");
+		assertEquals(List.of("render(Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/client/renderer/state/level/WeatherRenderState;"
+				+ "Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V"), selectors(weatherMixin, "iris$disableWeather"));
+		MethodNode weatherOuter = weatherMixin.methods.stream().filter(m -> m.name.equals("iris$disableWeather")).findFirst().orElseThrow();
+		assertFalse(calls(weatherOuter, "java/util/Objects", "equals"), "a wrap that calls its original is not guarded");
+		new Analyzer<>(new BasicVerifier()).analyze(weatherMixin.name, weatherOuter);
+
+		ClassNode glyphs = merged("net/minecraft/client/gui/font/GlyphRenderTypes");
+		ClassNode glyphMixin = fromJar(jar, "net/irisshaders/iris/mixin/entity_render_context/MixinGlyphRenderType");
+		MixinStubRebind.noteEcosystem(glyphMixin.name, Ecosystem.FABRIC);
+		assertEquals(1, MixinStubRebind.adapt(glyphMixin, name -> glyphs));
+		assertEquals(List.of("select(Lnet/minecraft/client/gui/Font$DisplayMode;Z)Lnet/minecraft/client/renderer/rendertype/RenderType;"),
+				selectors(glyphMixin, "iris$select"));
+		MethodNode glyphOuter = glyphMixin.methods.stream().filter(m -> m.name.equals("iris$select")).findFirst().orElseThrow();
+		assertEquals("(Lnet/minecraft/client/gui/Font$DisplayMode;Z" + OPERATION + ")Lnet/minecraft/client/renderer/rendertype/RenderType;",
+				glyphOuter.desc);
+		new Analyzer<>(new BasicVerifier()).analyze(glyphMixin.name, glyphOuter);
+	}
+
+	/**
+	 * What keeps a {@code @WrapMethod} on its stub: a stub that works an argument out (the flag's {@code Predicate}), a
+	 * handler with sugar other than {@code @Share}, and a replacing handler where the stub passes a constant that cannot
+	 * be compared (Language's no-op lambda) — the body could not tell a carrier's own call from vanilla's. The same wrap
+	 * calling its original moves.
+	 */
+	@Test void aWrapMethodMovesOnlyWhereTheCallItStandsForIsKnown() throws Exception {
+		ClassNode fluid = merged(FLUID);
+		ClassNode computed = wrapMethod("com/example/FluidWrap", FLUID, "update", "(" + ENTITY + "Z" + OPERATION + ")V", false, true);
+		MixinStubRebind.noteEcosystem(computed.name, Ecosystem.FABRIC);
+		assertEquals(0, MixinStubRebind.adapt(computed, name -> fluid), "a computed stub");
+
+		ClassNode language = merged("net/minecraft/locale/Language");
+		String load = "(Ljava/io/InputStream;Ljava/util/function/BiConsumer;" + OPERATION + ")V";
+		ClassNode replacing = wrapMethod("com/example/LanguageWrap", "net/minecraft/locale/Language", "loadFromJson", load, true, false);
+		MixinStubRebind.noteEcosystem(replacing.name, Ecosystem.FABRIC);
+		assertEquals(0, MixinStubRebind.adapt(replacing, name -> language), "a replacing wrap where the stub passes a lambda");
+		ClassNode passing = wrapMethod("com/example/LanguageWrap", "net/minecraft/locale/Language", "loadFromJson", load, true, true);
+		MixinStubRebind.noteEcosystem(passing.name, Ecosystem.FABRIC);
+		assertEquals(1, MixinStubRebind.adapt(passing, name -> language), "the same wrap calling its original");
+		assertEquals(List.of("loadFromJson(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/util/function/BiConsumer;)V"),
+				selectors(passing, "wrap"));
+
+		ClassNode local = wrapMethod("com/example/LanguageWrap", "net/minecraft/locale/Language", "loadFromJson",
+				"(Ljava/io/InputStream;Ljava/util/function/BiConsumer;" + OPERATION + "Ljava/lang/String;)V", true, true);
+		@SuppressWarnings("unchecked")
+		List<AnnotationNode>[] parameters = new List[4];
+		parameters[3] = new java.util.ArrayList<>(List.of(named(LOCAL, "string")));
+		local.methods.getFirst().invisibleParameterAnnotations = parameters;
+		MixinStubRebind.noteEcosystem(local.name, Ecosystem.FABRIC);
+		assertEquals(0, MixinStubRebind.adapt(local, name -> language), "a @Local on a @WrapMethod");
+	}
+
+	/** A {@code @WrapMethod} handler; {@code callsOriginal}: its body loads its {@code Operation} (and returns). */
+	private static ClassNode wrapMethod(String name, String target, String selector, String desc, boolean isStatic, boolean callsOriginal) {
+		AnnotationNode injector = new AnnotationNode(WRAP_METHOD);
+		injector.values = new java.util.ArrayList<>(List.of("method", new java.util.ArrayList<>(List.of(selector))));
+		ClassNode mixin = synthetic(name, target, "wrap", desc, isStatic, injector);
+		MethodNode handler = mixin.methods.getFirst();
+		Type[] params = Type.getArgumentTypes(desc);
+		int slot = isStatic ? 0 : 1, operation = -1;
+		for (Type param : params) {
+			if (param.getDescriptor().equals(OPERATION)) operation = slot;
+			slot += param.getSize();
+		}
+		if (callsOriginal) {
+			handler.instructions.add(new VarInsnNode(Opcodes.ALOAD, operation));
+			handler.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.POP));
+		}
+		handler.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		handler.maxLocals = slot;
+		handler.maxStack = 1;
+		return mixin;
+	}
+
+	private static boolean calls(MethodNode method, String owner, String name) {
+		return Arrays.stream(method.instructions.toArray()).anyMatch(i -> i instanceof MethodInsnNode call
+				&& call.owner.equals(owner) && call.name.equals(name));
 	}
 
 	private static ClassNode conduit(String desc, String local, int ordinal) {

@@ -16,8 +16,12 @@ import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.InvokeDynamicInsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.LocalVariableNode;
 import org.objectweb.asm.tree.MethodInsnNode;
@@ -70,7 +74,12 @@ import net.forbric.kernel.util.ForbricLog;
  *   <li>every {@code INVOKE}/{@code FIELD}/{@code NEW} anchor absent from the stub and present in the delegate
  *       ({@code HEAD}, {@code RETURN} and {@code TAIL} are equivalent on both: the stub returns what the delegate
  *       returns);</li>
- *   <li>{@code @Inject} capturing nothing or exactly the stub's arguments, no locals capture; a MixinExtras
+ *   <li>{@code @Inject} capturing nothing or exactly the stub's arguments, no locals capture — a captured argument the
+ *       stub does not pass on as itself only when the handler's code never loads it, and the outer hands it its type's
+ *       zero: subtle-effects' fluid-height hook captures {@code EntityFluidInteraction.update(Entity, boolean)}'s flag,
+ *       which the stub wraps in the {@code Predicate} the body takes, and never reads it; left on the stub, its
+ *       {@code accumulateCurrent} anchor was missing ({@code -Dforbric.mixinStubRebind.unreadArgs=off} keeps such a
+ *       handler on the stub); a MixinExtras
  *       {@code @Local} by a name the delegate's local variable table has in that type, or by its type alone (no name,
  *       ordinal, index or argsOnly) when, at every {@code INVOKE}/{@code FIELD} anchor in the delegate, exactly one
  *       local slot is of that type as Mixin's own walk down the method types it, the table names it there and that
@@ -115,7 +124,16 @@ import net.forbric.kernel.util.ForbricLog;
  *       {@code argsOnly} one at {@code HEAD}, by its ordinal among the arguments of its type, moves when the stub hands
  *       that argument to the delegate unchanged as the one the same ordinal picks there ({@link #headArgumentMoved}):
  *       architectury's tooltip position modifiers on vanilla's {@code tooltip}.
- *       {@code -Dforbric.mixinStubRebind.modifyVariable=off} leaves these where they are.</li>
+ *       {@code -Dforbric.mixinStubRebind.modifyVariable=off} leaves these where they are;</li>
+ *   <li>a MixinExtras {@code @WrapMethod} — the wrap of the whole method vanilla's signature named — only off a stub
+ *       that works nothing out (every stub argument reaches the body unchanged, the body's others are constants), with
+ *       a handler of the stub's arguments, its {@code Operation} and {@code @Share}s ({@link #wrapPlan}). The outer takes
+ *       the body's arguments and hands the handler the stub's with an {@code Operation} that passes the body's others on
+ *       as the call passed them. A handler that never loads its {@code Operation} replaces the method, so it runs only for
+ *       calls that pass what the stub passes, compared at run time, and moves only where each such constant can be
+ *       compared: Sodium's side-face baking on {@code ItemModelGenerator.bakeSideFaces}, a stub nothing calls, never ran,
+ *       and now runs for every vanilla-equivalent call while NeoForge's calls with face data of their own keep its body.
+ *       {@code -Dforbric.mixinStubRebind.wrapMethod=off} leaves these where they are.</li>
  * </ul>
  * {@code -Dforbric.mixinStubRebind=off} leaves every selector as compiled.
  */
@@ -150,6 +168,13 @@ public final class MixinStubRebind {
 	public static final String CANCELLABLE_PROPERTY = "forbric.mixinStubRebind.cancellable";
 	/** {@code -Dforbric.mixinStubRebind.slice=off}: a {@code @ModifyVariable} with a slice stays on the stub. */
 	public static final String SLICE_PROPERTY = "forbric.mixinStubRebind.slice";
+	/**
+	 * {@code -Dforbric.mixinStubRebind.unreadArgs=off}: an {@code @Inject} capturing a stub argument the body is not
+	 * handed stays on the stub even when the handler never reads it, as before.
+	 */
+	public static final String UNREAD_ARGS_PROPERTY = "forbric.mixinStubRebind.unreadArgs";
+	/** {@code -Dforbric.mixinStubRebind.wrapMethod=off}: no {@code @WrapMethod} moves off a stub, as before. */
+	public static final String WRAP_METHOD_PROPERTY = "forbric.mixinStubRebind.wrapMethod";
 
 	private static boolean cancellableEnabled() {
 		return !"off".equalsIgnoreCase(System.getProperty(CANCELLABLE_PROPERTY, "on"));
@@ -157,6 +182,14 @@ public final class MixinStubRebind {
 
 	private static boolean sliceEnabled() {
 		return !"off".equalsIgnoreCase(System.getProperty(SLICE_PROPERTY, "on"));
+	}
+
+	private static boolean unreadArgsEnabled() {
+		return !"off".equalsIgnoreCase(System.getProperty(UNREAD_ARGS_PROPERTY, "on"));
+	}
+
+	private static boolean wrapMethodEnabled() {
+		return !"off".equalsIgnoreCase(System.getProperty(WRAP_METHOD_PROPERTY, "on"));
 	}
 
 	private static final String INJECT = "Lorg/spongepowered/asm/mixin/injection/Inject;";
@@ -173,6 +206,7 @@ public final class MixinStubRebind {
 	private static final String MODIFY_ARGS = "Lorg/spongepowered/asm/mixin/injection/ModifyArgs;";
 	private static final String WRAP_OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;";
 	private static final String OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;";
+	private static final String WRAP_METHOD = "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;";
 	/** Kinds whose own contract is ONE value: the one they modify, or {@code @ModifyArgs}' {@code Args}. */
 	private static final Set<String> ONE_VALUE = Set.of(
 			"Lcom/llamalad7/mixinextras/injector/ModifyReturnValue;",
@@ -476,9 +510,15 @@ public final class MixinStubRebind {
 	 * @param variableIndex for a {@code @ModifyVariable} discriminated by ordinal alone, the delegate slot that holds the
 	 *                      native local it picks (written as its {@code index}, the ordinal dropped), {@link #ORDINAL_KEPT}
 	 *                      when it moves with its ordinal; -1 otherwise
+	 * @param unread     the stub's arguments a capturing {@code @Inject} never reads and the body is not handed: the outer
+	 *                   passes their type's zero
+	 * @param wrapsMethod a {@code @WrapMethod}, moved through {@link #wrapShim}
+	 * @param guard      for a {@code @WrapMethod} that never calls its original, each body argument the stub fills with a
+	 *                   constant (by its position) and that constant: the handler runs only for calls that pass it
 	 */
 	private record Plan(AnnotationNode injector, MethodNode stub, Delegation delegation, boolean captures, List<String> shares,
-			Map<Integer, Integer> pins, int variableIndex, int level) {
+			Map<Integer, Integer> pins, int variableIndex, int level, List<Integer> unread, boolean wrapsMethod,
+			Map<Integer, AbstractInsnNode> guard) {
 	}
 
 	/** {@link #ordinalLocalPinned}'s answer for a {@code @ModifyVariable} that moves keeping its ordinal, unpinned. */
@@ -500,7 +540,9 @@ public final class MixinStubRebind {
 		boolean captures = plan.captures();
 		String selector = delegate.name + delegate.desc;
 		MethodNode carrier = handler;
-		if (captures) {
+		if (plan.wrapsMethod()) {
+			carrier = wrapShim(mixin, handler, injector, delegate, delegation.positions(), stubParams.length, plan.guard());
+		} else if (captures) {
 			carrier = shim(mixin, handler, injector, delegate, delegation.positions(), stubParams.length);
 		}
 		for (int i = 0; i + 1 < injector.values.size(); i += 2) {
@@ -534,9 +576,24 @@ public final class MixinStubRebind {
 					+ "would come first", mixin.name.replace('/', '.'), handler.name, target.name.replace('/', '.'), delegate.name, delegate.desc,
 					plan.variableIndex());
 		}
+		StringBuilder shape = new StringBuilder();
+		if (captures) shape.append("; the handler still receives the stub's arguments");
+		for (int unread : plan.unread()) {
+			shape.append("; the handler never reads the stub's argument ").append(unread).append(" (")
+					.append(stubParams[unread].getClassName()).append("), which the body is not handed, and is passed its type's zero");
+		}
+		if (plan.wrapsMethod()) {
+			shape.append("; the wrap is handed the stub's arguments and an original that passes the body's other arguments on");
+			if (!plan.guard().isEmpty()) {
+				shape.append(" — it never calls that original, so it runs only for calls that pass the body what the stub passes "
+						+ "(argument").append(plan.guard().size() == 1 ? " " : "s ")
+						.append(String.join(", ", plan.guard().keySet().stream().sorted().map(String::valueOf).toList()))
+						.append("), and any other call runs the body as it is");
+			}
+		}
 		ForbricLog.info("[Forbric/Mixin] %s: %s now targets %s.%s%s — Mixin bound its selector to the carrier-added stub %s, "
-				+ "which only forwards to it%s%s", mixin.name.replace('/', '.'), handler.name, target.name.replace('/', '.'),
-				delegate.name, delegate.desc, stub.desc, captures ? "; the handler still receives the stub's arguments" : "",
+				+ "which only forwards to it%s%s", mixin.name.replace('/', '.'), carrier.name, target.name.replace('/', '.'),
+				delegate.name, delegate.desc, stub.desc, shape,
 				ecosystem == Ecosystem.FABRIC ? "" : "; a " + ecosystem.displayName() + " mod, and " + ecosystem.displayName()
 						+ "'s own class runs that selector on the body");
 		return carrier;
@@ -556,8 +613,10 @@ public final class MixinStubRebind {
 		if (injector == null) return null;
 		boolean inject = INJECT.equals(injector.desc);
 		boolean variable = MODIFY_VARIABLE.equals(injector.desc);
+		boolean wrapsMethod = WRAP_METHOD.equals(injector.desc);
 		if (variable && !modifyVariableEnabled()) return null;
-		if (!inject && !variable && !MixinRetarget.AT_DRIVEN.contains(injector.desc)) return null;
+		if (wrapsMethod && !wrapMethodEnabled()) return null;
+		if (!inject && !variable && !wrapsMethod && !MixinRetarget.AT_DRIVEN.contains(injector.desc)) return null;
 		if (MixinFit.value(injector, "locals") != null) return null;
 		// A slice only on a @ModifyVariable whose local is pinned by value (ordinalLocalPinned proves the slice too).
 		if (MixinFit.value(injector, "slice") != null && !variable) return null;
@@ -577,6 +636,7 @@ public final class MixinStubRebind {
 		// And only where the mod's own platform ran this selector on code: a NeoForge mod on NeoForge's stub was
 		// compiled against the stub and gets exactly that.
 		if (row == null || !row.moves(ecosystem, pinned.desc() == null)) return null;
+		if (wrapsMethod) return wrapPlan(handler, injector, target, stub, delegation, level);
 
 		List<AnnotationNode> points = MixinFit.atNodes(injector);
 		if (points.isEmpty()) return null;
@@ -675,10 +735,119 @@ public final class MixinStubRebind {
 		}
 
 		boolean captures = inject && plain - 1 == stubParams.length && stubParams.length > 0;
+		List<Integer> unread = new ArrayList<>();
 		if (captures) {
-			for (int i = 0; i < stubParams.length; i++) if (delegation.positions()[i] < 0) return null;
+			// A captured argument the body is not handed as itself (EntityFluidInteraction.update wraps its flag in the
+			// Predicate the body takes) keeps the handler on the stub only when the handler reads it: one that never loads
+			// it is handed its type's zero, and nothing it does can tell.
+			for (int i = 0; i < stubParams.length; i++) {
+				if (delegation.positions()[i] >= 0) continue;
+				if (!unreadArgsEnabled() || !neverReads(handler, i)) return null;
+				unread.add(i);
+			}
 		}
-		return new Plan(injector, stub, delegation, captures, List.copyOf(shares), Map.copyOf(pins), variableIndex, level);
+		return new Plan(injector, stub, delegation, captures, List.copyOf(shares), Map.copyOf(pins), variableIndex, level,
+				List.copyOf(unread), false, Map.of());
+	}
+
+	/** Whether {@code handler}'s code never loads, stores or increments its {@code parameter}: proved on its bytecode. */
+	private static boolean neverReads(MethodNode handler, int parameter) {
+		if (handler.instructions == null || handler.instructions.size() == 0) return false;
+		int slot = MixinCallbackProofs.slots(handler)[parameter];
+		if (!MixinCallbackProofs.unread(handler, slot)) return false;
+		return Type.getArgumentTypes(handler.desc)[parameter].getSize() == 1 || MixinCallbackProofs.unread(handler, slot + 1);
+	}
+
+	/**
+	 * The move of a MixinExtras {@code @WrapMethod} bound to a stub: the wrap of the whole method vanilla's signature
+	 * named. Taken only when the call it was written for is known on the body: a PURE stub, nothing worked out — every
+	 * stub argument reaches the body unchanged and the body's other arguments are constants the stub passes — and a handler
+	 * of the stub's arguments, its {@code Operation} and nothing after but {@code @Share}s in the mixin's own namespace
+	 * ({@code @Local} and the rest read the stub's frame, which a wrap of the body does not have).
+	 *
+	 * <p>A handler that never loads its {@code Operation} replaces the method outright: it cannot hand the body the
+	 * arguments the carrier added, so it may stand only for calls that pass what the stub passes. It moves only when every
+	 * such constant can be compared ({@link #comparableConstants}), and the outer checks them before it calls the handler
+	 * (Sodium's side-face baking on {@code ItemModelGenerator.bakeSideFaces}, whose stub passes
+	 * {@code ExtraFaceData.DEFAULT}: NeoForge's own calls with other face data keep NeoForge's body). One that loads it
+	 * hands the call on, with the carrier's arguments as the call passed them, and moves without a guard, as an
+	 * {@code @Inject} moves (Iris' weather toggle on {@code WeatherEffectRenderer.render}).
+	 */
+	private static Plan wrapPlan(MethodNode handler, AnnotationNode injector, ClassNode target, MethodNode stub,
+			Delegation delegation, int level) {
+		if (delegation.computed() || delegation.sources() == null) return null;
+		for (int position : delegation.positions()) if (position < 0) return null;
+		for (int source : delegation.sources()) if (source < 0 && source != CONSTANT) return null;
+		if (((handler.access & Opcodes.ACC_STATIC) != 0) != ((stub.access & Opcodes.ACC_STATIC) != 0)) return null;
+		Type[] params = Type.getArgumentTypes(handler.desc);
+		Type[] stubParams = Type.getArgumentTypes(stub.desc);
+		int operation = stubParams.length;
+		if (params.length <= operation || !Arrays.equals(Arrays.copyOf(params, operation), stubParams)
+				|| !OPERATION.equals(params[operation].getDescriptor())
+				|| !Type.getReturnType(handler.desc).equals(Type.getReturnType(stub.desc))) return null;
+		for (int i = 0; i <= operation; i++) if (trailingSugar(handler, i)) return null;
+		List<String> shares = new ArrayList<>();
+		for (int i = operation + 1; i < params.length; i++) {
+			AnnotationNode share = sugar(handler, i, SHARE);
+			String key = share == null ? null : MixinFit.asString(MixinFit.value(share, "value"));
+			if (!sharedEnabled() || key == null || MixinFit.value(share, "namespace") != null) return null;
+			shares.add(key);
+		}
+		Map<Integer, AbstractInsnNode> guard = Map.of();
+		if (handler.instructions == null || handler.instructions.size() == 0
+				|| MixinCallbackProofs.unread(handler, MixinCallbackProofs.slots(handler)[operation])) {
+			guard = comparableConstants(target, stub, delegation);
+			if (guard == null) return null;
+		}
+		return new Plan(injector, stub, delegation, false, List.copyOf(shares), Map.of(), -1, level, List.of(), true, guard);
+	}
+
+	/**
+	 * For each body argument {@code stub} fills with a constant, by its position, the one instruction that pushes it — a
+	 * {@code null}, a numeric or string literal, a class literal or a static field, which the outer can compare a call's
+	 * argument with — or null when a constant is anything else (a lambda, a factory call, a construction) or the stub
+	 * cannot be read.
+	 */
+	static Map<Integer, AbstractInsnNode> comparableConstants(ClassNode target, MethodNode stub, Delegation delegation) {
+		MethodNode delegate = delegation.delegate();
+		int[] sources = delegation.sources();
+		if (sources == null) return null;
+		org.objectweb.asm.tree.analysis.Frame<org.objectweb.asm.tree.analysis.SourceValue>[] frames = MixinCallbackProofs.sources(target.name, stub);
+		if (frames == null) return null;
+		int at = -1;
+		for (int i = 0; i < stub.instructions.size(); i++) {
+			if (stub.instructions.get(i) instanceof MethodInsnNode call && call.owner.equals(target.name)
+					&& call.name.equals(delegate.name) && call.desc.equals(delegate.desc)) {
+				if (at >= 0) return null;
+				at = i;
+			}
+		}
+		if (at < 0 || frames[at] == null) return null;
+		org.objectweb.asm.tree.analysis.Frame<org.objectweb.asm.tree.analysis.SourceValue> frame = frames[at];
+		int receiver = (stub.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+		if (frame.getStackSize() < receiver + sources.length) return null;
+		int base = frame.getStackSize() - sources.length;
+		Map<Integer, AbstractInsnNode> constants = new java.util.TreeMap<>();
+		for (int j = 0; j < sources.length; j++) {
+			if (sources[j] != CONSTANT) continue;
+			java.util.Set<AbstractInsnNode> pushed = frame.getStack(base + j).insns;
+			if (pushed.size() != 1) return null;
+			AbstractInsnNode insn = pushed.iterator().next();
+			if (!comparable(insn)) return null;
+			constants.put(j, insn);
+		}
+		return constants;
+	}
+
+	private static boolean comparable(AbstractInsnNode insn) {
+		int op = insn.getOpcode();
+		if (op >= Opcodes.ACONST_NULL && op <= Opcodes.DCONST_1 || op == Opcodes.BIPUSH || op == Opcodes.SIPUSH) return true;
+		if (insn instanceof FieldInsnNode && op == Opcodes.GETSTATIC) return true;
+		if (insn instanceof LdcInsnNode ldc) {
+			return ldc.cst instanceof Number || ldc.cst instanceof String
+					|| ldc.cst instanceof Type type && (type.getSort() == Type.OBJECT || type.getSort() == Type.ARRAY);
+		}
+		return false;
 	}
 
 	/**
@@ -852,7 +1021,9 @@ public final class MixinStubRebind {
 		for (int i = 0; i < outerParams.size(); i++) { slots[i] = slot; slot += outerParams.get(i).getSize(); }
 		if (!handlerStatic) outer.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
 		for (int i = 0; i < stubCount; i++) {
-			outer.instructions.add(new VarInsnNode(outerParams.get(positions[i]).getOpcode(Opcodes.ILOAD), slots[positions[i]]));
+			// An argument the body is not handed: plan proved the handler never reads it.
+			if (positions[i] < 0) zero(outer.instructions, params[i]);
+			else outer.instructions.add(new VarInsnNode(outerParams.get(positions[i]).getOpcode(Opcodes.ILOAD), slots[positions[i]]));
 		}
 		for (int i = delegateParams.length; i < outerParams.size(); i++) {
 			outer.instructions.add(new VarInsnNode(outerParams.get(i).getOpcode(Opcodes.ILOAD), slots[i]));
@@ -864,13 +1035,169 @@ public final class MixinStubRebind {
 				handler.desc));
 		outer.instructions.add(new InsnNode(Type.getReturnType(handler.desc).getOpcode(Opcodes.IRETURN)));
 		outer.maxLocals = slot;
-		outer.maxStack = slot + 2;
+		outer.maxStack = slot + 2 + stubCount * 2;
 		handler.name = inner;
 		handler.visibleAnnotations = without(handler.visibleAnnotations, injector.desc);
 		handler.invisibleAnnotations = without(handler.invisibleAnnotations, injector.desc);
 		handler.visibleParameterAnnotations = null;
 		handler.invisibleParameterAnnotations = null;
 		return outer;
+	}
+
+	private static final String RUNTIME_OPERATIONS = "net/forbric/kernel/runtime/KernelWrapOperations";
+
+	/**
+	 * The outer handler for a {@code @WrapMethod} moved off a stub: the delegate's parameters, its {@code Operation} and the
+	 * handler's {@code @Share}s in. The handler is handed the stub's arguments, read off the delegate's where the stub passes
+	 * them, and an {@code Operation} of the stub's shape ({@code KernelWrapOperations.reordered}): what the handler passes it
+	 * goes to the body in the stub's places, and the body's other arguments are the ones this call passed. So
+	 * {@code original.call(...)} runs the body once per call the handler makes, with what it changed.
+	 *
+	 * <p>With a {@code guard} the outer first compares each of those other arguments with the constant the stub passes
+	 * there; on any difference the call is the carrier's own, and the outer runs the body through the real
+	 * {@code Operation} with this call's arguments, without the handler.
+	 */
+	private static MethodNode wrapShim(ClassNode mixin, MethodNode handler, AnnotationNode injector, MethodNode delegate,
+			int[] positions, int stubCount, Map<Integer, AbstractInsnNode> guard) {
+		boolean handlerStatic = (handler.access & Opcodes.ACC_STATIC) != 0;
+		Type[] params = Type.getArgumentTypes(handler.desc);
+		Type[] delegateParams = Type.getArgumentTypes(delegate.desc);
+		Type returns = Type.getReturnType(handler.desc);
+		List<Type> outerParams = new ArrayList<>(Arrays.asList(delegateParams));
+		outerParams.addAll(Arrays.asList(params).subList(stubCount, params.length));   // the Operation, then any @Share
+		MethodNode outer = new MethodNode(Opcodes.ASM9, handler.access, handler.name,
+				Type.getMethodDescriptor(returns, outerParams.toArray(Type[]::new)), null, null);
+		outer.visibleAnnotations = handler.visibleAnnotations == null ? null : new ArrayList<>(handler.visibleAnnotations);
+		outer.invisibleAnnotations = handler.invisibleAnnotations == null ? null : new ArrayList<>(handler.invisibleAnnotations);
+		int shift = delegateParams.length - stubCount;
+		outer.visibleParameterAnnotations = shifted(handler.visibleParameterAnnotations, stubCount, shift, outerParams.size());
+		outer.invisibleParameterAnnotations = shifted(handler.invisibleParameterAnnotations, stubCount, shift, outerParams.size());
+		int[] slots = new int[outerParams.size()];
+		int slot = handlerStatic ? 0 : 1;
+		for (int i = 0; i < outerParams.size(); i++) { slots[i] = slot; slot += outerParams.get(i).getSize(); }
+		int operation = slots[delegateParams.length];
+		InsnList code = outer.instructions;
+
+		LabelNode asItIs = guard.isEmpty() ? null : new LabelNode();
+		for (Map.Entry<Integer, AbstractInsnNode> constant : guard.entrySet()) {
+			Type type = delegateParams[constant.getKey()];
+			code.add(new VarInsnNode(type.getOpcode(Opcodes.ILOAD), slots[constant.getKey()]));
+			code.add(constant.getValue().clone(Map.of()));
+			switch (type.getSort()) {
+				case Type.BOOLEAN, Type.CHAR, Type.BYTE, Type.SHORT, Type.INT -> code.add(new JumpInsnNode(Opcodes.IF_ICMPNE, asItIs));
+				case Type.LONG -> { code.add(new InsnNode(Opcodes.LCMP)); code.add(new JumpInsnNode(Opcodes.IFNE, asItIs)); }
+				case Type.FLOAT -> { code.add(new InsnNode(Opcodes.FCMPL)); code.add(new JumpInsnNode(Opcodes.IFNE, asItIs)); }
+				case Type.DOUBLE -> { code.add(new InsnNode(Opcodes.DCMPL)); code.add(new JumpInsnNode(Opcodes.IFNE, asItIs)); }
+				default -> {
+					code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/util/Objects", "equals",
+							"(Ljava/lang/Object;Ljava/lang/Object;)Z", false));
+					code.add(new JumpInsnNode(Opcodes.IFEQ, asItIs));
+				}
+			}
+		}
+
+		// handler(stub's arguments, KernelWrapOperations.reordered(original, no receiver, "positions", this call's arguments), shares…)
+		if (!handlerStatic) code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		for (int i = 0; i < stubCount; i++) {
+			code.add(new VarInsnNode(outerParams.get(positions[i]).getOpcode(Opcodes.ILOAD), slots[positions[i]]));
+		}
+		code.add(new VarInsnNode(Opcodes.ALOAD, operation));
+		code.add(new InsnNode(Opcodes.ICONST_0));
+		code.add(new LdcInsnNode(String.join(",", Arrays.stream(positions).mapToObj(Integer::toString).toList())));
+		java.util.BitSet mapped = new java.util.BitSet();
+		for (int position : positions) mapped.set(position);
+		arguments(code, delegateParams, slots, mapped);
+		code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RUNTIME_OPERATIONS, "reordered",
+				"(" + OPERATION + "ZLjava/lang/String;[Ljava/lang/Object;)" + OPERATION, false));
+		for (int i = delegateParams.length + 1; i < outerParams.size(); i++) {
+			code.add(new VarInsnNode(outerParams.get(i).getOpcode(Opcodes.ILOAD), slots[i]));
+		}
+		String inner = MixinHandlerShim.asideName(mixin.name, handler.name, MixinHandlerShim.INNER_SUFFIX);
+		code.add(MixinHandlerShim.callOwn(mixin, handlerStatic, inner, handler.desc));
+		code.add(new InsnNode(returns.getOpcode(Opcodes.IRETURN)));
+
+		if (asItIs != null) {
+			// The carrier's own call: the body (or the next wrap inward) as the call made it, without the handler.
+			code.add(asItIs);
+			code.add(new FrameNode(Opcodes.F_SAME, 0, null, 0, null));
+			code.add(new VarInsnNode(Opcodes.ALOAD, operation));
+			arguments(code, delegateParams, slots, new java.util.BitSet());
+			code.add(new MethodInsnNode(Opcodes.INVOKEINTERFACE, OPERATION.substring(1, OPERATION.length() - 1), "call",
+					"([Ljava/lang/Object;)Ljava/lang/Object;", true));
+			if (returns.getSort() == Type.VOID) {
+				code.add(new InsnNode(Opcodes.POP));
+			} else {
+				unbox(code, returns);
+			}
+			code.add(new InsnNode(returns.getOpcode(Opcodes.IRETURN)));
+		}
+		outer.maxLocals = slot;
+		outer.maxStack = 8 + slot * 2;
+		handler.name = inner;
+		handler.visibleAnnotations = without(handler.visibleAnnotations, injector.desc);
+		handler.invisibleAnnotations = without(handler.invisibleAnnotations, injector.desc);
+		handler.visibleParameterAnnotations = null;
+		handler.invisibleParameterAnnotations = null;
+		return outer;
+	}
+
+	/** A new {@code Object[]} of {@code types.length} holding each argument not in {@code skipped}, boxed, in its place. */
+	private static void arguments(InsnList code, Type[] types, int[] slots, java.util.BitSet skipped) {
+		pushInt(code, types.length);
+		code.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+		for (int j = 0; j < types.length; j++) {
+			if (skipped.get(j)) continue;
+			code.add(new InsnNode(Opcodes.DUP));
+			pushInt(code, j);
+			code.add(new VarInsnNode(types[j].getOpcode(Opcodes.ILOAD), slots[j]));
+			String wrapper = wrapper(types[j]);
+			if (wrapper != null) {
+				code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, wrapper, "valueOf", "(" + types[j].getDescriptor() + ")L" + wrapper + ";", false));
+			}
+			code.add(new InsnNode(Opcodes.AASTORE));
+		}
+	}
+
+	/** The {@code Object} on the stack as {@code type}: cast, and unboxed for a primitive. */
+	private static void unbox(InsnList code, Type type) {
+		String wrapper = wrapper(type);
+		if (wrapper == null) {
+			code.add(new TypeInsnNode(Opcodes.CHECKCAST, type.getSort() == Type.ARRAY ? type.getDescriptor() : type.getInternalName()));
+			return;
+		}
+		code.add(new TypeInsnNode(Opcodes.CHECKCAST, wrapper));
+		code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, wrapper, type.getClassName() + "Value", "()" + type.getDescriptor(), false));
+	}
+
+	/** Pushes the zero (or null) of {@code type}. */
+	private static void zero(InsnList code, Type type) {
+		code.add(new InsnNode(switch (type.getSort()) {
+			case Type.BOOLEAN, Type.CHAR, Type.BYTE, Type.SHORT, Type.INT -> Opcodes.ICONST_0;
+			case Type.LONG -> Opcodes.LCONST_0;
+			case Type.FLOAT -> Opcodes.FCONST_0;
+			case Type.DOUBLE -> Opcodes.DCONST_0;
+			default -> Opcodes.ACONST_NULL;
+		}));
+	}
+
+	private static String wrapper(Type type) {
+		return switch (type.getSort()) {
+			case Type.BOOLEAN -> "java/lang/Boolean";
+			case Type.BYTE -> "java/lang/Byte";
+			case Type.CHAR -> "java/lang/Character";
+			case Type.SHORT -> "java/lang/Short";
+			case Type.INT -> "java/lang/Integer";
+			case Type.LONG -> "java/lang/Long";
+			case Type.FLOAT -> "java/lang/Float";
+			case Type.DOUBLE -> "java/lang/Double";
+			default -> null;
+		};
+	}
+
+	private static void pushInt(InsnList code, int value) {
+		if (value >= -1 && value <= 5) code.add(new InsnNode(Opcodes.ICONST_0 + value));
+		else if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) code.add(new org.objectweb.asm.tree.IntInsnNode(Opcodes.BIPUSH, value));
+		else code.add(new org.objectweb.asm.tree.IntInsnNode(Opcodes.SIPUSH, value));
 	}
 
 	/**

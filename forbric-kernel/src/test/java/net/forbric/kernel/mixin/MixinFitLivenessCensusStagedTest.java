@@ -85,9 +85,9 @@ class MixinFitLivenessCensusStagedTest {
 	 * as Mixin sees it (the vanilla twins first). A PARTIAL that stays PARTIAL gained a "never runs" line. The FIT → PARTIAL
 	 * moves sit on methods nothing in NeoForge's game calls and vanilla's does (uncalled-methods.txt): {@code
 	 * Hud.extractHotbarAndDecorations} (NeoForge's HUD layers replaced its one caller; the method is a vanilla twin),
-	 * {@code LivingEntity.trapdoorUsableAsLadder} ({@code CommonHooks.isLivingOnLadder}), {@code ItemModelGenerator
-	 * .bakeSideFaces} and {@code CropBlock.getGrowthSpeed(Block, …)} (vanilla's signatures kept beside NeoForge's overloads,
-	 * which NeoForge's callers call; getGrowthSpeed is a vanilla twin), {@code ScreenEffectRenderer.getViewBlockingState}
+	 * {@code LivingEntity.trapdoorUsableAsLadder} ({@code CommonHooks.isLivingOnLadder}), {@code CropBlock.getGrowthSpeed(Block,
+	 * …)} (vanilla's signature kept beside NeoForge's overload, which NeoForge's callers call; a vanilla twin),
+	 * {@code ScreenEffectRenderer.getViewBlockingState}
 	 * (its callers replaced outright), and NeoForge's renamed tooltip body {@code ItemStack.addDetailsToTooltipComponents},
 	 * which nothing calls: R3 moves malilib's last tooltip hook and trinkets' attribute-line hook there (carrier-renames.txt
 	 * marks it UNCALLED), where they bind and never run.
@@ -98,7 +98,10 @@ class MixinFitLivenessCensusStagedTest {
 	 * health events at the start and end of {@code Hud.extractPlayerHealth}, whose four pieces NeoForge draws as layers, are
 	 * judged where MixinSplitBodyEdges moves them and are not on the list ({@code -Dforbric.splitBodyEdges=off} puts them on
 	 * it). PuzzlesLib's hooks on the dead {@code ServerExplosion.hurtEntities()}, {@code EffectsInInventory.extractText} and
-	 * {@code Block.tryDropExperience} are moved or relayed (MixinStubRebind, UncalledValueRelay) and are not on it either.
+	 * {@code Block.tryDropExperience} are moved or relayed (MixinStubRebind, UncalledValueRelay) and are not on it either;
+	 * nor is Sodium's {@code @WrapMethod} on vanilla's {@code ItemModelGenerator.bakeSideFaces}, a carrier stub nothing calls,
+	 * which MixinStubRebind moves to NeoForge's five-argument body ({@code -Dforbric.mixinStubRebind.wrapMethod=off} puts it
+	 * back, FIT → PARTIAL, in the three packs that carry sodium-fabric).
 	 *
 	 * <p>Changes from the merged base's pins (Stage 4 C4): fabric-registry-sync's RegistryDataLoaderMixin left the list —
 	 * vanilla's private four-argument {@code RegistryDataLoader.load} is not in NeoForge's base at all (a native-only row,
@@ -114,13 +117,13 @@ class MixinFitLivenessCensusStagedTest {
 			"fabric-renderer-api-v1.mixins.json:block.particle.ScreenEffectRendererMixin FIT -> PARTIAL",
 			"fabric-rendering-v1.mixins.json:HudMixin PARTIAL -> PARTIAL",
 			"mixins.malilib.json:item.MixinItemStack FIT -> PARTIAL",
-			"sodium-fabric.mixins.json:features.render.model.ItemModelGeneratorMixin FIT -> PARTIAL",
 			"trinkets.fabric.mixins.json:ItemStackMixin FIT -> PARTIAL");
 	/**
 	 * The same, counted per pack: one mixin changes in every pack that carries it. 30 on the merged base; 25 on NeoForge's
-	 * own base, where fabric-registry-sync's hook (in five packs) is no liveness change (see {@link #EXPECTED}).
+	 * own base, where fabric-registry-sync's hook (in five packs) is no liveness change (see {@link #EXPECTED}); 22 since
+	 * Sodium's side-face wrap (in three packs) moves to the body (MixinStubRebind's {@code @WrapMethod} move).
 	 */
-	private static final int EXPECTED_IN_PACKS = 25;
+	private static final int EXPECTED_IN_PACKS = 22;
 
 	/** The staged base's native references, bound for the census as ForbricMixinService.bind binds them before Mixin starts. */
 	private net.forbric.kernel.classloading.ForbricClassLoader references;
