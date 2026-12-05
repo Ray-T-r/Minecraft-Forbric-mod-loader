@@ -520,6 +520,14 @@ public final class KernelGuestMixinAdapter {
 							+ "loss of this base", MixinConfigOwners.describe(configName), mixin,
 							String.join(", ", fit.nativeAbsent()), NativeAbsentTargets.describe(platform));
 				}
+				if (!fit.unjudged().isEmpty()) {
+					// Informational too: what these injectors bind is decided when Mixin applies the mixin, by the resolver a
+					// library registered for the selector's id (MixinSquared's handler-of-handler) -- not judged here, and so
+					// neither kept nor left out for it; Mixin binds or skips them as it does natively.
+					ForbricLog.info("[Forbric/Mixin] guest mixin %s:%s names %s, which Mixin binds only when it applies the "
+							+ "mixin (a dynamic selector a library resolves, or a nested selection) — not judged here, left to "
+							+ "Mixin as natively", MixinConfigOwners.describe(configName), mixin, String.join(", ", fit.unjudged()));
+				}
 				if (!fit.shouldSuppress()) {
 					// An injector Mixin rejects outright fails this mixin whichever class its other misses are on, so one kept
 					// for a miss on another mod's class answers it first, as a PARTIAL one does below; what is left is judged

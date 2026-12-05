@@ -311,7 +311,7 @@ class NativeAbsentTargetsTest {
 	@Test void aSelectorThatIsNotAPlainNameStaysALoss() {
 		owned(Ecosystem.FABRIC);
 		List<String> kept = new java.util.ArrayList<>();
-		for (String selector : List.of("@MixinSquared:Handler", "populateCrashReport+", "populateCrashReport{1,}",
+		for (String selector : List.of("populateCrashReport+", "populateCrashReport{1,}",
 				"net.minecraft.world.level.block.entity.BlockEntity.populateCrashReport", "Lnet/example/Other;populateCrashReport")) {
 			CompatibilityFindings.reset();
 			Map<String, byte[]> classes = necShape(null, false, selector);
@@ -323,6 +323,12 @@ class NativeAbsentTargetsTest {
 			Map<String, byte[]> classes = necShape(null, false, selector);
 			assertEquals(List.of(), judge(json(""), classes, classes), selector + " is the plain name, and still kept");
 		}
+		// A dynamic selector is not answered for here either, and is no loss at all: what it binds, Mixin's resolver decides
+		// when it applies the mixin, so the injector is not judged and the mixin is kept (MixinFitSelectorGrammarTest).
+		CompatibilityFindings.reset();
+		Map<String, byte[]> dynamic = necShape(null, false, "@MixinSquared:Handler");
+		assertEquals(List.of(), judge(json(""), dynamic, dynamic), "a dynamic selector is left to Mixin");
+		assertFalse(confirmedRequired(), CompatibilityFindings.all().toString());
 	}
 
 	// --- the base the table speaks for ---------------------------------------------------------------------------------

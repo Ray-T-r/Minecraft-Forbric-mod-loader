@@ -9,8 +9,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.spongepowered.asm.mixin.injection.selectors.ElementNode;
 import org.spongepowered.asm.mixin.injection.selectors.ITargetSelector;
@@ -37,12 +40,15 @@ import net.forbric.kernel.util.Caught;
  * matching fewer than its minimum fails the injector. Selectors that bind the same method bind it once.
  *
  * <p>Null where Mixin would refuse the injector's selectors, and for what this does not model: a dynamic
- * {@code @Desc}/{@code @selector} target and a {@code ->} nested selection.
+ * {@code @Desc}/{@code @selector} target and a {@code ->} nested selection. {@link #unmodelled} tells the second from the
+ * first: a selector Mixin refuses binds nothing, one this does not model binds what Mixin decides when it applies.
  */
 final class MixinTargetSelectors {
 	private static final String MERGED = "Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;";
 	/** MemberMatcher's own pattern for the {@code owner=/…/ name=/…/ desc=/…/} parts of a pattern selector. */
 	private static final Pattern REGEX = Pattern.compile("((owner|name|desc)\\s*=\\s*)?/(.*?)(?<!\\\\)/");
+	/** {@code TargetSelector}'s own pattern for a dynamic selector: {@code @Id} or {@code @Namespace:Id}, either with an argument. */
+	private static final Pattern DYNAMIC = Pattern.compile("(?i)^\\x40([a-z]+(:[a-z]+)?)(\\((.*)\\))?$");
 
 	private MixinTargetSelectors() { }
 
@@ -280,6 +286,64 @@ final class MixinTargetSelectors {
 		MixinFit.Member read = target == null ? null : MixinFit.parseMember(target);
 		return read != null && parse(target, null) instanceof MemberInfo info && java.util.Objects.equals(read.owner(), info.getOwner())
 				&& java.util.Objects.equals(read.name(), info.getName()) && java.util.Objects.equals(read.desc(), info.getDesc());
+	}
+
+	/**
+	 * Whether Mixin binds {@code selector} through something this does not model, so that no answer read off a class —
+	 * neither "binds these" nor "binds nothing" — is Mixin's. Two forms:
+	 * <ul>
+	 * <li>a dynamic selector, {@code @Id} or {@code @Namespace:Id}, with or without an argument in parentheses: Mixin hands
+	 * it to the {@code ITargetSelectorDynamic} a library registered under that id and resolves it only when it applies the
+	 * mixin. MixinSquared's {@code @MixinSquared:Handler} binds a handler another mixin merged into the target, which no
+	 * class read beforehand declares; Mixin's own {@code @Desc} reads descriptors off the mixin.</li>
+	 * <li>a nested selection, {@code root -> child}, whose root Mixin accepts.</li>
+	 * </ul>
+	 * Not a form Mixin refuses whatever is registered — a selector starting with {@code @} in no dynamic shape, a pattern
+	 * ({@code TargetSelector.parse} reads one ending in {@code /} as a pattern first), a nested one whose root is malformed
+	 * — nor any other selector: {@link #bound} answers those. Decided by the selector's shape alone, as Mixin dispatches it.
+	 */
+	static boolean unmodelled(String selector) {
+		if (selector == null) return false;
+		String trimmed = selector.trim();
+		if (trimmed.endsWith("/")) return false;
+		if (trimmed.startsWith("@")) return DYNAMIC.matcher(trimmed).matches();
+		if (!trimmed.contains("->")) return false;
+		try {
+			MemberInfo info = MemberInfo.parse(trimmed, null);
+			return info.next() != null && info.validate() != null;
+		} catch (Exception invalid) {
+			Caught.expected(invalid);
+			return false;
+		}
+	}
+
+	/**
+	 * Whether a member point's {@code @At} target that Mixin does not read as the plain member reference
+	 * {@link #readsAsMember} reads — a pattern ({@code /baz/}, {@code name=/^baz$/ owner=/Other$/}) or a quantified or
+	 * wildcard name ({@code baz{2}}, {@code baz+}, {@code *()V}) — selects an instruction of {@code method}, as Mixin's point
+	 * selects one ({@code BeforeInvoke.find}, which the field point shares): the target parsed and validated as
+	 * {@code TargetSelector.parseAndValidate} reads it, configured to select instructions (a name without a quantifier
+	 * matches every occurrence), matched exactly against each call — each field access for a {@code FIELD} point — and
+	 * found where it matches at least once, within its maximum, and no fewer times than its minimum, below which Mixin fails
+	 * the injector. A quantifier is a count, not a wildcard: {@code ba*} is the name {@code ba}, any number of times.
+	 *
+	 * <p>Null where the plain reading is Mixin's ({@link MixinFit#containsMember} answers it), and where Mixin rejects the
+	 * target or this does not model it (a dynamic or a nested one).
+	 */
+	static Boolean selects(MethodNode method, String kind, String at) {
+		if (method == null || at == null || readsAsMember(at)) return null;
+		ITargetSelector parsed = parse(at, null);
+		if (parsed == null) return null;
+		ITargetSelector selector = parsed.configure(ITargetSelector.Configure.SELECT_INSTRUCTION);
+		boolean field = "FIELD".equals(kind);
+		int matches = 0, max = selector.getMaxMatchCount();
+		if (method.instructions != null) {
+			for (AbstractInsnNode insn : method.instructions) {
+				if (!(field ? insn instanceof FieldInsnNode : insn instanceof MethodInsnNode)) continue;
+				if (selector.match(ElementNode.of(insn)).isExactMatch() && ++matches > max) break;
+			}
+		}
+		return Math.min(matches, max) > 0 && matches >= selector.getMinMatchCount();
 	}
 
 	/**
