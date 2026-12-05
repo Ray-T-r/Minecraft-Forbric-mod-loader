@@ -124,7 +124,7 @@ class PassiveSeederScanResultTest {
 			assertSame(neoScan, scanOf(list, "neoprobe"), "computed once, then the same object");
 
 			Object kernelFile = Class.forName("net.forbric.kernel.runtime.KernelModFile", true, game)
-					.getConstructor(String.class, Path.class).newInstance("neoprobe", neoJar);
+					.getMethod("of", String.class, Path.class).invoke(null, "neoprobe", neoJar);
 			assertSame(neoScan, call(kernelFile, "getScanResult"),
 					"ModList's file for the same jar must read the same index, as one native ModFile would");
 
@@ -159,7 +159,7 @@ class PassiveSeederScanResultTest {
 			Object seeded = scanOf(list, "linkprobe");
 
 			Object kernelFile = Class.forName("net.forbric.kernel.runtime.KernelModFile", true, game)
-					.getConstructor(String.class, Path.class).newInstance("linkprobe", link);
+					.getMethod("of", String.class, Path.class).invoke(null, "linkprobe", link);
 			assertSame(seeded, call(kernelFile, "getScanResult"));
 		}
 	}

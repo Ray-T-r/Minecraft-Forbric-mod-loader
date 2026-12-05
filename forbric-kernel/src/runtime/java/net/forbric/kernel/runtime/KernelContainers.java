@@ -21,6 +21,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 
 import net.forbric.api.DiscoveredMod;
+import net.forbric.kernel.boot.CarrierOwnMod;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
 import net.neoforged.bus.api.IEventBus;
@@ -74,9 +75,13 @@ public final class KernelContainers {
 	 * <p>NeoForge's own {@code MinecraftModContainer} is used rather than a kernel stand-in, and its
 	 * {@code getEventBus()} returns null by design — which is exactly why the caller publishes it into the
 	 * by-id index ONLY, and never into the list the mod-bus fan-out walks.
+	 *
+	 * <p>Its info describes the game as NeoForge's own does ({@code CarrierOwnMod.minecraft}): "Minecraft", the
+	 * running game's version, Mojang's license.
 	 */
 	public static Object minecraftContainer() {
-		return new MinecraftModContainer(new KernelModInfo("minecraft", null));
+		return new MinecraftModContainer(KernelModInfo.of(CarrierOwnMod.MINECRAFT_ID, null,
+				CarrierOwnMod.minecraft(CarrierOwnMod.gameVersion())));
 	}
 
 	/**
@@ -156,6 +161,20 @@ public final class KernelContainers {
 		Field field = owner.getDeclaredField(name);
 		field.setAccessible(true);
 		field.set(target, value);
+	}
+
+	/**
+	 * One of the kernel's mod descriptors ({@link KernelModInfo}, {@link KernelModFileInfo}, {@link KernelModFile}),
+	 * which extend FML's {@code ModInfo}, {@code ModFileInfo} and {@code ModFile} and are allocated without FML's
+	 * constructors, as {@link #genuineFmlContainer} allocates {@code FMLModContainer}. There is no fallback: a descriptor
+	 * that is not FML's concrete type is the defect these classes exist to remove.
+	 */
+	static <T> T allocateDescriptor(Class<T> type) {
+		try {
+			return allocate(type);
+		} catch (ReflectiveOperationException unallocatable) {
+			throw new IllegalStateException("cannot allocate " + type.getName() + " without a constructor", unallocatable);
+		}
 	}
 
 	/** An instance with no constructor run, from {@code sun.misc.Unsafe.allocateInstance} — the class IS initialised. */

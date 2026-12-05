@@ -45,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import net.forbric.api.DiscoveredMod;
+import net.forbric.kernel.LoggingStandIns;
 import net.forbric.kernel.TestFixtures;
 import net.forbric.kernel.TestFixtures.Fixture;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
@@ -114,7 +115,10 @@ class KernelModInfoConfigTest {
 
 			assertEquals(List.of("Fuzs"), call(container, "getAuthors"));
 			assertEquals(List.of(), call(container, "getCredits"));
-			assertEquals(Map.of("homepage", "https://modrinth.com/mod/puzzles-lib"), call(container, "getContactTypes"));
+			// "issues" is read behind instanceof ModFileInfo, out of ModFileInfo.getIssueURL(): it was missing for as long
+			// as the kernel's owning file was an IModFileInfo only (KernelContainersConcreteTypesTest).
+			assertEquals(Map.of("homepage", "https://modrinth.com/mod/puzzles-lib",
+					"issues", "https://github.com/Fuzss/puzzles-lib/issues"), call(container, "getContactTypes"));
 
 			System.setProperty(FmlConfigElements.SWITCH, "off");
 			Object before = Class.forName("fuzs.puzzleslib.neoforge.impl.core.NeoForgeModContainer", true, puzzles)
@@ -200,7 +204,7 @@ class KernelModInfoConfigTest {
 
 	private static Object modInfo(ClassLoader runtime, String modId, Path jar, DiscoveredMod declared) throws Exception {
 		return Class.forName("net.forbric.kernel.runtime.KernelModInfo", true, runtime)
-				.getConstructor(String.class, Path.class, DiscoveredMod.class).newInstance(modId, jar, declared);
+				.getMethod("of", String.class, Path.class, DiscoveredMod.class).invoke(null, modId, jar, declared);
 	}
 
 	private static Object wrapper(ClassLoader runtime, UnmodifiableConfig config) throws Exception {
@@ -243,6 +247,6 @@ class KernelModInfoConfigTest {
 		TestFixtures.requireFile(Fixture.STAGED, carrier, "staged carrier absent");
 		TestFixtures.require(Fixture.GAME_SIDE, Files.isDirectory(compiled), "staged runtime classes absent");
 		List<URL> urls = new ArrayList<>(List.of(compiled.toUri().toURL(), carrier.toUri().toURL()));
-		return new URLClassLoader(urls.toArray(new URL[0]), KernelModInfoConfigTest.class.getClassLoader());
+		return new URLClassLoader(urls.toArray(new URL[0]), LoggingStandIns.over(KernelModInfoConfigTest.class.getClassLoader()));
 	}
 }
