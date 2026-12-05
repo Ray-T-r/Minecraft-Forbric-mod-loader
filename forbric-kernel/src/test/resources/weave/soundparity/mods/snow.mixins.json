@@ -1,0 +1,1 @@
+{"required": true, "package": "org.example.snow.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["StepSnowMixin"], "injectors": {"defaultRequire": 1}}

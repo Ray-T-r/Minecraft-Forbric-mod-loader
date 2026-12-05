@@ -1,0 +1,1 @@
+{"required": true, "package": "org.example.source.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["StepSourceMixin", "FallSourceMixin"], "injectors": {"defaultRequire": 1}}

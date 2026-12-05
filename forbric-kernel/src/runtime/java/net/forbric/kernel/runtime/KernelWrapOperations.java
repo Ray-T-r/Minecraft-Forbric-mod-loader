@@ -34,6 +34,15 @@ public final class KernelWrapOperations {
 	}
 
 	/**
+	 * The original of a wrapped call the kernel moved into a frame ({@code entity.playSound(sound, volume, pitch)}), run on
+	 * the arguments the handler passes, receiver first: {@code original} is the next callback frame inward or the native call.
+	 */
+	@SuppressWarnings("unchecked")
+	public static <R> Operation<R> called(java.util.function.Function<Object[], ?> original) {
+		return args -> (R) original.apply(args);
+	}
+
+	/**
 	 * @param original the current call's operation
 	 * @param receiver whether the first argument is the call's receiver (an instance call)
 	 * @param map      for each argument the handler passes, its position in the current call, comma-separated

@@ -125,6 +125,7 @@ class TargetArgumentCallbackWeaveTest {
 		mergedSources.addAll(mods);
 		mergedSources.add(Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelWrapOperations.java"));
 		mergedSources.add(Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelBlockSoundQuery.java"));
+		mergedSources.add(Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelBlockSoundPlayback.java"));
 		soundFixture = WeaveHarness.fixture(work, "sound-merged", mergedSources, resources, List.of("-g", "-sourcepath", "src/main/java", "-implicit:none"));
 		PreMixinFixture.transform(soundFixture, BlockSoundQueryInjector.TARGET, new BlockSoundQueryInjector(), EnvType.SERVER);
 		soundVanilla = run(vanilla, "sound-vanilla", SOUND_CONFIGS, EnvType.SERVER, "fixture.soundparity.Probe", Map.of());
