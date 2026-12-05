@@ -16,7 +16,7 @@ public final class MixinCompatibility {
 	private MixinCompatibility() { }
 
 	/** Every new loader session re-reads its own original declarations. */
-	public static void reset() { ORIGINAL_REQUIRED.clear(); WARNED_INJECTIONS.clear(); FinalMixinApplications.reset(); SupersededMixins.reset(); }
+	public static void reset() { ORIGINAL_REQUIRED.clear(); WARNED_INJECTIONS.clear(); FinalMixinApplications.reset(); SupersededMixins.reset(); KernelGuestMixinAdapter.forgetFitAsHanded(); }
 
 	/** Keep the mod's declaration before Forbric relaxes required=true in the bytes handed to Mixin. */
 	static void rememberOriginalConfig(String config, byte[] bytes) {
@@ -83,13 +83,35 @@ public final class MixinCompatibility {
 	 */
 	public static void recordRemovedInjector(String config, String mixin, String name, String desc, String detail,
 			boolean required, List<String> evidence) {
-		CompatibilityFindings.record(new CompatibilityFinding("mixin-injector:" + config + ":" + mixin + "#" + name + desc,
+		CompatibilityFindings.record(new CompatibilityFinding(injectorId(config, mixin, name, desc),
 				owner(config), "Mixin injection " + name, "mixin:" + config, CompatibilityFinding.Confidence.CONFIRMED,
 				required, detail, evidence));
 		String target = evidence == null ? "<unknown>" : evidence.stream().filter(e -> e != null && e.startsWith("target="))
 				.map(e -> e.substring("target=".length())).findFirst().orElse("<unknown>");
 		warnInjection(config, mixin, name + desc, target, "injector removed before application: " + detail
 				+ (evidence == null || evidence.isEmpty() ? "" : "; evidence=" + evidence));
+	}
+
+	/**
+	 * As above, for an injector taken out of a mixin whose config declares {@code plugin}. Mixin asks that plugin whether to
+	 * apply the mixin ({@code shouldApplyMixin}, once per {@code @Mixin} target) right after reading the class the injector
+	 * was taken out of; a mixin it declines on every target never applies, so the injector going cost the mod nothing.
+	 * The row and its warning therefore wait for the plugin's answer ({@link PluginDeclinedMixins}), exactly as a whole
+	 * mixin the kernel leaves out does. No plugin, or {@code -Dforbric.pluginDeclinedMixins=off}: recorded at once.
+	 *
+	 * @param mixinEntry the mixin as its config names it; {@code targets} its {@code @Mixin} targets, dotted
+	 */
+	public static void recordRemovedInjector(String config, String mixin, String name, String desc, String detail,
+			boolean required, List<String> evidence, String plugin, String mixinEntry, List<String> targets) {
+		if (PluginDeclinedMixins.defer(injectorId(config, mixin, name, desc), config, plugin, mixinEntry, mixin,
+				targets == null ? List.of() : targets, detail, CompatibilityFinding.Confidence.CONFIRMED, required,
+				evidence == null ? List.of() : evidence,
+				settled -> recordRemovedInjector(config, mixin, name, desc, detail, required, settled))) return;
+		recordRemovedInjector(config, mixin, name, desc, detail, required, evidence);
+	}
+
+	private static String injectorId(String config, String mixin, String name, String desc) {
+		return "mixin-injector:" + config + ":" + mixin + "#" + name + desc;
 	}
 
 	/**

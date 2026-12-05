@@ -533,10 +533,12 @@ public final class ForbricMixinService
 		// code: the rule asks whether the injector's @At finds a point in the method its name binds.
 		net.forbric.kernel.transform.GuestInjectorPruner.pruneRefused(node,
 				(mixin, handler) -> MixinFit.stillRejected(mixin, handler, this::mergedBaseNodeWithCode));
-		// …and a PARTIAL verdict the config-time pass printed is read again on the mixin as handed over: an injector it said never
-		// runs, which an adapter above moved onto a body that runs, is withdrawn from the report with where it landed.
-		KernelGuestMixinAdapter.judgeAsHanded(node);
 		FinalMixinApplications.remember(node);
+		// …and a PARTIAL verdict the config-time pass printed is read again on the mixin as handed over: an injector it said never
+		// runs, which an adapter above moved onto a body that runs, is withdrawn from the report with where it landed, and so is
+		// one whose job the class the pipeline will define already does. After remember: that proof reads the replacement plans
+		// remember makes of this node (remember reads nothing judgeAsHanded decides).
+		KernelGuestMixinAdapter.judgeAsHanded(node);
 		// The call sites its injectors take, as they will apply: a raw post-Mixin patch of another mod that finds one
 		// gone is reported as a contention between the two (ContendedCallSites), not arbitrated.
 		ContendedCallSites.remember(node);

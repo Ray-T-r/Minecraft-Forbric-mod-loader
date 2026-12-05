@@ -59,6 +59,9 @@ public final class CompatibilityDecision {
 
 	/** Boot integration: false means the caller must stop before entering the game. */
 	public static boolean check(boolean isClient) {
+		// A row still waiting for its mod's config plugin is settled before it is decided on: one held back after the last
+		// load report would otherwise never reach the decision. Every caller runs after Mixin built the plugins.
+		net.forbric.kernel.mixin.PluginDeclinedMixins.resolve();
 		CompatibilityFindings.observeInitializationFailures();
 		return decide(CompatibilityFindings.confirmedRequired(), isClient);
 	}
