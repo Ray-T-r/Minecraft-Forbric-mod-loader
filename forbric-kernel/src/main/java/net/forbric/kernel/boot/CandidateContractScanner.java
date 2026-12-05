@@ -76,6 +76,30 @@ final class CandidateContractScanner {
 	static final int HELPER_NODE_LIMIT = 256;
 	static final int HELPER_INSTRUCTION_LIMIT = 32768;
 
+	/**
+	 * A reference no installed jar can meet because it names the build of a dependency made for the consumer's OWN
+	 * ecosystem, while every installed build of that dependency is another ecosystem's: iris' Fabric build beside
+	 * only sodium's NeoForge build, whose {@code MixinFluidRendererImpl} targets
+	 * {@code sodium.fabric.render.FluidRendererImpl}. Neither native loader can produce that pairing (native Fabric
+	 * refuses to start without a Fabric sodium); it exists because this one satisfies a dependency across ecosystems.
+	 *
+	 * <p>Rules of this kind never steer: no installed build has the class, so no choice can meet them, and a hard rule
+	 * with no provider would drop a nested consumer or fail the legacy search. They are reported instead, CONFIRMED
+	 * when the reference is an unconditional required contract ({@code required}), a suspicion otherwise.
+	 */
+	record MissingBuild(String dependency, String owner, boolean required) {
+		static final String PREFIX = "ecosystem-build:";
+		String ruleId() { return PREFIX + (required ? "required:" : "unproved:") + dependency + ":" + owner; }
+		/** The reference a rule of this kind carries, or null for any other rule. Mod ids and class names hold no ':'. */
+		static MissingBuild of(JointCandidateSelector.Rule rule) {
+			if (!rule.id().startsWith(PREFIX)) return null;
+			String[] parts = rule.id().substring(PREFIX.length()).split(":", 3);
+			return parts.length == 3 ? new MissingBuild(parts[1], parts[2], parts[0].equals("required")) : null;
+		}
+	}
+	/** Fewer leading package segments than this name no namespace a dependency can be said to own. */
+	static final int MIN_ROOT_SEGMENTS = 3;
+
 	private CandidateContractScanner() { }
 
 	static List<JointCandidateSelector.Rule> scan(List<DuplicateModArbiter.Claim> claims, EnvType side) {
@@ -121,6 +145,9 @@ final class CandidateContractScanner {
 			declared.added().forEach((target, members) -> members.forEach((member, by) ->
 					mixinAdded.computeIfAbsent(target, k -> new HashMap<>()).computeIfAbsent(member, k -> new HashSet<>()).addAll(by)));
 		}
+		Map<Path, Ecosystem> ecosystems = new HashMap<>();
+		for (var claim : claims) ecosystems.put(JointCandidateSelector.path(claim), claim.ecosystem());
+		ForeignBuilds foreignBuilds = new ForeignBuilds(metadata, inventories, ecosystems);
 		for (var claim : claims) {
 			Path source = JointCandidateSelector.path(claim);
 			Metadata mod = metadata.get(source); Inventory inventory = inventories.get(source);
@@ -128,6 +155,7 @@ final class CandidateContractScanner {
 			List<UnifiedDependency> mandatory = mod.dependencies().stream().filter(UnifiedDependency::isMandatory)
 					.filter(d -> d.appliesOn(side == EnvType.SERVER ? Side.DEDICATED_SERVER : Side.CLIENT)).toList();
 			List<UnifiedDependency> symbolDependencies = new ArrayList<>();
+			List<String> requiredKeys = new ArrayList<>();
 			for (UnifiedDependency dependency : mandatory) {
 				if (net.forbric.kernel.util.PlatformIds.provides(dependency.getModId())) continue;
 				String key = providedKey(dependency.getModId(), metadata);
@@ -135,6 +163,7 @@ final class CandidateContractScanner {
 				// dialog and loads the mod anyway. Arbitration only decides between installed candidates, so a
 				// requirement that no candidate can meet is not a choice here and must not become one (gate-m20).
 				if (key == null) continue;
+				if (!mod.provides().containsKey(key)) requiredKeys.add(key);
 				symbolDependencies.add(new UnifiedDependency(key, dependency.getVersionConstraint(), true));
 				Set<Path> providers = new LinkedHashSet<>(), unknown = new LinkedHashSet<>();
 				for (var candidate : metadata.entrySet()) {
@@ -164,9 +193,10 @@ final class CandidateContractScanner {
 						exclusion.hard(), (exclusion.hard() ? "declares it cannot run with " : "declares it conflicts with ") + exclusion.modId() + " " + range, true));
 			}
 			if (physicalOnly) for (String own : symbolOwners.getOrDefault(source, Set.of())) symbolDependencies.add(new UnifiedDependency(own, "*", true));
+			ForeignBuilds.Consumer foreign = foreignBuilds.of(source, claim.ecosystem(), requiredKeys, rules);
 			for (String config : mod.mixins()) scanMixins(source, config, inventory, symbolDependencies, symbolOwners, inventories, side,
-					transformedTargets, mixinAdded, rules);
-			var calls = new EntrypointCalls(source, inventory, symbolDependencies, symbolOwners, inventories, transformedTargets, rules);
+					transformedTargets, mixinAdded, foreign, rules);
+			var calls = new EntrypointCalls(source, inventory, symbolDependencies, symbolOwners, inventories, transformedTargets, foreign, rules);
 			for (Entry entry : mod.entries()) calls.scan(entry);
 		}
 		return List.copyOf(rules);
@@ -308,7 +338,7 @@ final class CandidateContractScanner {
 
 	private static void scanMixins(Path source, String name, Inventory jar, List<UnifiedDependency> dependencies,
 			Map<Path, Set<String>> symbolOwners, Map<Path, Inventory> inventories, EnvType side, Set<String> transformedTargets,
-			Map<String, Map<String, Set<String>>> mixinAdded, List<JointCandidateSelector.Rule> rules) {
+			Map<String, Map<String, Set<String>>> mixinAdded, ForeignBuilds.Consumer foreign, List<JointCandidateSelector.Rule> rules) {
 		try {
 			byte[] bytes = jar.read(name); if (bytes == null) { rules.add(unknown(source, "config:" + name, "mixin config not readable")); return; }
 			var config = net.forbric.kernel.mixin.MixinConfigJson.parse(bytes);
@@ -348,7 +378,10 @@ final class CandidateContractScanner {
 				if (disabledOnSide) continue;
 				boolean hard = required && unconditional && !conditionalAnnotation;
 				for (String target : targets) {
-					if (!belongsToDependency(target, dependencies, symbolOwners, inventories)) continue;
+					if (!belongsToDependency(target, dependencies, symbolOwners, inventories)) {
+						foreign.note(target, hard, "its mixin " + mixin + " targets");
+						continue;
+					}
 					addSymbolRule(source, "mixin:" + name + ":" + mixin + ":" + target, target, null, null, null,
 							hard, "mixin " + mixin + " needs target " + target, inventories, Set.of(), rules);
 					// A class this jar ships itself is the build the Mixin was compiled with: no choice between builds.
@@ -366,7 +399,7 @@ final class CandidateContractScanner {
 								"mixin " + mixin + " " + member.kind() + " " + target + "#" + wanted, inventories, rules);
 					}
 				}
-				scanMixinBody(source, mixin, node, targets, jar, dependencies, symbolOwners, inventories, transformedTargets, rules);
+				scanMixinBody(source, mixin, node, targets, jar, dependencies, symbolOwners, inventories, transformedTargets, foreign, rules);
 			}
 		} catch (Exception malformed) {
 			Caught.warn(malformed, "[Forbric/Arbitration] could not verify the activation of mixin config %s in %s; "
@@ -381,7 +414,7 @@ final class CandidateContractScanner {
 	 */
 	private static void scanMixinBody(Path source, String mixin, ClassNode node, List<String> targets, Inventory jar,
 			List<UnifiedDependency> dependencies, Map<Path, Set<String>> symbolOwners, Map<Path, Inventory> inventories,
-			Set<String> transformedTargets, List<JointCandidateSelector.Rule> rules) {
+			Set<String> transformedTargets, ForeignBuilds.Consumer foreign, List<JointCandidateSelector.Rule> rules) {
 		String caller = targets.isEmpty() ? node.name : targets.getFirst();
 		Set<String> seen = new HashSet<>();
 		for (MethodNode method : node.methods) {
@@ -394,7 +427,11 @@ final class CandidateContractScanner {
 				} else if (instruction instanceof FieldInsnNode field) {
 					owner = field.owner; member = field.name; desc = field.desc; use = new MemberUse(true, field.getOpcode(), false, caller, true);
 				} else continue;
-				if (jar.has(owner) || !belongsToDependency(owner, dependencies, symbolOwners, inventories)) continue;
+				if (jar.has(owner)) continue;
+				if (!belongsToDependency(owner, dependencies, symbolOwners, inventories)) {
+					foreign.note(owner, false, "its mixin " + mixin + " (runs only when its target does) uses");
+					continue;
+				}
 				String id = "mixin-use:" + mixin + ":" + owner + "#" + member + desc + ":" + instruction.getOpcode();
 				if (!seen.add(id)) continue;
 				addSymbolRule(source, id, owner, member, desc, use, false, "mixin " + mixin + " (runs only when its target does) uses "
@@ -538,6 +575,7 @@ final class CandidateContractScanner {
 		private final Map<Path, Set<String>> symbolOwners;
 		private final Map<Path, Inventory> inventories;
 		private final Set<String> transformedTargets;
+		private final ForeignBuilds.Consumer foreign;
 		private final List<JointCandidateSelector.Rule> rules;
 		private final Set<MethodRef> active = new HashSet<>();
 		private final Map<Visit, Boolean> visited = new HashMap<>();
@@ -547,9 +585,9 @@ final class CandidateContractScanner {
 
 		EntrypointCalls(Path source, Inventory jar, List<UnifiedDependency> dependencies,
 				Map<Path, Set<String>> symbolOwners, Map<Path, Inventory> inventories, Set<String> transformedTargets,
-				List<JointCandidateSelector.Rule> rules) {
+				ForeignBuilds.Consumer foreign, List<JointCandidateSelector.Rule> rules) {
 			this.source = source; this.jar = jar; this.dependencies = dependencies; this.symbolOwners = symbolOwners;
-			this.inventories = inventories; this.transformedTargets = transformedTargets; this.rules = rules;
+			this.inventories = inventories; this.transformedTargets = transformedTargets; this.foreign = foreign; this.rules = rules;
 		}
 
 		void scan(Entry entry) {
@@ -632,6 +670,8 @@ final class CandidateContractScanner {
 								target, name, descriptor, use, path, "entrypoint-reachable " + ref.symbol() + " uses "
 										+ org.objectweb.asm.util.Printer.OPCODES[instruction.getOpcode()] + " " + target + "#" + name + descriptor,
 								inventories, transformedTargets, rules);
+					} else if (target != null && !jar.has(target)) {
+						foreign.note(target, path, "its entrypoint-reachable " + ref.symbol().replace('/', '.') + " uses");
 					}
 					// Do not promote unreachable instructions after an unconditional return/throw into contracts.
 					int opcode = instruction.getOpcode();
@@ -661,6 +701,101 @@ final class CandidateContractScanner {
 			for (String id : claim.getValue()) if (dependencies.stream().anyMatch(d -> JointCandidateSelector.key(d.getModId()).equals(JointCandidateSelector.key(id)))) return true;
 		}
 		return false;
+	}
+
+	/**
+	 * The second way a reference belongs to a dependency, for a class that is in NO installed jar: it lies in the
+	 * dependency's own packages, and every installed build of that dependency is another ecosystem's than the
+	 * consumer's. {@link #belongsToDependency} needs the class to exist somewhere, so these references used to belong
+	 * to nobody and no rule or finding said why the consumer's mixin went inert. See {@link MissingBuild}.
+	 *
+	 * <p>Narrow on purpose, because a class no jar has is ordinarily a compat mixin for a mod that is simply not
+	 * installed. The class must not be in any candidate, nor on the launch classpath; it must lie under the common
+	 * package root of the dependency's own (top-level) classes, of at least {@link #MIN_ROOT_SEGMENTS} segments; and no
+	 * installed build of the dependency may be the consumer's ecosystem, which leaves version drift between builds of
+	 * one ecosystem to the contracts above.
+	 */
+	private static final class ForeignBuilds {
+		private final Map<Path, Metadata> metadata;
+		private final Map<Path, Inventory> inventories;
+		private final Map<Path, Ecosystem> ecosystems;
+		private final Map<String, Optional<String>> roots = new HashMap<>();
+		private final Map<String, Boolean> absent = new HashMap<>();
+
+		ForeignBuilds(Map<Path, Metadata> metadata, Map<Path, Inventory> inventories, Map<Path, Ecosystem> ecosystems) {
+			this.metadata = metadata; this.inventories = inventories; this.ecosystems = ecosystems;
+		}
+
+		/** The checks for one consumer: its ecosystem and the dependency keys it requires that it does not provide itself. */
+		Consumer of(Path source, Ecosystem ecosystem, List<String> required, List<JointCandidateSelector.Rule> rules) {
+			Map<String, String> foreignRoots = new LinkedHashMap<>();
+			if (ecosystem != null) for (String key : required) {
+				Set<Ecosystem> builds = new HashSet<>();
+				for (var candidate : metadata.entrySet()) if (candidate.getValue().provides().containsKey(key)) builds.add(ecosystems.get(candidate.getKey()));
+				if (builds.isEmpty() || builds.contains(null) || builds.contains(ecosystem)) continue;
+				String root = root(key);
+				if (root != null) foreignRoots.put(key, root);
+			}
+			return new Consumer(source, ecosystem, foreignRoots, rules);
+		}
+
+		/** {@code key}'s own package root with a trailing '/', or null when its classes share fewer segments. */
+		private String root(String key) {
+			return roots.computeIfAbsent(key, ignored -> {
+				List<String> common = null;
+				for (var candidate : metadata.entrySet()) {
+					if (!candidate.getValue().provides().containsKey(key)) continue;
+					Inventory inventory = inventories.get(candidate.getKey());
+					if (inventory == null) continue;
+					for (String owner : inventory.ownClasses()) {
+						List<String> segments = List.of(owner.substring(0, owner.lastIndexOf('/')).split("/"));
+						if (common == null) { common = segments; continue; }
+						int shared = 0;
+						while (shared < common.size() && shared < segments.size() && common.get(shared).equals(segments.get(shared))) shared++;
+						common = common.subList(0, shared);
+					}
+				}
+				return common == null || common.size() < MIN_ROOT_SEGMENTS ? Optional.empty() : Optional.of(String.join("/", common) + "/");
+			}).orElse(null);
+		}
+
+		/** No candidate ships {@code owner} and the launch classpath does not serve it either. */
+		private boolean absent(String owner) {
+			return absent.computeIfAbsent(owner, ignored -> {
+				for (Inventory inventory : inventories.values()) if (inventory.has(owner)) return false;
+				return ClassLoader.getSystemResource(owner + ".class") == null;
+			});
+		}
+
+		final class Consumer {
+			private final Path source;
+			private final Ecosystem ecosystem;
+			private final Map<String, String> foreignRoots;
+			private final List<JointCandidateSelector.Rule> rules;
+			/** Rule index per missing class, so one class is one rule however often it is used. */
+			private final Map<String, Integer> noted = new HashMap<>();
+
+			private Consumer(Path source, Ecosystem ecosystem, Map<String, String> foreignRoots, List<JointCandidateSelector.Rule> rules) {
+				this.source = source; this.ecosystem = ecosystem; this.foreignRoots = foreignRoots; this.rules = rules;
+			}
+
+			/** Records {@code owner} when it is a class of a foreign-only dependency's missing build; {@code how} is the use. */
+			void note(String owner, boolean required, String how) {
+				if (foreignRoots.isEmpty() || owner == null || owner.startsWith("[")) return;
+				String dependency = null;
+				for (var root : foreignRoots.entrySet()) if (owner.startsWith(root.getValue())) { dependency = root.getKey(); break; }
+				if (dependency == null || !absent(owner)) return;
+				Integer previous = noted.get(owner);
+				if (previous != null && (!required || MissingBuild.of(rules.get(previous)).required())) return;
+				Set<Ecosystem> installed = new java.util.TreeSet<>();
+				for (var candidate : metadata.entrySet()) if (candidate.getValue().provides().containsKey(dependency)) installed.add(ecosystems.get(candidate.getKey()));
+				var rule = new JointCandidateSelector.Rule(new MissingBuild(dependency, owner, required).ruleId(), source, Set.of(), Set.of(), false,
+						how + " " + owner.replace('/', '.') + ", a class of " + dependency + "'s own packages that only its " + ecosystem
+								+ " build can have; every installed build of " + dependency + " is " + installed
+								+ (required ? " (unconditional required contract)" : " (activation not proved)"));
+				if (previous == null) { noted.put(owner, rules.size()); rules.add(rule); } else rules.set(previous, rule);
+			}
+		}
 	}
 
 	private static void addSymbolRule(Path source, String id, String owner, String name, String descriptor, MemberUse use,
@@ -774,6 +909,17 @@ final class CandidateContractScanner {
 			}
 		}
 		boolean has(String owner) { return resources.containsKey(owner + ".class"); }
+		/** This jar's own packaged classes (internal names): top level, outside META-INF, not module or package info. */
+		List<String> ownClasses() {
+			List<String> own = new ArrayList<>();
+			for (var resource : resources.entrySet()) {
+				String name = resource.getKey();
+				if (resource.getValue().size() != 1 || !name.endsWith(".class") || name.startsWith("META-INF/") || name.indexOf('/') < 0
+						|| name.endsWith("/module-info.class") || name.endsWith("/package-info.class")) continue;
+				own.add(name.substring(0, name.length() - ".class".length()));
+			}
+			return own;
+		}
 		/** This jar's own classes whose bytes contain {@code needle}, a cheap filter before parsing. */
 		List<ClassNode> classesMentioning(String needle) throws IOException {
 			byte[] wanted = needle.getBytes(java.nio.charset.StandardCharsets.UTF_8);

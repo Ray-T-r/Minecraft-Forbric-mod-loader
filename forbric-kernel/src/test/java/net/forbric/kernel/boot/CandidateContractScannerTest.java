@@ -57,6 +57,106 @@ class CandidateContractScannerTest {
 		assertFalse(decision.suppressed(claims.get(2).jar()));
 	}
 
+	/**
+	 * Iris' Fabric build beside only sodium's NeoForge build: a required mixin into a class only the dependency's build
+	 * for the consumer's own ecosystem has. No installed jar has the target, so the contract scan used to drop the
+	 * reference as "not a dependency's" and the mixin went silently inert. It is named now, in both directions, and
+	 * since no installed build could change it, it neither moves the selection nor stops the launch.
+	 */
+	@Test void aRequiredMixinIntoTheOtherEcosystemsBuildOfADependencyNamesTheBuildItNeeds() throws Exception {
+		for (boolean fabricConsumer : List.of(true, false)) {
+			reset();
+			String platform = fabricConsumer ? "fabric" : "neoforge";
+			Path mods = foreignBuildInstance(fabricConsumer, "org/example/dep/" + platform + "/Impl", false, "org/example/dep");
+			var decision = DuplicateModArbiter.arbitrate(mods, EnvType.CLIENT);
+			assertTrue(decision.suppressedJars().isEmpty(), "there is nothing to choose between: the selection stands");
+			var finding = ecosystemBuildFinding().orElseThrow(() -> new AssertionError(platform + ": "
+					+ CompatibilityFindings.all()));
+			assertEquals(CompatibilityFinding.Confidence.CONFIRMED, finding.confidence(), finding.toString());
+			assertFalse(finding.required(), "native Mixin only warns about a missing target: named, never a launch stop");
+			assertTrue(finding.detail().contains("org.example.dep." + platform + ".Impl"), finding.detail());
+			assertTrue(finding.detail().contains((fabricConsumer ? Ecosystem.FABRIC : Ecosystem.NEOFORGE) + " build"), finding.detail());
+			assertTrue(CompatibilityFindings.confirmedRequired().isEmpty(), CompatibilityFindings.all().toString());
+		}
+	}
+
+	/** An unconditional entrypoint call into the missing build is the same contract as a required mixin target. */
+	@Test void anUnconditionalEntrypointCallIntoTheOtherEcosystemsBuildIsNamedToo() throws Exception {
+		ClassWriter entry = new ClassWriter(0); entry.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor method = entry.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); method.visitCode();
+		method.visitMethodInsn(Opcodes.INVOKESTATIC, "org/example/dep/fabric/Hooks", "init", "()V", false);
+		method.visitInsn(Opcodes.RETURN); method.visitMaxs(0, 1); method.visitEnd(); entry.visitEnd();
+		Path app = fabric("app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}", Map.of("app/Main.class", entry.toByteArray()));
+		Path mods = instance(app, neo("dep-neo.jar", "dep", "1", depClasses("org/example/dep", "neoforge")));
+		DuplicateModArbiter.arbitrate(mods, EnvType.CLIENT);
+		var finding = ecosystemBuildFinding().orElseThrow(() -> new AssertionError(CompatibilityFindings.all().toString()));
+		assertEquals(CompatibilityFinding.Confidence.CONFIRMED, finding.confidence(), finding.toString());
+		assertTrue(finding.detail().contains("org.example.dep.fabric.Hooks"), finding.detail());
+	}
+
+	@Test void aPluginControlledMixinIntoTheOtherEcosystemsBuildIsOnlyASuspicion() throws Exception {
+		Path mods = foreignBuildInstance(true, "org/example/dep/fabric/Impl", true, "org/example/dep");
+		DuplicateModArbiter.arbitrate(mods, EnvType.CLIENT);
+		var finding = ecosystemBuildFinding().orElseThrow(() -> new AssertionError(CompatibilityFindings.all().toString()));
+		assertEquals(CompatibilityFinding.Confidence.SUSPECTED, finding.confidence(), "a plugin may never apply it");
+	}
+
+	/**
+	 * What the attribution must NOT claim. A missing class outside the dependency's own packages belongs to no
+	 * dependency (a compat mixin for a mod that is not installed is ordinary); a dependency whose own classes share no
+	 * package root of three segments has no namespace to attribute by; and a dependency that does have a build for
+	 * the consumer's ecosystem installed is version drift or a choice, which the existing contracts handle.
+	 */
+	@Test void aMissingClassIsAttributedOnlyInsideAForeignOnlyDependencysOwnPackages() throws Exception {
+		DuplicateModArbiter.arbitrate(foreignBuildInstance(true, "org/elsewhere/compat/Impl", false, "org/example/dep"), EnvType.CLIENT);
+		assertTrue(ecosystemBuildFinding().isEmpty(), "outside the dependency's packages: " + CompatibilityFindings.all());
+		reset();
+		DuplicateModArbiter.arbitrate(foreignBuildInstance(true, "dep/fabric/Impl", false, "dep"), EnvType.CLIENT);
+		assertTrue(ecosystemBuildFinding().isEmpty(), "a one-segment root names no namespace: " + CompatibilityFindings.all());
+		reset();
+		Path mods = foreignBuildInstance(true, "org/example/dep/fabric/Impl", false, "org/example/dep");
+		Files.write(mods.resolve("dep-fab.jar"), Files.readAllBytes(fabric("dep-fab.jar", "dep", "2", "", depClasses("org/example/dep", "fabric"))));
+		DuplicateModArbiter.arbitrate(mods, EnvType.CLIENT);
+		assertTrue(ecosystemBuildFinding().isEmpty(), "the consumer's own ecosystem has a build installed: " + CompatibilityFindings.all());
+	}
+
+	private static Optional<CompatibilityFinding> ecosystemBuildFinding() {
+		return CompatibilityFindings.all().stream().filter(f -> f.modId().equals("app") && f.id().startsWith("arbitration:ecosystem-build:")).findFirst();
+	}
+
+	/**
+	 * app (Fabric when {@code fabricConsumer}, NeoForge otherwise) requires dep and has one mixin on {@code target};
+	 * the only installed dep is the other ecosystem's build, holding {@code <root>/common/Api} and its own platform class.
+	 */
+	private Path foreignBuildInstance(boolean fabricConsumer, String target, boolean plugin, String depRoot) throws Exception {
+		String config = "{\"required\":true,\"package\":\"app.mixin\",\"mixins\":[\"Target\"]" + (plugin ? ",\"plugin\":\"app.ConditionalPlugin\"" : "") + "}";
+		Map<String, byte[]> resources = Map.of("app.mixins.json", config.getBytes(StandardCharsets.UTF_8), "app/mixin/Target.class", mixinOn(target, writer -> { }));
+		Path app;
+		Path dep;
+		if (fabricConsumer) {
+			app = fabric("app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"mixins\":[\"app.mixins.json\"]", resources);
+			dep = neo("dep-neo.jar", "dep", "1", depClasses(depRoot, "neoforge"));
+		} else {
+			String toml = "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"app\"\nversion=\"1\"\n"
+					+ "[[mixins]]\nconfig=\"app.mixins.json\"\n"
+					+ "[[dependencies.app]]\nmodId=\"dep\"\ntype=\"required\"\nversionRange=\"[0,)\"\nordering=\"NONE\"\nside=\"BOTH\"\n";
+			Map<String, byte[]> all = new LinkedHashMap<>(resources); all.put("META-INF/neoforge.mods.toml", toml.getBytes(StandardCharsets.UTF_8));
+			app = jar("app-neo.jar", all);
+			dep = fabric("dep-fab.jar", "dep", "1", "", depClasses(depRoot, "fabric"));
+		}
+		return instance(app, dep);
+	}
+
+	private static Map<String, byte[]> depClasses(String root, String platform) {
+		return Map.of(root + "/common/Api.class", api(root + "/common/Api", true), root + "/" + platform + "/Platform.class", api(root + "/" + platform + "/Platform", false));
+	}
+
+	private Path instance(Path... jars) throws Exception {
+		Path mods = Files.createDirectories(dir.resolve("instance-" + System.nanoTime()).resolve("mods"));
+		for (Path jar : jars) Files.copy(jar, mods.resolve(jar.getFileName()));
+		return mods;
+	}
+
 	@Test void optionalAndPluginControlledMixinsAreOnlySuspicions() throws Exception {
 		for (boolean plugin : List.of(false, true)) {
 			reset();

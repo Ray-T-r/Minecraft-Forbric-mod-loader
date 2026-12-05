@@ -656,6 +656,33 @@ class NestedCandidateSelectionTest {
 		assertFalse(rescued(decision, "lib.OnlyInTwo"), "two builds of one library must not be mixed through rescue");
 	}
 
+	/**
+	 * Two builds of one mod that look independent at the top level: the NeoForge build bundles its common half as a
+	 * separate mod (its own id), the Fabric build inlines it. Whichever loses, it is still the other BUILD of the mod that
+	 * loaded, keeps lending its platform class, and is never reported as a different mod. The control for
+	 * {@code DuplicateModArbiterTest.twoIndependentImplementationsOfOneIdNeverLendEachOtherClasses}.
+	 */
+	@Test void aBuildThatBundlesItsCommonHalfAsAnotherModIsStillTheOtherBuild() throws Exception {
+		for (String preference : List.of("neoforge,fabric", "fabric,neoforge")) {
+			reset();
+			System.setProperty("forbric.dupeIdPreference", preference);
+			Path neo = install("foo-neo.jar", neo("foo", "1", Map.of("META-INF/jarjar/foo-common.jar",
+							neo("foo_common", "1", Map.of(), Map.of(), Map.of("foo/common/Core.class", type("foo/common/Core")))),
+					Map.of("META-INF/jarjar/foo-common.jar", new NestedCandidateInventory.Coordinate("example:foo-common", "[1,2)", "1")),
+					Map.of("foo/neoforge/Glue.class", type("foo/neoforge/Glue"))));
+			Path fabric = install("foo-fabric.jar", fabric("foo", "1", Map.of(), "", Map.of("foo/common/Core.class", type("foo/common/Core"),
+					"foo/fabric/Glue.class", type("foo/fabric/Glue"))));
+			var decision = decide();
+			Path loser = preference.startsWith("neoforge") ? fabric : neo;
+			assertTrue(decision.suppressed(loser), preference);
+			assertTrue(decision.independent().isEmpty(), preference + ": " + decision.independent());
+			assertTrue(decision.rescueJars().contains(loser.toAbsolutePath().normalize()), preference + ": " + decision.rescueJars());
+			assertTrue(rescued(decision, preference.startsWith("neoforge") ? "foo.fabric.Glue" : "foo.neoforge.Glue"), preference);
+			assertTrue(CompatibilityFindings.all().stream().noneMatch(f -> f.id().startsWith("arbitration:independent:")),
+					() -> preference + ": " + CompatibilityFindings.all());
+		}
+	}
+
 	@Test void kotlinAndMethodReferenceEntrypointsConstrainTheChoiceLikeAnyOther() throws Exception {
 		// dep/Api#needed exists only in the Fabric build; the preferred NeoForge build would throw NoSuchMethodError.
 		for (String entry : List.of("{\"adapter\":\"kotlin\",\"value\":\"app.Main\"}", "\"app.Main::start\"")) {
