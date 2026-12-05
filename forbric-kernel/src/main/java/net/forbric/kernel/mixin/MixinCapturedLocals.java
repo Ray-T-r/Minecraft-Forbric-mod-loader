@@ -45,9 +45,17 @@ import net.forbric.kernel.util.Caught;
  * local the compiler left unnamed such as a for-each's array and index, the type of what produced it). In the current body
  * the same local is the one slot holding the same value (the same producing expression, loop counters and array reads
  * included), of the same type. Only then does every captured parameter become {@code @Local(index = slot)} and the
- * capture go; one unproved parameter leaves the injector as written. A slice, a callback group, more than one point, or a
- * point the current body does not select exactly once are left alone. {@code -Dforbric.capturedLocals=off} leaves every
- * capture as compiled.
+ * capture go; one unproved parameter leaves the injector as written.
+ *
+ * <p>Mixin checks the capture at every point it selects, and an {@code @Local(index)} reads that one slot at each, so each
+ * native point is proved against the current point in its place, and every pair must prove the same slots. A call point
+ * is the one call the native body selects and its current occurrence (CallOccurrenceAlignment). Any other point
+ * ({@code @At("RETURN")} of a method NeoForge gave one more local: {@code FogRenderer.setupFog}'s chosen
+ * {@code FogEnvironment} in front of the last float) pairs in instruction order, where both bodies select as many of it,
+ * counted without an ordinal too: a return the carrier added leaves which one is which a guess. A shifted point other
+ * than a call, {@code HEAD} or {@code TAIL}, an {@code INVOKE_ASSIGN} (read after the call, not at it), a slice, a
+ * callback group or more than one {@code @At} are left alone. {@code -Dforbric.capturedLocals=off} leaves every capture as
+ * compiled.
  */
 public final class MixinCapturedLocals {
 	public static final String PROPERTY = "forbric.capturedLocals";
@@ -104,11 +112,8 @@ public final class MixinCapturedLocals {
 	/** Handler parameter → current slot for every captured parameter; null when any is not proved. */
 	static Map<Integer, Integer> convert(MethodNode handler, AnnotationNode at, ClassNode originalOwner, MethodNode before,
 			ClassNode currentOwner, MethodNode after) {
-		List<AbstractInsnNode> nativePoints = MixinCallbackProofs.points(before, at);
-		if (nativePoints == null || nativePoints.size() != 1) return null;
-		AbstractInsnNode nativePoint = nativePoints.getFirst();
-		AbstractInsnNode mergedPoint = mergedPoint(at, originalOwner, before, nativePoint, currentOwner, after);
-		if (mergedPoint == null) return null;
+		List<AbstractInsnNode[]> pairs = pairs(at, originalOwner, before, currentOwner, after);
+		if (pairs == null) return null;
 		Type[] params = Type.getArgumentTypes(handler.desc);
 		int callback = -1;
 		for (int p = 0; p < params.length; p++) {
@@ -122,10 +127,27 @@ public final class MixinCapturedLocals {
 			captured.add(p);
 		}
 		if (captured.isEmpty()) return null;
+		Frame<SourceValue>[] nativeFrames = sources(originalOwner.name, before), mergedFrames = sources(currentOwner.name, after);
+		if (nativeFrames == null || mergedFrames == null) return null;
+		// One index reads one slot at every point: each pair must prove the same slots. Where the current body lists the
+		// same locals in front at every point, the capture still matches as written: nothing to change.
+		Map<Integer, Integer> result = null;
+		boolean asWritten = true;
+		for (AbstractInsnNode[] pair : pairs) {
+			Map<Integer, Integer> proved = proveAt(params, captured, originalOwner, before, nativeFrames, pair[0], currentOwner, after, pair[1]);
+			if (proved == null || result != null && !result.equals(proved)) return null;
+			result = proved;
+			asWritten &= listedAsWritten(after, mergedFrames, pair[1], proved);
+		}
+		return asWritten ? null : result;
+	}
+
+	/** Handler parameter → current slot for every captured parameter at one native point and its current one; null when any is not proved. */
+	private static Map<Integer, Integer> proveAt(Type[] params, List<Integer> captured, ClassNode originalOwner, MethodNode before,
+			Frame<SourceValue>[] nativeFrames, AbstractInsnNode nativePoint, ClassNode currentOwner, MethodNode after, AbstractInsnNode mergedPoint) {
 		Map<Integer, NativeCallChanges.Expr> was = NativeCallChanges.localsAt(originalOwner.name, before, nativePoint);
 		Map<Integer, NativeCallChanges.Expr> now = NativeCallChanges.localsAt(currentOwner.name, after, mergedPoint);
-		Frame<SourceValue>[] nativeFrames = sources(originalOwner.name, before), mergedFrames = sources(currentOwner.name, after);
-		if (was == null || now == null || nativeFrames == null || mergedFrames == null) return null;
+		if (was == null || now == null) return null;
 		int nativeAt = before.instructions.indexOf(nativePoint), mergedAt = after.instructions.indexOf(mergedPoint);
 		// The locals Mixin lists at the native point: every slot past the arguments holding a value there and in scope, in
 		// slot order (the second half of a long or double holds none). Each of the ones captured must have an expression.
@@ -156,33 +178,81 @@ public final class MixinCapturedLocals {
 			if (result.containsValue(found)) return null;
 			result.put(parameter, found);
 		}
-		// Where the current body lists the same locals in front, the capture still matches as written: nothing to change.
-		Frame<SourceValue> mergedFrame = mergedFrames[mergedAt];
-		List<Integer> listed = new ArrayList<>();
-		for (int slot = firstLocal(after); mergedFrame != null && slot < mergedFrame.getLocals() && listed.size() < captured.size(); slot++) {
-			SourceValue held = mergedFrame.getLocal(slot);
-			if (held != null && !held.insns.isEmpty() && inScope(after, slot, mergedAt)) listed.add(slot);
-		}
-		if (listed.equals(new ArrayList<>(result.values()))) return null;
 		return result;
 	}
 
-	/**
-	 * The current point for a native point: the same instruction position when the current body makes the call as often,
-	 * else the occurrence the alignment proves (CallOccurrenceAlignment), for an {@code INVOKE} point; null otherwise.
-	 */
-	private static AbstractInsnNode mergedPoint(AnnotationNode at, ClassNode originalOwner, MethodNode before, AbstractInsnNode nativePoint,
-			ClassNode currentOwner, MethodNode after) {
-		String value = MixinFit.asString(MixinFit.value(at, "value"));
-		if (!"INVOKE".equals(value) || !(nativePoint instanceof MethodInsnNode call)) {
-			List<AbstractInsnNode> merged = MixinCallbackProofs.points(after, at);
-			return merged != null && merged.size() == 1 && ("HEAD".equals(value) || "TAIL".equals(value)) ? merged.getFirst() : null;
+	/** Whether the current body lists, at {@code point}, the locals in front in exactly the slots {@code locals} proved. */
+	private static boolean listedAsWritten(MethodNode after, Frame<SourceValue>[] mergedFrames, AbstractInsnNode point, Map<Integer, Integer> locals) {
+		int mergedAt = after.instructions.indexOf(point);
+		Frame<SourceValue> mergedFrame = mergedFrames[mergedAt];
+		List<Integer> listed = new ArrayList<>();
+		for (int slot = firstLocal(after); mergedFrame != null && slot < mergedFrame.getLocals() && listed.size() < locals.size(); slot++) {
+			SourceValue held = mergedFrame.getLocal(slot);
+			if (held != null && !held.insns.isEmpty() && inScope(after, slot, mergedAt)) listed.add(slot);
 		}
+		return listed.equals(new ArrayList<>(locals.values()));
+	}
+
+	/**
+	 * Each native point with the current point in its place; null where they do not pair. A call point: the one call the
+	 * native body selects, and its current occurrence (mergedCall). Any other point: both bodies' selections in instruction
+	 * order, where they select as many, with and without the ordinal, and Mixin reads the locals at the selected
+	 * instruction (no shift; HEAD and TAIL as before).
+	 */
+	private static List<AbstractInsnNode[]> pairs(AnnotationNode at, ClassNode originalOwner, MethodNode before, ClassNode currentOwner, MethodNode after) {
+		List<AbstractInsnNode> nativePoints = MixinCallbackProofs.points(before, at);
+		if (nativePoints == null || nativePoints.isEmpty()) return null;
+		String value = MixinFit.asString(MixinFit.value(at, "value"));
+		if ("INVOKE".equals(value)) {
+			if (nativePoints.size() != 1 || !(nativePoints.getFirst() instanceof MethodInsnNode call)) return null;
+			AbstractInsnNode merged = mergedCall(call, originalOwner, before, currentOwner, after);
+			return merged == null ? null : List.<AbstractInsnNode[]>of(new AbstractInsnNode[] {call, merged});
+		}
+		// INVOKE_ASSIGN: Mixin reads the locals after the call (and its store), not at the call the selection names.
+		if (value == null || "INVOKE_ASSIGN".equals(value)) return null;
+		if (!"HEAD".equals(value) && !"TAIL".equals(value) && shifted(at)) return null;
+		List<AbstractInsnNode> mergedPoints = MixinCallbackProofs.points(after, at);
+		if (mergedPoints == null || mergedPoints.size() != nativePoints.size()) return null;
+		AnnotationNode every = unnumbered(at);
+		if (every != at) {
+			List<AbstractInsnNode> nativeEvery = MixinCallbackProofs.points(before, every), mergedEvery = MixinCallbackProofs.points(after, every);
+			if (nativeEvery == null || mergedEvery == null || nativeEvery.size() != mergedEvery.size()) return null;
+		}
+		List<AbstractInsnNode[]> pairs = new ArrayList<>();
+		for (int i = 0; i < nativePoints.size(); i++) pairs.add(new AbstractInsnNode[] {nativePoints.get(i), mergedPoints.get(i)});
+		return pairs;
+	}
+
+	/** Whether {@code at} moves the point off the instruction it selects. */
+	private static boolean shifted(AnnotationNode at) {
+		Object shift = MixinFit.value(at, "shift");
+		return shift != null && !"NONE".equals(MixinFit.asString(shift));
+	}
+
+	/** {@code at} without its ordinal: every instruction it would select; {@code at} itself when it has none. */
+	private static AnnotationNode unnumbered(AnnotationNode at) {
+		if (MixinFit.value(at, "ordinal") == null) return at;
+		AnnotationNode every = new AnnotationNode(at.desc);
+		every.values = new ArrayList<>();
+		for (int i = 0; i + 1 < at.values.size(); i += 2) {
+			if ("ordinal".equals(at.values.get(i))) continue;
+			every.values.add(at.values.get(i));
+			every.values.add(at.values.get(i + 1));
+		}
+		return every;
+	}
+
+	/**
+	 * The current occurrence of a native call: the same position when the current body makes the call as often, else the
+	 * occurrence the alignment proves (CallOccurrenceAlignment); null otherwise.
+	 */
+	private static AbstractInsnNode mergedCall(MethodInsnNode call, ClassNode originalOwner, MethodNode before,
+			ClassNode currentOwner, MethodNode after) {
 		String member = CallOccurrenceAlignment.member(call);
 		List<AbstractInsnNode> nativeCalls = new ArrayList<>(), mergedCalls = new ArrayList<>();
 		for (AbstractInsnNode i : before.instructions) if (i instanceof MethodInsnNode c && CallOccurrenceAlignment.member(c).equals(member)) nativeCalls.add(i);
 		for (AbstractInsnNode i : after.instructions) if (i instanceof MethodInsnNode c && CallOccurrenceAlignment.member(c).equals(member)) mergedCalls.add(i);
-		int k = nativeCalls.indexOf(nativePoint);
+		int k = nativeCalls.indexOf(call);
 		if (k < 0 || mergedCalls.isEmpty()) return null;
 		int live;
 		if (mergedCalls.size() == nativeCalls.size()) live = k;
