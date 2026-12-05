@@ -16,7 +16,10 @@
 
 package net.forbric.kernel.mixin;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -64,12 +67,24 @@ import net.forbric.kernel.util.ForbricLog;
  *
  * <p>A single-argument {@code @ModifyArg} is also safe when it declares an explicit original argument index
  * and both its parameter and return type equal that argument. Appending parameters cannot change that index.
- * A handler receiving the entire argument list or relying on an inferred index remains untouched.
+ * A handler receiving the entire argument list or relying on an inferred index remains untouched. Its other
+ * parameters may be named, unique {@code @Local}s of the method, or MixinExtras {@code @Share} references: a value the
+ * method's handlers share, which is neither an argument of the call nor a local of the method, so it says nothing about
+ * the call either (ModernFix's language-map {@code @ModifyArg} on the client language constructor NeoForge widened).
  *
  * <p>The move itself is a prefix, and only a prefix: same owner, same name, same return type, and the parameters
  * the mixin named must be the FIRST ones of the call it lands on. It fires only when the named call is nowhere in
  * the bodies the injector selects and exactly ONE widened call is; two and it declines, because picking between
  * overloads is how an injection lands silently in the wrong place.
+ *
+ * <p>Two widened calls can still be one: when the carrier appended its parameters to two overloads of the owner, the
+ * longer overload's widened form starts with the shorter one's parameters too. NeoForge's block outline state keeps
+ * vanilla's {@code (BlockPos, boolean, boolean, VoxelShape)} and its seven-argument form beside each with a
+ * {@code List} of custom renderers appended, and the extractor builds only the two widened forms: by prefix alone both
+ * are the four-argument one widened. The owner's declarations settle it, where the owner can be read — a widened form
+ * that is also the widening of a longer overload the owner declares (itself the named one widened) is that overload's,
+ * and of several widened forms only the others remain. One widened form is never discarded this way: it is moved to as
+ * before.
  *
  * <p>The same holds for a construction. NeoForge builds {@code BlockParticleOption} with the block position appended
  * in {@code Entity.spawnSprintParticle} and {@code LivingEntity.checkFallDamage}; fabric-particles'
@@ -77,6 +92,19 @@ import net.forbric.kernel.util.ForbricLog;
  * and a mob's landing dust and sprint dust never learned the ground block. An {@code @At(NEW)} whose target is a
  * constructor descriptor moves the same way — only for the argument-blind injectors, pairing each {@code NEW} with
  * its own {@code <init>} ({@code -Dforbric.mixinAtWidenNew=off} for this part alone).
+ *
+ * <h2>A wrap of a widened construction</h2>
+ *
+ * <p>A {@code @WrapOperation} of NEW mirrors the construction's arguments, so its point moves only with a wrapper, built
+ * as {@link MixinWrapOperationShim} builds one for a call it binds (that shim wraps the {@code INVOKE} points; this one
+ * the constructions, whose point it already moves): the handler keeps its name and annotation on a method that takes
+ * the widened construction's arguments, and the original, set aside, is handed the arguments it was written for and an
+ * {@code Operation} that appends the call site's own appended values. So the construction the handler asks for carries
+ * whatever the carrier appended — NeoForge's custom outline renderers reach the state a highlight library wraps — and a
+ * handler that builds its own instance instead does what it does natively, without them. Only for a handler of the
+ * named construction's shape (its arguments, unannotated, then the {@code Operation}; returning the constructed type;
+ * static exactly when the selected methods are), one point, no slice and no ordinal.
+ * {@code -Dforbric.mixinAtWidenWrap=off} leaves these as compiled.
  *
  * <h2>One decision, two readers</h2>
  *
@@ -139,6 +167,11 @@ public final class MixinAtWidenedCall {
 	private static final String GROUP_DESC = "Lorg/spongepowered/asm/mixin/injection/Group;";
 	private static final String MODIFY_ARG = "Lorg/spongepowered/asm/mixin/injection/ModifyArg;";
 	private static final String REDIRECT = "Lorg/spongepowered/asm/mixin/injection/Redirect;";
+	private static final String WRAP_OPERATION = MixinWrapOperationShim.WRAP_OPERATION;
+	private static final Type OPERATION = Type.getObjectType(MixinWrapOperationShim.OPERATION);
+	private static final String SHARE = "Lcom/llamalad7/mixinextras/sugar/Share;";
+	/** The reference types a {@code @Share} parameter is declared as ({@code LocalRef}, {@code LocalIntRef}, …). */
+	private static final String SHARED_REFERENCE = "com/llamalad7/mixinextras/sugar/ref/Local";
 	/**
 	 * The suffix a redirect handler moves to, under the wrapper that takes the widened call's arguments, before the mixin's
 	 * mark ({@link MixinHandlerShim#asideName}).
@@ -157,6 +190,13 @@ public final class MixinAtWidenedCall {
 
 	static boolean newEnabled() {
 		return enabled() && !"off".equalsIgnoreCase(System.getProperty(NEW_PROPERTY, "on"));
+	}
+
+	/** {@code -Dforbric.mixinAtWidenWrap=off} leaves a {@code @WrapOperation} of a widened construction as compiled. */
+	public static final String WRAP_PROPERTY = "forbric.mixinAtWidenWrap";
+
+	static boolean wrapEnabled() {
+		return newEnabled() && !"off".equalsIgnoreCase(System.getProperty(WRAP_PROPERTY, "on"));
 	}
 
 	/** {@code -Dforbric.mixinAtWidenRedirect=off} leaves a redirect of a widened static call as compiled. */
@@ -208,6 +248,15 @@ public final class MixinAtWidenedCall {
 	 * by nesting depth (as Mixin's BeforeNew does), so {@code new Outer(new T(a, b, c))} is judged by T's.
 	 */
 	public static String widenedNewIn(MethodNode body, String target) {
+		return widenedNewIn(body, target, null);
+	}
+
+	/**
+	 * As {@link #widenedNewIn(MethodNode, String)}, with several widened forms told apart by the constructors the type
+	 * declares, read through {@code owners} ({@link #ownForms}); {@code owners} null or not knowing the type leaves them
+	 * ambiguous.
+	 */
+	public static String widenedNewIn(MethodNode body, String target, Function<String, ClassNode> owners) {
 		if (!newEnabled() || body == null || body.instructions == null || target == null || !target.startsWith("(")) return null;
 		Type method;
 		try {
@@ -235,9 +284,58 @@ public final class MixinAtWidenedCall {
 			if (init.desc.equals(named)) return null;
 			if (widens(named, init.desc)) widened.add(init.desc);
 		}
+		widened = ownForms(widened, named, owners, type, "<init>");
 		if (widened.size() != 1) return null;
 		String desc = widened.iterator().next();
 		return Type.getMethodDescriptor(Type.getObjectType(type), Type.getArgumentTypes(desc));
+	}
+
+	/**
+	 * Of several widened forms of {@code named}, the ones that are not the widening of a longer overload {@code owner}
+	 * declares: a form that starts with the parameters of a declared {@code name} which itself starts with
+	 * {@code named}'s is that overload's, appended to as the named one was. One form, or no owner to read, is returned
+	 * as it is: this only tells apart forms the prefix rule cannot, it never discards the only candidate.
+	 */
+	static Set<String> ownForms(Set<String> widened, String named, Function<String, ClassNode> owners, String owner, String name) {
+		if (widened.size() < 2 || owners == null) return widened;
+		Set<String> declared = declaredForms(owners, owner, name);
+		Set<String> own = new LinkedHashSet<>();
+		for (String form : widened) {
+			boolean longer = false;
+			for (String overload : declared) {
+				if (!overload.equals(form) && widens(named, overload) && widens(overload, form)) {
+					longer = true;
+					break;
+				}
+			}
+			if (!longer) own.add(form);
+		}
+		return own;
+	}
+
+	/**
+	 * The descriptors of {@code name} that {@code owner} declares — a method's also where a supertype declares it, a
+	 * constructor only where the class itself does — as {@code owners} reads them. The JDK's own types are not read: the
+	 * carrier widens no method of theirs.
+	 */
+	private static Set<String> declaredForms(Function<String, ClassNode> owners, String owner, String name) {
+		Set<String> forms = new LinkedHashSet<>();
+		Deque<String> pending = new ArrayDeque<>();
+		pending.add(owner);
+		Set<String> seen = new HashSet<>();
+		while (!pending.isEmpty()) {
+			String next = pending.poll();
+			if (next.startsWith("java/") || !seen.add(next)) continue;
+			ClassNode declaring = owners.apply(next);
+			if (declaring == null) continue;
+			if (declaring.methods != null) {
+				for (MethodNode method : declaring.methods) if (method.name.equals(name)) forms.add(method.desc);
+			}
+			if ("<init>".equals(name)) break;
+			if (declaring.superName != null) pending.add(declaring.superName);
+			if (declaring.interfaces != null) pending.addAll(declaring.interfaces);
+		}
+		return forms;
 	}
 
 	/** One {@code @At} member target, split into the parts this rule reasons about. */
@@ -297,6 +395,15 @@ public final class MixinAtWidenedCall {
 	 * method no instruction in this base reaches.
 	 */
 	public static String widenedIn(MethodNode body, String target) {
+		return widenedIn(body, target, null);
+	}
+
+	/**
+	 * As {@link #widenedIn(MethodNode, String)}, with several widened calls told apart by the overloads the owner
+	 * declares, read through {@code owners} ({@link #ownForms}); {@code owners} null or not knowing the owner leaves them
+	 * ambiguous.
+	 */
+	public static String widenedIn(MethodNode body, String target, Function<String, ClassNode> owners) {
 		if (!enabled() || body == null || body.instructions == null) return null;
 		Member member = parse(target);
 		if (member == null) return null;
@@ -309,6 +416,7 @@ public final class MixinAtWidenedCall {
 			if (call.desc.equals(member.descriptor())) return null;
 			if (widens(member.descriptor(), call.desc)) candidates.add(call.desc);
 		}
+		candidates = ownForms(candidates, member.descriptor(), owners, member.owner(), member.name());
 		if (candidates.size() != 1) return null;
 		return new Member(member.owner(), member.name(), candidates.iterator().next()).render();
 	}
@@ -336,10 +444,13 @@ public final class MixinAtWidenedCall {
 				List<MethodNode> bodies = movable(method, injector, declared);
 				if (bodies == null) continue;
 				List<String[]> moves = new ArrayList<>();
-				widened += widenOne(mixin.name, method, injector, injector, bodies, moves);
+				widened += widenOne(mixin.name, method, injector, injector, bodies, targets, moves);
 				// A redirect's handler mirrors the call, so the call it now names needs a handler of that shape.
 				if (REDIRECT.equals(injector.desc) && moves.size() == 1) wrappers.add(redirectWrapper(mixin, method, injector,
 						moves.getFirst()[0], moves.getFirst()[1]));
+				// …and so does a wrap's: the construction it now names needs the wrapper that appends the carrier's arguments.
+				if (WRAP_OPERATION.equals(injector.desc) && moves.size() == 1) wrappers.add(MixinWrapOperationShim.wrapWidenedConstruction(
+						mixin, method, injector, moves.getFirst()[0], moves.getFirst()[1]));
 			}
 		}
 		mixin.methods.addAll(wrappers);
@@ -401,9 +512,18 @@ public final class MixinAtWidenedCall {
 	 */
 	public static String wouldMove(MethodNode handler, AnnotationNode injector, List<MethodNode> declared, String atValue,
 			String target) {
+		return wouldMove(handler, injector, declared, atValue, target, null);
+	}
+
+	/**
+	 * As above, with {@code owners} reading a called or constructed type's declarations, as {@link #widen}'s
+	 * {@code targets} does, to tell apart widened forms of two overloads ({@link #ownForms}).
+	 */
+	public static String wouldMove(MethodNode handler, AnnotationNode injector, List<MethodNode> declared, String atValue,
+			String target, Function<String, ClassNode> owners) {
 		if (!enabled() || handler == null || injector == null || declared == null || atValue == null || target == null) return null;
 		List<MethodNode> bodies = movable(handler, injector, declared);
-		return bodies == null ? null : decide(handler, injector, bodies, atValue, target);
+		return bodies == null ? null : decide(handler, injector, bodies, atValue, target, owners);
 	}
 
 	/**
@@ -414,7 +534,9 @@ public final class MixinAtWidenedCall {
 	private static List<MethodNode> movable(MethodNode handler, AnnotationNode injector, List<MethodNode> declared) {
 		if (!annotationsOf(handler).contains(injector) || inGroup(handler)) return null;
 		if (!ARGUMENT_BLIND.contains(injector.desc) && !MODIFY_ARG.equals(injector.desc)
-				&& !(REDIRECT.equals(injector.desc) && redirectEnabled())) return null;
+				&& !(REDIRECT.equals(injector.desc) && redirectEnabled()) && !(WRAP_OPERATION.equals(injector.desc) && wrapEnabled())) {
+			return null;
+		}
 		List<MethodNode> bodies = selected(injector, declared);
 		return bodies.isEmpty() ? null : bodies;
 	}
@@ -440,18 +562,79 @@ public final class MixinAtWidenedCall {
 
 	/** The moved target for one point of an injector that {@link #movable} allowed, or null. */
 	private static String decide(MethodNode handler, AnnotationNode injector, List<MethodNode> bodies, String atValue,
-			String target) {
+			String target, Function<String, ClassNode> owners) {
 		boolean blind = ARGUMENT_BLIND.contains(injector.desc);
 		if (CALL_SITES.contains(atValue)) {
-			String moved = widenedAcross(bodies, target);
+			// A wrap of a call the carrier widened or reordered is MixinWrapOperationShim's, which binds it with a wrapper.
+			if (WRAP_OPERATION.equals(injector.desc)) return null;
+			String moved = widenedAcross(bodies, target, owners);
 			if (moved == null) return null;
 			if (REDIRECT.equals(injector.desc)) {
 				return "INVOKE".equals(atValue) && staticRedirect(handler, bodies, target, moved) ? moved : null;
 			}
 			return blind || singleArgumentAtFixedIndex(handler, injector, target, moved, bodies) ? moved : null;
 		}
-		if ("NEW".equals(atValue) && blind && target.startsWith("(")) return widenedNewAcross(bodies, target);
+		if ("NEW".equals(atValue) && target.startsWith("(")) {
+			if (blind) return widenedNewAcross(bodies, target, owners);
+			if (WRAP_OPERATION.equals(injector.desc) && wrapEnabled() && wrapsConstruction(handler, injector, bodies, target)) {
+				return widenedNewAcross(bodies, target, owners);
+			}
+		}
 		return null;
+	}
+
+	/**
+	 * A {@code @WrapOperation} the construction wrapper can serve: one point, no slice and no ordinal; a handler that takes
+	 * the named construction's arguments, unannotated, then the {@code Operation}, and returns the constructed type; and
+	 * static exactly when every selected method is, as the shim's call wrapper requires.
+	 */
+	private static boolean wrapsConstruction(MethodNode handler, AnnotationNode injector, List<MethodNode> bodies, String target) {
+		if (handler.name.contains(MixinHandlerShim.INNER_SUFFIX) || MixinFit.value(injector, "slice") != null) return false;
+		List<AnnotationNode> points = MixinFit.atNodes(injector);
+		if (points.size() != 1 || MixinFit.value(points.getFirst(), "ordinal") instanceof Number n && n.intValue() >= 0) return false;
+		Type[] wanted;
+		Type constructed;
+		try {
+			wanted = Type.getArgumentTypes(target);
+			constructed = Type.getReturnType(target);
+		} catch (RuntimeException malformed) {
+			Caught.expected(malformed);
+			return false;
+		}
+		Type[] params = Type.getArgumentTypes(handler.desc);
+		if (!Type.getReturnType(handler.desc).equals(constructed) || params.length < wanted.length + 1
+				|| !params[wanted.length].equals(OPERATION)) return false;
+		for (int i = 0; i < wanted.length; i++) if (!params[i].equals(wanted[i])) return false;
+		for (int i = 0; i <= wanted.length; i++) if (!parameterAnnotations(handler, i).isEmpty()) return false;
+		boolean handlerStatic = (handler.access & Opcodes.ACC_STATIC) != 0;
+		for (MethodNode body : bodies) if (handlerStatic != ((body.access & Opcodes.ACC_STATIC) != 0)) return false;
+		return true;
+	}
+
+	/** Every annotation on {@code handler}'s parameter {@code parameter}, both retentions. */
+	private static List<AnnotationNode> parameterAnnotations(MethodNode handler, int parameter) {
+		List<AnnotationNode> found = new ArrayList<>();
+		for (List<AnnotationNode>[] retention : List.of(nonNull(handler.visibleParameterAnnotations),
+				nonNull(handler.invisibleParameterAnnotations))) {
+			if (parameter < retention.length && retention[parameter] != null) found.addAll(retention[parameter]);
+		}
+		return found;
+	}
+
+	@SuppressWarnings("unchecked")
+	private static List<AnnotationNode>[] nonNull(List<AnnotationNode>[] annotations) {
+		return annotations == null ? new List[0] : annotations;
+	}
+
+	/**
+	 * Whether {@code handler}'s parameter {@code parameter} is a MixinExtras {@code @Share} and nothing else: a reference
+	 * the target method's handlers share, made by MixinExtras in that method — no argument of the call and no local of the
+	 * method, so nothing a widened call changes.
+	 */
+	private static boolean sharedOnly(MethodNode handler, int parameter, Type type) {
+		List<AnnotationNode> annotations = parameterAnnotations(handler, parameter);
+		return annotations.size() == 1 && SHARE.equals(annotations.getFirst().desc) && type.getSort() == Type.OBJECT
+				&& type.getInternalName().startsWith(SHARED_REFERENCE);
 	}
 
 	/**
@@ -493,9 +676,11 @@ public final class MixinAtWidenedCall {
 				|| !Type.getReturnType(handler.desc).equals(parameters[index])) return false;
 		if (captured.length == 1) return true;
 		// Sugar locals belong to the enclosing method, not the widened call's argument list. Keep them only
-		// when every additional parameter is an explicitly named/indexed, unique in-scope local at every site.
+		// when every additional parameter is an explicitly named/indexed, unique in-scope local at every site, or a
+		// shared reference, which belongs to no site at all.
 		Member wide = parse(moved);
 		for (int parameter = 1; parameter < captured.length; parameter++) {
+			if (sharedOnly(handler, parameter, captured[parameter])) continue;
 			AnnotationNode local = explicitLocal(handler, parameter);
 			if (local == null) return false;
 			for (MethodNode body : bodies) for (AbstractInsnNode instruction : body.instructions) {
@@ -570,7 +755,7 @@ public final class MixinAtWidenedCall {
 
 	/** Walks the injector's values — {@code @At} sits nested inside it, sometimes in a list. */
 	private static int widenOne(String mixinName, MethodNode handler, AnnotationNode injector, AnnotationNode annotation,
-			List<MethodNode> bodies, List<String[]> moves) {
+			List<MethodNode> bodies, Function<String, ClassNode> owners, List<String[]> moves) {
 		if (annotation == null || annotation.values == null) return 0;
 
 		int widened = 0;
@@ -587,7 +772,7 @@ public final class MixinAtWidenedCall {
 			Object name = annotation.values.get(i);
 			Object value = annotation.values.get(i + 1);
 			if (isAt && "target".equals(name) && value instanceof String target && CALL_SITES.contains(atValue)) {
-				String moved = decide(handler, injector, bodies, atValue, target);
+				String moved = decide(handler, injector, bodies, atValue, target, owners);
 				if (moved != null) {
 					annotation.values.set(i + 1, moved);
 					widened++;
@@ -605,50 +790,64 @@ public final class MixinAtWidenedCall {
 					}
 				}
 			} else if (isAt && "target".equals(name) && value instanceof String target && "NEW".equals(atValue)) {
-				String moved = decide(handler, injector, bodies, atValue, target);
+				String moved = decide(handler, injector, bodies, atValue, target, owners);
 				if (moved != null) {
 					annotation.values.set(i + 1, moved);
 					widened++;
-					ForbricLog.info("[Forbric/Mixin] %s: injection point NEW %s names the vanilla constructor, and nothing in "
-							+ "the method it selects constructs that — pointed at %s, the same construction with the "
-							+ "arguments the surviving carrier appended", mixinName.replace('/', '.'), target, moved);
+					moves.add(new String[] {target, moved});
+					// A wrap's move is told with its wrapper (MixinWrapOperationShim.wrapWidenedConstruction).
+					if (!WRAP_OPERATION.equals(injector.desc)) {
+						ForbricLog.info("[Forbric/Mixin] %s: injection point NEW %s names the vanilla constructor, and nothing "
+								+ "in the method it selects constructs that — pointed at %s, the same construction with the "
+								+ "arguments the surviving carrier appended", mixinName.replace('/', '.'), target, moved);
+					}
 				}
 			} else if (value instanceof AnnotationNode nested) {
-				widened += widenOne(mixinName, handler, injector, nested, bodies, moves);
+				widened += widenOne(mixinName, handler, injector, nested, bodies, owners, moves);
 			} else if (value instanceof List<?> list) {
 				for (Object item : new ArrayList<>(list)) {
-					if (item instanceof AnnotationNode nested) widened += widenOne(mixinName, handler, injector, nested, bodies, moves);
+					if (item instanceof AnnotationNode nested) {
+						widened += widenOne(mixinName, handler, injector, nested, bodies, owners, moves);
+					}
 				}
 			}
 		}
 		return widened;
 	}
 
-	/** The one widened form across every selected body, or {@code null} if any body calls the named one as written. */
-	private static String widenedAcross(List<MethodNode> bodies, String target) {
+	/**
+	 * The one widened form across every selected body, or {@code null} if any body calls the named one as written. The
+	 * bodies' forms are told apart as one body's are ({@link #ownForms}).
+	 */
+	private static String widenedAcross(List<MethodNode> bodies, String target, Function<String, ClassNode> owners) {
 		Set<String> moved = new LinkedHashSet<>();
 		for (MethodNode body : bodies) {
-			String one = widenedIn(body, target);
+			String one = widenedIn(body, target, owners);
 			if (one == null && callsExactly(body, target)) return null;
-			if (one != null) moved.add(one);
+			if (one != null) moved.add(parse(one).descriptor());
 		}
-		return moved.size() == 1 ? moved.iterator().next() : null;
+		if (moved.isEmpty()) return null;
+		Member member = parse(target);
+		moved = ownForms(moved, member.descriptor(), owners, member.owner(), member.name());
+		return moved.size() == 1 ? new Member(member.owner(), member.name(), moved.iterator().next()).render() : null;
 	}
 
 	/** The one widened construction across every selected body, or {@code null} if any body builds the named one. */
-	private static String widenedNewAcross(List<MethodNode> bodies, String target) {
+	private static String widenedNewAcross(List<MethodNode> bodies, String target, Function<String, ClassNode> owners) {
 		Set<String> moved = new LinkedHashSet<>();
 		Type method = Type.getMethodType(target);
+		String type = method.getReturnType().getInternalName();
 		String named = Type.getMethodDescriptor(Type.VOID_TYPE, method.getArgumentTypes());
 		for (MethodNode body : bodies) {
 			if (body.instructions != null) for (AbstractInsnNode insn : body.instructions) {
 				if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESPECIAL && call.name.equals("<init>")
-						&& call.owner.equals(method.getReturnType().getInternalName()) && call.desc.equals(named)) return null;
+						&& call.owner.equals(type) && call.desc.equals(named)) return null;
 			}
-			String one = widenedNewIn(body, target);
-			if (one != null) moved.add(one);
+			String one = widenedNewIn(body, target, owners);
+			if (one != null) moved.add(Type.getMethodDescriptor(Type.VOID_TYPE, Type.getArgumentTypes(one)));
 		}
-		return moved.size() == 1 ? moved.iterator().next() : null;
+		moved = ownForms(moved, named, owners, type, "<init>");
+		return moved.size() == 1 ? Type.getMethodDescriptor(Type.getObjectType(type), Type.getArgumentTypes(moved.iterator().next())) : null;
 	}
 
 	private static boolean callsExactly(MethodNode body, String target) {
