@@ -28,6 +28,11 @@ public final class CompatibilityDecision {
 	private static final Set<String> QUICK_PLAY = Set.of("--quickPlaySingleplayer", "--quickPlayMultiplayer", "--quickPlayRealms");
 	/** The argument of this launch that opens a world straight away, or null. */
 	private static volatile String opensAWorldAtOnce;
+	/**
+	 * Whether the game's quick play waits for the launch's questions: the guard {@code CompatibilityPromptTickInjector}
+	 * puts at the head of {@code QuickPlay.connect} can land on this game. False until the boot has looked.
+	 */
+	private static volatile boolean quickPlayWaits;
 	private static volatile boolean launchStopRequested;
 
 	private CompatibilityDecision() { }
@@ -43,9 +48,10 @@ public final class CompatibilityDecision {
 	}
 
 	/**
-	 * Remembers whether the client was told to open a world as soon as it has loaded. Then there is no moment to ask in
-	 * the game before the world is loaded and saved -- {@code Minecraft.doWorldLoad} writes level.dat and runs its own
-	 * loop without the tick the prompt hangs on -- so a question no window could ask is not moved there.
+	 * Remembers whether the client was told to open a world as soon as it has loaded. The game runs that quick play
+	 * before the first tick the prompt hangs on, and a singleplayer world is then loaded and saved before anyone could
+	 * be asked -- {@code Minecraft.doWorldLoad} writes level.dat and runs its own loop without that tick. So a question no
+	 * window could ask moves to the game only while the quick play waits for its answer ({@link #noteQuickPlayWaits}).
 	 */
 	public static void noteGameArguments(String[] args) {
 		String found = null;
@@ -55,6 +61,14 @@ public final class CompatibilityDecision {
 			}
 		}
 		opensAWorldAtOnce = found;
+	}
+
+	/**
+	 * Whether the game's quick play waits while the launch's own question is open, as the boot found the game before
+	 * any of it loaded. Without the wait, a launch that opens a world at once and could not ask in a window is refused.
+	 */
+	public static void noteQuickPlayWaits(boolean waits) {
+		quickPlayWaits = waits;
 	}
 
 	/** Boot integration: false means the caller must stop before entering the game. */
@@ -111,7 +125,8 @@ public final class CompatibilityDecision {
 	 *
 	 * <p>The first decision of a launch also shows the dependency notice the audit held back, so the player sees
 	 * ONE window: the fail-closed confirmation, with the notice folded in, when a required loss needs an answer;
-	 * the old fail-open notice when nothing does; nothing at all under strict or without a display.
+	 * the old fail-open notice when nothing does and it names an unmet dependency (mixin breaks alone are suspicions,
+	 * see {@code offerNotice}); nothing at all under strict or without a display.
 	 */
 	public static boolean decide(List<CompatibilityFinding> findings, boolean isClient) {
 		// The window is a separate process: what matters is whether THAT process can draw. A macOS client keeps AWT
@@ -171,7 +186,7 @@ public final class CompatibilityDecision {
 	static boolean decide(List<CompatibilityFinding> findings, Policy policy, boolean display, boolean isClient,
 			DependencyDialog.Notice notice, Windows windows) {
 		List<CompatibilityFinding> required = findings.stream().filter(CompatibilityFinding::confirmedRequired).toList();
-		if (required.isEmpty()) return notice.isEmpty() || windows.notice(notice, suspected(notice));
+		if (required.isEmpty()) return offerNotice(notice, windows);
 		// A release gate stays strict even if this process previously had an interactive approval. Strict never
 		// asks, so the notice is not shown either: a window offering a choice the policy has already made would lie.
 		if (policy == Policy.STRICT) {
@@ -180,7 +195,7 @@ public final class CompatibilityDecision {
 		}
 		if (policy == Policy.CONTINUE) {
 			accept(required);
-			return notice.isEmpty() || windows.notice(notice, suspected(notice));
+			return offerNotice(notice, windows);
 		}
 		List<CompatibilityFinding> unanswered;
 		boolean allInGame;
@@ -188,7 +203,7 @@ public final class CompatibilityDecision {
 			unanswered = required.stream().filter(f -> !ACCEPTED.contains(f.key())).toList();
 			allInGame = unanswered.stream().allMatch(f -> IN_GAME.contains(f.key()));
 		}
-		if (unanswered.isEmpty()) return notice.isEmpty() || windows.notice(notice, suspected(notice));
+		if (unanswered.isEmpty()) return offerNotice(notice, windows);
 		// Already handed to the game: it asks once it is up, and a later boundary must not stop it first.
 		if (isClient && allInGame) return true;
 		if (!display) {
@@ -219,6 +234,27 @@ public final class CompatibilityDecision {
 	}
 
 	/**
+	 * The fail-open notice, opened for what it states as fact: an unmet dependency.
+	 *
+	 * <p>Its Quit stops the launch, so a notice holding only mixin breaks opens nothing. Every break is a preflight
+	 * suspicion -- an anchor on another mod's class did not resolve before Mixin ran; application has not been observed
+	 * -- and only an observed loss may ask the player to continue or quit. Issue #61 was a launch stopped that way, on
+	 * an anchor the game's own class did carry. The guest adapter's WARN, load-report.txt and the Mods screen still name
+	 * each break, and a window opened for a fact, or a confirmed loss's confirmation, still lists them.
+	 */
+	private static boolean offerNotice(DependencyDialog.Notice notice, Windows windows) {
+		if (notice.rows().isEmpty()) {
+			if (!notice.mixins().isEmpty()) {
+				ForbricLog.info("[Forbric/Compatibility] %d mixin(s) did not attach to another mod at preflight: a suspicion, "
+						+ "not an observed loss, so no window asks about it; the log above, load-report.txt and the Mods "
+						+ "screen name them", notice.mixins().size());
+			}
+			return true;
+		}
+		return windows.notice(notice, suspected(notice));
+	}
+
+	/**
 	 * Hands {@code unanswered} to the game's own prompt, when a client cannot show the window that asks.
 	 *
 	 * <p>The question still has to be answered; only where it is asked changes. The game draws its windows itself, so
@@ -228,14 +264,17 @@ public final class CompatibilityDecision {
 	 * Quit -- or closing it -- stops the game, as Quit in the window would have. Reading "could not ask" as "the player
 	 * said no" stopped every such launch while showing the player nothing but a line at the end of the log.
 	 *
-	 * <p>Not when the launcher asked for a world straight away ({@link #noteGameArguments}): that world would be loaded
-	 * and saved before the game's first tick could ask, so the launch is not approved, as before, and the log says why.
+	 * <p>A launcher that asked for a world, a server or a realm straight away ({@link #noteGameArguments}) is asked the
+	 * same way: its quick play waits, on the title, until the player has answered ({@code
+	 * KernelCompatibilityPrompts.connectWhenAnswered}), and Continue makes that connection. Only where that wait cannot
+	 * land on the game ({@link #noteQuickPlayWaits}) would the world be loaded and saved before the game's first tick
+	 * could ask, so there the launch is not approved, as before, and the log says why.
 	 */
 	private static boolean askInGame(List<CompatibilityFinding> unanswered, DependencyDialog.Notice notice,
 			Windows windows, String why) {
 		windows.unshown(notice, why);
 		String quickPlay = opensAWorldAtOnce;
-		if (quickPlay != null) {
+		if (quickPlay != null && !quickPlayWaits) {
 			ForbricLog.error("[Forbric/Compatibility] %s, and the launcher asked to open a world straight away (%s): the game "
 					+ "would load and save it before its own window could ask, so continuation was not approved. Launch "
 					+ "without %s to be asked on the title screen", why, quickPlay, quickPlay);
@@ -245,14 +284,19 @@ public final class CompatibilityDecision {
 			for (CompatibilityFinding f : unanswered) IN_GAME.add(f.key());
 		}
 		ForbricLog.warn("[Forbric/Compatibility] %s; %d required feature loss(es) will be asked about in the game's own "
-				+ "window on the title screen, and nothing is approved until the player answers there", why,
-				unanswered.size());
+				+ "window on the title screen, and nothing is approved until the player answers there%s", why,
+				unanswered.size(), quickPlay == null ? "" : "; the launcher's " + quickPlay + " waits for that answer");
 		return true;
 	}
 
 	/** Whether the launch handed {@code finding} to the game to ask about, so that refusing it stops the game. */
 	public static synchronized boolean askedInGameForTheLaunch(CompatibilityFinding finding) {
 		return IN_GAME.contains(finding.key());
+	}
+
+	/** Whether a question the launch handed to the game is still unanswered there; a launcher's quick play waits for it. */
+	public static synchronized boolean launchQuestionsOpen() {
+		return !IN_GAME.isEmpty();
 	}
 
 	/**
@@ -323,6 +367,7 @@ public final class CompatibilityDecision {
 		QUEUED.clear();
 		IN_GAME.clear();
 		opensAWorldAtOnce = null;
+		quickPlayWaits = false;
 		launchStopRequested = false;
 		DependencyDialog.takeHeld();
 		DependencyDialog.forgetUnavailable();

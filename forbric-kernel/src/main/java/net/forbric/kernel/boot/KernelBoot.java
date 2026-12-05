@@ -1158,7 +1158,13 @@ public final class KernelBoot {
 		// Evidence, not the end of loading: no mod has initialised yet, so this boundary may name what already
 		// failed but must not be the one that says every mod finished loading.
 		KernelLoadReport.writeEvidence();
-		if (side.api().isClient()) net.forbric.kernel.ui.CompatibilityDecision.noteGameArguments(args);
+		if (side.api().isClient()) {
+			net.forbric.kernel.ui.CompatibilityDecision.noteGameArguments(args);
+			// Whether a launcher's quick play can wait for a question no window could ask: read from the game before any
+			// of it loads, by the same test the transformer that makes it wait applies when the class does load.
+			net.forbric.kernel.ui.CompatibilityDecision.noteQuickPlayWaits(net.forbric.kernel.transform.CompatibilityPromptTickInjector
+					.holdsQuickPlay(readDeclaration(loader, net.forbric.kernel.transform.CompatibilityPromptTickInjector.QUICK_PLAY)));
+		}
 		net.forbric.kernel.ui.CompatibilityDecision.requireContinuation(side.api().isClient());
 
 		// NeoForge's GraphicsBootstrapper services: genuine FML runs them first of all, before its early window and long
