@@ -52,7 +52,10 @@ import org.objectweb.asm.Type;
 class KernelGuestMixinAdapterTest {
 	@org.junit.jupiter.api.BeforeEach
 	@org.junit.jupiter.api.AfterEach
-	void clearCompatibilityEvidence() { net.forbric.api.CompatibilityFindings.reset(); }
+	void clearCompatibilityEvidence() {
+		net.forbric.api.CompatibilityFindings.reset();
+		KernelGuestMixinAdapter.resetForTests();
+	}
 
 	private static final String PKG = "net/example/mixin";
 	private static final String SHADOW = "Lorg/spongepowered/asm/mixin/Shadow;";
@@ -928,6 +931,259 @@ class KernelGuestMixinAdapterTest {
 		assertEquals(net.forbric.api.CompatibilityFinding.Confidence.CONFIRMED, caller.confidence());
 		assertTrue(caller.evidence().stream().anyMatch(e -> e.contains("net.example.ParticleHelper")), caller.evidence().toString());
 		assertTrue(caller.evidence().stream().anyMatch(e -> e.contains("Duck")), caller.evidence().toString());
+	}
+
+	/**
+	 * The walk through plain classes follows calls, not class references: the helper casts to the lost Duck, but only in
+	 * a method the mixin never calls ({@code other}); the method it does call ({@code m}) never touches Duck. Kept.
+	 * (PlayerAnimationLib: a layer mixin calls only {@code AvatarAnimManager.isActive()}, while the manager's
+	 * {@code handleAnimations} calls through the lost interface.)
+	 */
+	@Test
+	void aCastInAMethodTheMixinNeverCallsDoesNotTakeItOut() {
+		Map<String, byte[]> classes = quadWorld();
+		String helper = "net/example/CalledHelper";
+		classes.put(helper + ".class", plainClass(helper, mv -> { }, other -> {
+			other.visitVarInsn(Opcodes.ALOAD, 0);
+			other.visitTypeInsn(Opcodes.CHECKCAST, DUCK);
+			other.visitMethodInsn(Opcodes.INVOKEINTERFACE, DUCK, DUCK_VALUE, "()I", true);
+			other.visitInsn(Opcodes.POP);
+		}));
+		classes.put(PKG + "/OnlyDuckMixin.class", mixinClass(PKG + "/OnlyDuckMixin", null, QUAD, "orphaned", true, null, null, DUCK));
+		classes.put(PKG + "/CallerMixin.class", mixinClass(PKG + "/CallerMixin", null, ENGINE, null, false, null, helper));
+
+		assertEquals(List.of("OnlyDuckMixin"), judge(classes, "OnlyDuckMixin", "CallerMixin"),
+				"what CallerMixin runs of the helper never casts to Duck");
+	}
+
+	/**
+	 * Only what would throw counts: a cast the method guards with {@code instanceof} (how a pattern match compiles), and
+	 * a call whose descriptor merely names the interface, are no consumption.
+	 */
+	@Test
+	void aGuardedCastOrADescriptorNamingTheContractDoesNotTakeItOut() {
+		Map<String, byte[]> classes = quadWorld();
+		String guarded = "net/example/GuardedHelper";
+		classes.put(guarded + ".class", plainClass(guarded, mv -> {
+			org.objectweb.asm.Label skip = new org.objectweb.asm.Label();
+			mv.visitVarInsn(Opcodes.ALOAD, 0);
+			mv.visitTypeInsn(Opcodes.INSTANCEOF, DUCK);
+			mv.visitJumpInsn(Opcodes.IFEQ, skip);
+			mv.visitVarInsn(Opcodes.ALOAD, 0);
+			mv.visitTypeInsn(Opcodes.CHECKCAST, DUCK);
+			mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, DUCK, DUCK_VALUE, "()I", true);
+			mv.visitInsn(Opcodes.POP);
+			mv.visitLabel(skip);
+			mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+		}, null));
+		String named = "net/example/NamingHelper";
+		classes.put(named + ".class", plainClass(named, mv -> {
+			mv.visitInsn(Opcodes.ACONST_NULL);
+			mv.visitMethodInsn(Opcodes.INVOKESTATIC, named, "wrap", "(Ljava/lang/Object;)L" + DUCK + ";", false);
+			mv.visitInsn(Opcodes.POP);
+		}, null, wrap -> {
+			wrap.visitInsn(Opcodes.ACONST_NULL);
+			wrap.visitInsn(Opcodes.ARETURN);
+		}));
+		classes.put(PKG + "/OnlyDuckMixin.class", mixinClass(PKG + "/OnlyDuckMixin", null, QUAD, "orphaned", true, null, null, DUCK));
+		classes.put(PKG + "/GuardedCallerMixin.class", mixinClass(PKG + "/GuardedCallerMixin", null, ENGINE, null, false, null, guarded));
+		classes.put(PKG + "/NamingCallerMixin.class", mixinClass(PKG + "/NamingCallerMixin", null, ENGINE, null, false, null, named));
+
+		assertEquals(List.of("OnlyDuckMixin"), judge(classes, "OnlyDuckMixin", "GuardedCallerMixin", "NamingCallerMixin"));
+	}
+
+	/** The cast is followed down the calls that reach it, and the row names each step. */
+	@Test
+	void aCastTwoCallsDownIsFollowed() {
+		Map<String, byte[]> classes = quadWorld();
+		String outer = "net/example/OuterHelper";
+		String inner = "net/example/InnerHelper";
+		classes.put(outer + ".class", plainClass(outer, mv -> {
+			mv.visitVarInsn(Opcodes.ALOAD, 0);
+			mv.visitMethodInsn(Opcodes.INVOKESTATIC, inner, "m", "(Ljava/lang/Object;)V", false);
+		}, null));
+		classes.put(inner + ".class", plainCaster(inner, DUCK));
+		classes.put(PKG + "/OnlyDuckMixin.class", mixinClass(PKG + "/OnlyDuckMixin", null, QUAD, "orphaned", true, null, null, DUCK));
+		classes.put(PKG + "/CallerMixin.class", mixinClass(PKG + "/CallerMixin", null, ENGINE, null, false, null, outer));
+
+		assertEquals(List.of("OnlyDuckMixin", "CallerMixin"), judge(classes, "OnlyDuckMixin", "CallerMixin"));
+		var caller = findingOf("example.mixins.json", PKG.replace('/', '.') + ".CallerMixin");
+		assertTrue(caller.evidence().stream().anyMatch(e -> e.contains("CallerMixin.onRender → OuterHelper.m → InnerHelper.m")
+				&& e.contains("net.example.InnerHelper.m casts to net.example.Duck")), caller.evidence().toString());
+	}
+
+	/**
+	 * Only the mod's own jar is walked: the same casting helper, served from a library jar the mod nests (or another
+	 * mod), is not this mod's consumer of its lost contract. Served from the mixins' own jar, it is.
+	 */
+	@Test
+	void onlyAPlainClassOfTheMixinsOwnJarIsFollowed() {
+		Map<String, byte[]> classes = quadWorld();
+		String helper = "net/example/lib/LibraryHelper";
+		classes.put(helper + ".class", plainCaster(helper, DUCK));
+		classes.put(PKG + "/OnlyDuckMixin.class", mixinClass(PKG + "/OnlyDuckMixin", null, QUAD, "orphaned", true, null, null, DUCK));
+		classes.put(PKG + "/CallerMixin.class", mixinClass(PKG + "/CallerMixin", null, ENGINE, null, false, null, helper));
+		byte[] cfg = config(PKG.replace('/', '.'), "OnlyDuckMixin", "CallerMixin");
+
+		Function<String, String> nested = path -> path.startsWith("net/example/lib/") ? "jar:file:/lib.jar!/" : "jar:file:/mod.jar!/";
+		assertEquals(List.of("OnlyDuckMixin"), KernelGuestMixinAdapter.unfitMixins("example.mixins.json", cfg,
+				resolver(classes), null, null, null, nested, null), "the helper is the nested library's, not the mod's");
+
+		net.forbric.api.CompatibilityFindings.reset();
+		KernelGuestMixinAdapter.resetForTests();
+		Function<String, String> together = path -> "jar:file:/mod.jar!/";
+		assertEquals(List.of("OnlyDuckMixin", "CallerMixin"), KernelGuestMixinAdapter.unfitMixins("example.mixins.json", cfg,
+				resolver(classes), null, null, null, together, null), "the same helper in the mod's own jar is followed");
+	}
+
+	/**
+	 * A mixin left out by hand ({@code -Dforbric.suppressMixins}) never reaches Mixin, so what it implanted is lost as
+	 * if the kernel had left it out: here the only Duck implanter is named by hand, and the mixin whose plain helper
+	 * casts to Duck goes with it. (AsyncParticles with {@code core.particle.tick.MixinParticleGroup} named by hand:
+	 * {@code AsyncTickBehavior.prepareCleanupTasks} cast to the {@code ParticleGroupAddition} only it implants.)
+	 */
+	@Test
+	@org.junit.jupiter.api.parallel.ResourceLock("system-properties")
+	void aMixinLeftOutByHandTakesWhatCastsToItsContractWithIt() {
+		Map<String, byte[]> classes = quadWorld();
+		String helper = "net/example/HandHelper";
+		classes.put(helper + ".class", plainCaster(helper, DUCK));
+		classes.put(PKG + "/HandDuckMixin.class", mixinClass(PKG + "/HandDuckMixin", null, QUAD, null, true, null, null, DUCK));
+		classes.put(PKG + "/CallerMixin.class", mixinClass(PKG + "/CallerMixin", null, ENGINE, null, false, null, helper));
+		System.setProperty("forbric.suppressMixins", "example.mixins.json:HandDuckMixin");
+		try {
+			assertEquals(List.of("CallerMixin"), judge(classes, "HandDuckMixin", "CallerMixin"),
+					"the named mixin is the service's to drop; the kernel adds the one that would throw without it");
+		} finally {
+			System.clearProperty("forbric.suppressMixins");
+		}
+		net.forbric.api.CompatibilityFindings.reset();
+		KernelGuestMixinAdapter.resetForTests();
+		assertEquals(List.of(), judge(classes, "HandDuckMixin", "CallerMixin"), "nothing named, nothing lost");
+	}
+
+	/**
+	 * An instance method runs only on an instance: when every construction of the class in the jar is in a mixin the
+	 * kernel leaves out, a kept mixin calling it never reaches its cast (PlayerAnimationLib's animation manager, which
+	 * only the left-out entity mixin creates). RED control: the same class also constructed by a plain class.
+	 */
+	@Test
+	void anInstanceMethodOfAClassOnlyALeftOutMixinConstructsIsNotFollowed() {
+		Map<String, byte[]> classes = quadWorld();
+		String manager = "net/example/Manager";
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, manager, null, "java/lang/Object", null);
+		MethodVisitor run = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "(Ljava/lang/Object;)V", null, null);
+		run.visitCode();
+		run.visitVarInsn(Opcodes.ALOAD, 1);
+		run.visitTypeInsn(Opcodes.CHECKCAST, DUCK);
+		run.visitInsn(Opcodes.POP);
+		run.visitInsn(Opcodes.RETURN);
+		run.visitMaxs(0, 0);
+		run.visitEnd();
+		cw.visitEnd();
+		classes.put(manager + ".class", cw.toByteArray());
+		ClassWriter caller = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		caller.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, PKG + "/ManagerCallerMixin", null, "java/lang/Object", null);
+		AnnotationVisitor mixin = caller.visitAnnotation("Lorg/spongepowered/asm/mixin/Mixin;", false);
+		AnnotationVisitor arr = mixin.visitArray("value");
+		arr.visit(null, Type.getObjectType(ENGINE));
+		arr.visitEnd();
+		mixin.visitEnd();
+		MethodVisitor mv = caller.visitMethod(Opcodes.ACC_PRIVATE, "onRender", "(L" + manager + ";)V", null, null);
+		AnnotationVisitor inject = mv.visitAnnotation("Lorg/spongepowered/asm/mixin/injection/Inject;", false);
+		AnnotationVisitor methods = inject.visitArray("method");
+		methods.visit(null, "render");
+		methods.visitEnd();
+		inject.visitEnd();
+		mv.visitCode();
+		mv.visitVarInsn(Opcodes.ALOAD, 1);
+		mv.visitVarInsn(Opcodes.ALOAD, 0);
+		mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, manager, "run", "(Ljava/lang/Object;)V", false);
+		mv.visitInsn(Opcodes.RETURN);
+		mv.visitMaxs(0, 0);
+		mv.visitEnd();
+		caller.visitEnd();
+		classes.put(PKG + "/ManagerCallerMixin.class", caller.toByteArray());
+		classes.put(PKG + "/OnlyDuckMixin.class", mixinClass(PKG + "/OnlyDuckMixin", null, QUAD, "orphaned", true, null, null, DUCK));
+		byte[] cfg = config(PKG.replace('/', '.'), "OnlyDuckMixin", "ManagerCallerMixin");
+		Function<String, String> oneJar = path -> "jar:file:/mod.jar!/";
+
+		KernelGuestMixinAdapter.JarIndex onlyTheSeed = new KernelGuestMixinAdapter.JarIndex(Map.of(),
+				Map.of(manager, java.util.Set.of(PKG + "/OnlyDuckMixin")));
+		assertEquals(List.of("OnlyDuckMixin"), KernelGuestMixinAdapter.unfitMixins("example.mixins.json", cfg,
+				resolver(classes), null, null, null, oneJar, root -> onlyTheSeed), "no Manager can exist to run the cast");
+
+		net.forbric.api.CompatibilityFindings.reset();
+		KernelGuestMixinAdapter.resetForTests();
+		KernelGuestMixinAdapter.JarIndex alsoAPlainClass = new KernelGuestMixinAdapter.JarIndex(Map.of(),
+				Map.of(manager, java.util.Set.of(PKG + "/OnlyDuckMixin", "net/example/Factory")));
+		assertEquals(List.of("OnlyDuckMixin", "ManagerCallerMixin"), KernelGuestMixinAdapter.unfitMixins("example.mixins.json",
+				cfg, resolver(classes), null, null, null, oneJar, root -> alsoAPlainClass), "a Manager the mod builds elsewhere");
+
+		net.forbric.api.CompatibilityFindings.reset();
+		KernelGuestMixinAdapter.resetForTests();
+		KernelGuestMixinAdapter.JarIndex never = new KernelGuestMixinAdapter.JarIndex(Map.of(), Map.of());
+		assertEquals(List.of("OnlyDuckMixin", "ManagerCallerMixin"), KernelGuestMixinAdapter.unfitMixins("example.mixins.json",
+				cfg, resolver(classes), null, null, null, oneJar, root -> never), "nothing visibly constructs it: followed");
+	}
+
+	/** {@link KernelGuestMixinAdapter.JarIndex#of} reads {@code new} and constructor references, and subclasses count. */
+	@Test
+	void theJarIndexSeesConstructionsAndSubclasses() {
+		String base = "net/example/BaseThing";
+		String sub = "net/example/SubThing";
+		ClassWriter subCw = new ClassWriter(0);
+		subCw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, sub, null, base, null);
+		subCw.visitEnd();
+		ClassWriter maker = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		maker.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "net/example/Maker", null, "java/lang/Object", null);
+		MethodVisitor mv = maker.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "make", "()Ljava/lang/Object;", null, null);
+		mv.visitCode();
+		mv.visitTypeInsn(Opcodes.NEW, sub);
+		mv.visitInsn(Opcodes.DUP);
+		mv.visitMethodInsn(Opcodes.INVOKESPECIAL, sub, "<init>", "()V", false);
+		mv.visitInsn(Opcodes.ARETURN);
+		mv.visitMaxs(0, 0);
+		mv.visitEnd();
+		maker.visitEnd();
+		KernelGuestMixinAdapter.JarIndex index = KernelGuestMixinAdapter.JarIndex.of(List.of(subCw.toByteArray(), maker.toByteArray()));
+		assertEquals(java.util.Set.of("net/example/Maker"), index.constructedBy().get(sub));
+		assertTrue(index.onlyConstructedBy(base, c -> c.equals("net/example/Maker")), "a SubThing is a BaseThing");
+		assertFalse(index.onlyConstructedBy(base, c -> false), "Maker is kept");
+		assertFalse(index.onlyConstructedBy("net/example/Unbuilt", c -> true), "nothing constructs it: not dead");
+	}
+
+	/**
+	 * A plain class {@code internalName} with a static {@code m(Object)V} whose body {@code m} writes (then returns),
+	 * and, when {@code other} is not null, a static {@code other(Object)V} the same way; {@code wrap}, when given, is a
+	 * static {@code wrap(Object)LDuck;} whose body it writes in full.
+	 */
+	@SafeVarargs
+	private static byte[] plainClass(String internalName, java.util.function.Consumer<MethodVisitor> m,
+			java.util.function.Consumer<MethodVisitor> other, java.util.function.Consumer<MethodVisitor>... wrap) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+		for (String name : List.of("m", "other")) {
+			java.util.function.Consumer<MethodVisitor> body = name.equals("m") ? m : other;
+			if (body == null) continue;
+			MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, name, "(Ljava/lang/Object;)V", null, null);
+			mv.visitCode();
+			body.accept(mv);
+			mv.visitInsn(Opcodes.RETURN);
+			mv.visitMaxs(0, 0);
+			mv.visitEnd();
+		}
+		for (java.util.function.Consumer<MethodVisitor> body : wrap) {
+			MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "wrap", "(Ljava/lang/Object;)L" + DUCK + ";",
+					null, null);
+			mv.visitCode();
+			body.accept(mv);
+			mv.visitMaxs(0, 0);
+			mv.visitEnd();
+		}
+		cw.visitEnd();
+		return cw.toByteArray();
 	}
 
 	/**

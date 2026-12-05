@@ -202,6 +202,17 @@ public final class KernelGuestMixinAdapter {
 	private static final Map<String, LateConfig> LATE = new java.util.concurrent.ConcurrentHashMap<>();
 
 	/**
+	 * Forgets what this boot's passes recorded across configs — which mixins were judged, which configs have a plugin,
+	 * which mixins were left out — for tests, whose configs share packages: what one test left out would otherwise
+	 * decide what a mixin extending it in the next one is held to ({@link #LEFT_OUT}).
+	 */
+	public static void resetForTests() {
+		JUDGED.clear();
+		LATE.clear();
+		LEFT_OUT.clear();
+	}
+
+	/**
 	 * Judges a mixin a config's plugin added from {@code getMixins()} as the config-time pass judges a listed one, when
 	 * Mixin first reads it: such a mixin is in no list, so the pass never saw it, and no carrier retarget (MixinRetarget's
 	 * moves onto renamed, split, helper-carried or relocated bodies) was ever planned for it. Create's client config adds
@@ -287,11 +298,17 @@ public final class KernelGuestMixinAdapter {
 
 	/** A plugin-added mixin's header as the config's resources serve it, else as Mixin will read it; null when neither can. */
 	private static ClassNode addedMixin(String internal, LateConfig config, Object plugin) {
-		byte[] bytes = config.resource().apply(internal + ".class");
-		if (bytes == null) return asMixinReads(plugin, internal);
-		ClassNode node = new ClassNode();
-		new ClassReader(bytes).accept(node, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-		return node;
+		try {
+			byte[] bytes = config.resource().apply(internal + ".class");
+			if (bytes == null) return asMixinReads(plugin, internal);
+			ClassNode node = new ClassNode();
+			new ClassReader(bytes).accept(node, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+			return node;
+		} catch (RuntimeException unreadable) {
+			Caught.warn(unreadable, "[Forbric/Mixin] could not read plugin-added mixin %s; it is left as its plugin added it",
+					internal);
+			return null;
+		}
 	}
 
 	/**
@@ -389,6 +406,21 @@ public final class KernelGuestMixinAdapter {
 	 */
 	public static List<String> unfitMixins(String configName, byte[] configJson, Function<String, byte[]> resource,
 			net.fabricmc.api.EnvType side, Function<String, byte[]> raw, Function<String, String> base) {
+		return unfitMixins(configName, configJson, resource, side, raw, base, null, null);
+	}
+
+	/**
+	 * As above, with {@code origin} naming where a resource path is served from (the jar or directory root it is found
+	 * in, any string that is equal for two resources of the same jar), or null when unseen. It is what keeps the cast
+	 * closure's walk through a mod's plain classes ({@link PlainReach}) in the jar the config's mixins come from: a class
+	 * of a library jar the mod nests, or of another mod, is not that mod's consumer of its own lost contract. A null
+	 * {@code origin} takes every class the resources serve outside the game and the kernel as the mod's. {@code jars}
+	 * indexes the jar an origin names ({@link JarIndex}), or answers null; it lets the walk pass over an instance method
+	 * of a class only mixins the kernel leaves out construct.
+	 */
+	static List<String> unfitMixins(String configName, byte[] configJson, Function<String, byte[]> resource,
+			net.fabricmc.api.EnvType side, Function<String, byte[]> raw, Function<String, String> base,
+			Function<String, String> origin, Function<String, JarIndex> jars) {
 		if (!enabled()) return List.of();
 
 		UnmodifiableConfig config;
@@ -632,7 +664,7 @@ public final class KernelGuestMixinAdapter {
 		}
 
 		closeOverPinnedContracts(configName, pkg, pluginClass, loaded, suppress, resource);
-		closeOverCastContracts(configName, pkg, pluginClass, loaded, suppress, named, resource, raw);
+		closeOverCastContracts(configName, pkg, pluginClass, loaded, suppress, named, resource, raw, origin, jars);
 		for (String out : suppress) LEFT_OUT.put(pkgPath + "/" + out.replace('.', '/'), configName);
 		for (String out : named) LEFT_OUT.put(pkgPath + "/" + out.replace('.', '/'), configName);
 		if (!suppress.isEmpty()) {
@@ -1062,20 +1094,29 @@ public final class KernelGuestMixinAdapter {
 	 * of its 73 mixins, and threw {@code ClassCastException} at the first particle tick, out of a plain class.
 	 *
 	 * <p>That is the other half: a contract that IS lost is cast to in the mod's plain classes too, which the config's
-	 * mixins call into. Once the mixins are settled, a kept mixin that reaches such a class ({@link PlainReach}) goes as
-	 * well, on a row naming the class. And Mixin applies a mixin that extends another mixin only where that one applied,
-	 * so a mixin whose superclass is left out — here, by an earlier config, or by name — goes with it.
+	 * mixins call into. Once the mixins are settled, a kept mixin whose calls run into a method of the mod's own jar that
+	 * casts to it or calls through it ({@link PlainReach}) goes as well, on a row naming that method and the calls that
+	 * reach it; and what it implanted is then lost too, by the same rules. And Mixin applies a mixin that extends another
+	 * mixin only where that one applied, so a mixin whose superclass is left out — here, by an earlier config, or by
+	 * name — goes with it.
 	 *
 	 * <p>Each one is CONFIRMED — the kernel removed it — but not necessary on its own account: it goes only because
 	 * the kernel dropped a sibling, and kept alone it would throw or be rejected. The sibling's own row carries the
-	 * necessity. A mixin left out by name ({@code named}) is no implanter, and seeds nothing here, as before.
+	 * necessity. A mixin left out by hand ({@code -Dforbric.suppressMixins}) seeds this like one the kernel left out: it
+	 * never reaches Mixin either. One a kernel repair stands in for (MergedBaseMixinCompat's list) seeds nothing here;
+	 * what that repair keeps alive is its pinned contracts ({@link #closeOverPinnedContracts}).
 	 */
 	private static void closeOverCastContracts(String configName, String pkg, String pluginClass, Map<String, byte[]> loaded,
-			List<String> suppress, List<String> named, Function<String, byte[]> resource, Function<String, byte[]> raw) {
+			List<String> suppress, List<String> named, Function<String, byte[]> resource, Function<String, byte[]> raw,
+			Function<String, String> origin, Function<String, JarIndex> jars) {
 		String pkgPath = pkg.replace('.', '/');
+		// A mixin left out by hand alone implants nothing, as one the kernel leaves out; one a kernel repair stands in for
+		// (MergedBaseMixinCompat) is held to the pinned contracts instead (closeOverPinnedContracts), as before.
+		List<String> byHand = new ArrayList<>();
+		for (String one : named) if (ForbricMixinService.suppressedByHandOnly(configName, one)) byHand.add(one);
 		Map<String, ClassNode> nodes = new LinkedHashMap<>();
 		for (Map.Entry<String, byte[]> e : loaded.entrySet()) {
-			if (named.contains(e.getKey())) continue;
+			if (named.contains(e.getKey()) && !byHand.contains(e.getKey())) continue;
 			try {
 				nodes.put(e.getKey(), MixinFit.parse(e.getValue()));
 			} catch (RuntimeException unreadable) {
@@ -1087,7 +1128,9 @@ public final class KernelGuestMixinAdapter {
 		for (int round = 0; round <= nodes.size(); round++) {
 			java.util.function.Predicate<String> leftOut = internal -> LEFT_OUT.containsKey(internal)
 					|| internal.startsWith(pkgPath + "/") && leftOutHere(internal.substring(pkgPath.length() + 1), suppress, named);
-			List<MixinFit.LostContract> lost = MixinFit.lostContracts(nodes, suppress, resource);
+			List<String> gone = new ArrayList<>(suppress);
+			gone.addAll(byHand);
+			List<MixinFit.LostContract> lost = MixinFit.lostContracts(nodes, gone, resource);
 			Set<String> contracts = new LinkedHashSet<>();
 			for (MixinFit.LostContract one : lost) contracts.add(one.contract());
 			List<String> evidence = lost.stream().map(MixinFit.LostContract::describe).toList();
@@ -1095,7 +1138,7 @@ public final class KernelGuestMixinAdapter {
 			List<String> added = new ArrayList<>();
 			for (Map.Entry<String, ClassNode> e : nodes.entrySet()) {
 				String mixin = e.getKey();
-				if (suppress.contains(mixin)) continue;
+				if (gone.contains(mixin)) continue;
 				ClassNode node = e.getValue();
 				String parent = leftOutAncestor(node.superName, leftOut);
 				if (parent != null) {
@@ -1116,7 +1159,7 @@ public final class KernelGuestMixinAdapter {
 					report(MixinCompatibility.id(configName, pkg + "." + mixin), configName, pkg, mixin, pluginClass,
 							loaded.get(mixin), "guest mixin " + mixin + " was left out with the sibling that supplied the interface "
 									+ "it implants", CompatibilityFinding.Confidence.CONFIRMED, false,
-							List.of("kernel suppressed this mixin with " + String.join(", ", suppress), partnered.describe()));
+							List.of("kernel suppressed this mixin with " + String.join(", ", gone), partnered.describe()));
 					continue;
 				}
 				if (!MixinFit.codeReferencesAny(node, contracts)) continue;
@@ -1124,7 +1167,7 @@ public final class KernelGuestMixinAdapter {
 				ForbricLog.info("[Forbric/Mixin] auto-suppressing guest mixin %s:%s — it casts the target to an "
 						+ "interface a suppressed sibling contributes, which would ClassCastException",
 						configName, mixin);
-				List<String> rows = new ArrayList<>(List.of("kernel suppressed this mixin with " + String.join(", ", suppress),
+				List<String> rows = new ArrayList<>(List.of("kernel suppressed this mixin with " + String.join(", ", gone),
 						"it casts to an interface one of them contributes: " + String.join(", ", contracts)));
 				rows.addAll(evidence);
 				report(MixinCompatibility.id(configName, pkg + "." + mixin), configName, pkg, mixin, pluginClass,
@@ -1134,23 +1177,23 @@ public final class KernelGuestMixinAdapter {
 			if (added.isEmpty() && !contracts.isEmpty()) {
 				// The mixins themselves are settled; what is left that still reaches the lost contract does so through the
 				// mod's own plain classes.
-				if (reach == null) reach = new PlainReach(pkgPath, raw != null ? raw : resource);
+				if (reach == null) reach = new PlainReach(pkgPath, raw != null ? raw : resource, origin, jars);
 				for (Map.Entry<String, ClassNode> e : nodes.entrySet()) {
 					String mixin = e.getKey();
-					if (suppress.contains(mixin)) continue;
-					PlainReach.Consumer via = reach.consumerOf(e.getValue(), contracts);
+					if (gone.contains(mixin)) continue;
+					PlainReach.Consumer via = reach.consumerOf(e.getValue(), contracts, leftOut);
 					if (via == null) continue;
 					added.add(mixin);
-					ForbricLog.info("[Forbric/Mixin] auto-suppressing guest mixin %s:%s — it calls into %s, which casts to or "
-							+ "calls through %s, an interface nothing left in the config implants", configName, mixin,
-							via.plain().replace('/', '.'), via.contract().replace('/', '.'));
-					List<String> rows = new ArrayList<>(List.of("kernel suppressed this mixin with " + String.join(", ", suppress),
-							"it calls into " + via.plain().replace('/', '.') + " (" + String.join(" → ", via.path())
-									+ "), a plain class that casts to or calls through " + via.contract()));
+					ForbricLog.info("[Forbric/Mixin] auto-suppressing guest mixin %s:%s — its code reaches %s.%s, which %s %s, "
+							+ "an interface nothing left in the config implants", configName, mixin, via.plain().replace('/', '.'),
+							via.method(), via.how(), via.contract().replace('/', '.'));
+					List<String> rows = new ArrayList<>(List.of("kernel suppressed this mixin with " + String.join(", ", gone),
+							"its code reaches the mod's plain class " + via.plain().replace('/', '.') + ": " + via.describe()));
 					rows.addAll(evidence);
 					report(MixinCompatibility.id(configName, pkg + "." + mixin), configName, pkg, mixin, pluginClass,
-							loaded.get(mixin), "guest mixin " + mixin + " was left out: it calls into "
-									+ via.plain().replace('/', '.') + ", which casts to an interface a suppressed sibling implanted",
+							loaded.get(mixin), "guest mixin " + mixin + " was left out: its code reaches "
+									+ via.plain().replace('/', '.') + "." + via.method() + ", which " + via.how()
+									+ " an interface a suppressed sibling implanted",
 							CompatibilityFinding.Confidence.CONFIRMED, false, rows);
 				}
 			}
@@ -1186,94 +1229,282 @@ public final class KernelGuestMixinAdapter {
 	}
 
 	/**
-	 * What a config's mixins reach of the mod's own plain classes: the classes their code names, then what those name,
-	 * {@value #PLAIN_DEPTH} steps deep, {@value #PLAIN_LIMIT} classes read in all. A plain class here is one the resource
-	 * serves that is neither in the config's mixin package nor the game's or the kernel's ({@link
-	 * net.forbric.kernel.classloading.DelegationPolicy}). Read only when a contract is really lost, which after the
-	 * per-target rule is rare; raw bytes, so nothing of the transform chain runs early.
+	 * What one jar's classes construct: each class's superclass, and for each class the classes whose code constructs it
+	 * ({@code new}, or a constructor reference). Read from the jar's raw bytes once, and only when a cast contract is
+	 * really lost and a mixin's calls are being followed ({@link PlainReach}).
+	 */
+	public record JarIndex(Map<String, String> superclasses, Map<String, Set<String>> constructedBy) {
+		/**
+		 * Whether {@code cls} has at least one construction in the jar, counting its subclasses', and every one is in a
+		 * class {@code leftOut} names. False when nothing in the jar constructs it: something outside the jar's code
+		 * (reflection, a serializer) may.
+		 */
+		public boolean onlyConstructedBy(String cls, java.util.function.Predicate<String> leftOut) {
+			boolean any = false;
+			for (Map.Entry<String, Set<String>> e : constructedBy.entrySet()) {
+				if (!extendsOrIs(e.getKey(), cls)) continue;
+				for (String by : e.getValue()) {
+					if (!leftOut.test(by)) return false;
+					any = true;
+				}
+			}
+			return any;
+		}
+
+		private boolean extendsOrIs(String cls, String ancestor) {
+			for (int hops = 0; cls != null && hops < 64; hops++) {
+				if (cls.equals(ancestor)) return true;
+				cls = superclasses.get(cls);
+			}
+			return false;
+		}
+
+		/** The index of {@code classes}, class bytes by any key; an entry that cannot be read is left out of it. */
+		public static JarIndex of(Iterable<byte[]> classes) {
+			Map<String, String> supers = new java.util.HashMap<>();
+			Map<String, Set<String>> by = new java.util.HashMap<>();
+			for (byte[] bytes : classes) {
+				try {
+					ClassNode node = new ClassNode();
+					new ClassReader(bytes).accept(node, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+					if (node.superName != null) supers.put(node.name, node.superName);
+					if (node.methods == null) continue;
+					for (MethodNode m : node.methods) {
+						if (m.instructions == null) continue;
+						for (org.objectweb.asm.tree.AbstractInsnNode insn : m.instructions) {
+							if (insn.getOpcode() == Opcodes.NEW) {
+								by.computeIfAbsent(((org.objectweb.asm.tree.TypeInsnNode) insn).desc, k -> new LinkedHashSet<>()).add(node.name);
+							} else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy && indy.bsmArgs != null) {
+								for (Object arg : indy.bsmArgs) {
+									if (arg instanceof org.objectweb.asm.Handle h && h.getTag() == Opcodes.H_NEWINVOKESPECIAL) {
+										by.computeIfAbsent(h.getOwner(), k -> new LinkedHashSet<>()).add(node.name);
+									}
+								}
+							}
+						}
+					}
+				} catch (RuntimeException unreadable) {
+					Caught.warn(unreadable, "[Forbric/Mixin] could not read a class while indexing what a jar constructs; "
+							+ "it is left out of the index");
+				}
+			}
+			return new JarIndex(supers, by);
+		}
+	}
+
+	/**
+	 * What a config's mixins run of the mod's own plain classes, call by call: the methods their code calls, then what
+	 * those call, {@value #DEPTH} calls deep, {@value #CLASS_LIMIT} classes read for a config and {@value #METHOD_LIMIT}
+	 * methods followed from each mixin. A method's code consumes a lost contract only where it would throw without it — a {@code checkcast} to the
+	 * interface, or an {@code invokeinterface} through it — and not in a method that also tests {@code instanceof} it,
+	 * which is how a guarded cast compiles. Naming the interface in a descriptor, testing for it, or casting to it in a
+	 * method of the same class the mixin never calls is no consumption: the walk follows calls, not class references.
+	 *
+	 * <p>A plain class here is one the resources serve from the jar the config's mixins come from ({@code origin}), that
+	 * is neither in the config's mixin package nor the game's or the kernel's ({@link
+	 * net.forbric.kernel.classloading.DelegationPolicy}): a library the mod nests, or another mod, is not this mod's
+	 * consumer. A call is followed to the method it resolves to — declared by its owner or inherited from a plain
+	 * superclass of it — not to overrides in subclasses, and an interface method is not followed: both may miss a
+	 * consumer, which keeps the mixin, as before this walk existed. An instance method of a class whose every
+	 * construction in the jar ({@link JarIndex}), its subclasses' included, is in a mixin the kernel leaves out is not
+	 * followed either: no instance of it can exist to run it (PlayerAnimationLib: the animation manager only the
+	 * left-out entity mixin creates calls through that mixin's interface; a renderer mixin calling the manager gets it
+	 * from a getter that answers null). A class nothing in the jar visibly constructs is followed: reflection or a
+	 * serializer may. Read only when a contract is really lost, which
+	 * after the per-target rule is rare; raw bytes, so nothing of the transform chain runs early. A class that cannot be
+	 * read is no consumer.
 	 */
 	private static final class PlainReach {
-		private static final int PLAIN_DEPTH = 2;
-		private static final int PLAIN_LIMIT = 256;
+		private static final int DEPTH = 4;
+		private static final int CLASS_LIMIT = 512;
+		private static final int METHOD_LIMIT = 1024;
 
-		record Consumer(String plain, String contract, List<String> path) { }
+		/** {@code how} {@code contract} in {@code plain.method}, reached along {@code path} ({@code Class.method} steps). */
+		record Consumer(String plain, String method, String contract, String how, List<String> path) {
+			String describe() {
+				return String.join(" → ", path) + ", where " + plain.replace('/', '.') + "." + method + " " + how + " "
+						+ contract.replace('/', '.');
+			}
+		}
+
+		/** A call: {@code owner.name desc}; {@code instance} unless it is a static one. */
+		private record Call(String owner, String name, String desc, boolean instance) {
+			String step() {
+				return owner.substring(owner.lastIndexOf('/') + 1) + "." + name;
+			}
+		}
 
 		private final String mixinPackage;
 		private final Function<String, byte[]> read;
+		private final Function<String, String> origin;
+		private final Function<String, JarIndex> jars;
+		private final Map<String, JarIndex> indexes = new java.util.HashMap<>();
 		private final Map<String, ClassNode> nodes = new java.util.HashMap<>();
+		private final Map<String, String> origins = new java.util.HashMap<>();
 
-		PlainReach(String mixinPackage, Function<String, byte[]> read) {
+		PlainReach(String mixinPackage, Function<String, byte[]> read, Function<String, String> origin,
+				Function<String, JarIndex> jars) {
 			this.mixinPackage = mixinPackage + "/";
 			this.read = read;
+			this.origin = origin;
+			this.jars = jars;
 		}
 
-		/** The first plain class within reach of {@code from} whose code depends on one of {@code contracts}, or null. */
-		Consumer consumerOf(ClassNode from, Set<String> contracts) {
-			Map<String, String> parent = new LinkedHashMap<>();
-			List<String> frontier = new ArrayList<>();
-			for (String cls : referenced(from)) if (plain(cls, contracts) && parent.putIfAbsent(cls, from.name) == null) frontier.add(cls);
-			for (int depth = 1; depth <= PLAIN_DEPTH && !frontier.isEmpty(); depth++) {
-				List<String> next = new ArrayList<>();
-				for (String cls : frontier) {
-					ClassNode node = node(cls);
-					if (node == null) continue;
-					for (String contract : contracts) {
-						if (MixinFit.codeReferencesAny(node, Set.of(contract))) return new Consumer(cls, contract, path(parent, cls, from.name));
+		/** The first method of a plain class that {@code from}'s code calls into and that consumes one of {@code contracts}. */
+		Consumer consumerOf(ClassNode from, Set<String> contracts, java.util.function.Predicate<String> leftOut) {
+			String home = originOf(from.name);
+			JarIndex index = indexOf(home);
+			int methodsRead = 0;
+			Map<Call, Call> parent = new LinkedHashMap<>();
+			Map<Call, String> entry = new java.util.HashMap<>();
+			List<Call> frontier = new ArrayList<>();
+			if (from.methods == null) return null;
+			for (MethodNode m : from.methods) {
+				for (Call call : calls(m)) {
+					if (!plain(call.owner(), contracts, home) || parent.containsKey(call)) continue;
+					parent.put(call, null);
+					entry.put(call, from.name.substring(from.name.lastIndexOf('/') + 1) + "." + m.name);
+					frontier.add(call);
+				}
+			}
+			for (int depth = 1; depth <= DEPTH && !frontier.isEmpty(); depth++) {
+				List<Call> next = new ArrayList<>();
+				for (Call call : frontier) {
+					if (methodsRead >= METHOD_LIMIT) return null;
+					if (call.instance() && index != null && index.onlyConstructedBy(call.owner(), leftOut)) continue;
+					Resolved resolved = resolve(call, contracts, home);
+					if (resolved == null) continue;
+					methodsRead++;
+					String[] how = consumes(resolved.method(), contracts);
+					if (how != null) {
+						List<String> path = new ArrayList<>();
+						Call root = call;
+						for (Call c = call; c != null; c = parent.get(c)) {
+							path.add(0, c.step());
+							root = c;
+						}
+						path.add(0, entry.get(root));
+						return new Consumer(resolved.owner(), resolved.method().name, how[1], how[0], path);
 					}
-					if (depth == PLAIN_DEPTH) continue;
-					for (String ref : referenced(node)) if (plain(ref, contracts) && parent.putIfAbsent(ref, cls) == null) next.add(ref);
+					if (depth == DEPTH) continue;
+					for (Call onward : calls(resolved.method())) {
+						if (!plain(onward.owner(), contracts, home) || parent.containsKey(onward)) continue;
+						parent.put(onward, call);
+						next.add(onward);
+					}
 				}
 				frontier = next;
 			}
 			return null;
 		}
 
-		private static List<String> path(Map<String, String> parent, String to, String from) {
-			List<String> path = new ArrayList<>();
-			for (String cls = to; cls != null && !cls.equals(from) && path.size() <= PLAIN_DEPTH; cls = parent.get(cls)) {
-				path.add(0, cls.substring(cls.lastIndexOf('/') + 1));
+		private record Resolved(String owner, MethodNode method) { }
+
+		/** The method {@code call} runs: declared with a body by its owner, or by the nearest plain superclass; else null. */
+		private Resolved resolve(Call call, Set<String> contracts, String home) {
+			String cls = call.owner();
+			for (int hops = 0; cls != null && hops < 16 && plain(cls, contracts, home); hops++) {
+				ClassNode node = node(cls);
+				if (node == null || (node.access & Opcodes.ACC_INTERFACE) != 0) return null;
+				if (node.methods != null) {
+					for (MethodNode m : node.methods) {
+						if (!m.name.equals(call.name()) || !m.desc.equals(call.desc())) continue;
+						return m.instructions == null || m.instructions.size() == 0 ? null : new Resolved(cls, m);
+					}
+				}
+				if ("<init>".equals(call.name())) return null;
+				cls = node.superName;
 			}
-			path.add(0, from.substring(from.lastIndexOf('/') + 1));
-			return path;
+			return null;
 		}
 
-		private boolean plain(String cls, Set<String> contracts) {
+		/** {@code {how, contract}} where {@code m} would throw without one of {@code contracts}, or null. */
+		private static String[] consumes(MethodNode m, Set<String> contracts) {
+			Set<String> tested = new LinkedHashSet<>();
+			for (org.objectweb.asm.tree.AbstractInsnNode insn : m.instructions) {
+				if (insn.getOpcode() == Opcodes.INSTANCEOF) tested.add(((org.objectweb.asm.tree.TypeInsnNode) insn).desc);
+			}
+			for (org.objectweb.asm.tree.AbstractInsnNode insn : m.instructions) {
+				if (insn.getOpcode() == Opcodes.CHECKCAST) {
+					String to = ((org.objectweb.asm.tree.TypeInsnNode) insn).desc;
+					if (contracts.contains(to) && !tested.contains(to)) return new String[] {"casts to", to};
+				} else if (insn.getOpcode() == Opcodes.INVOKEINTERFACE) {
+					String through = ((org.objectweb.asm.tree.MethodInsnNode) insn).owner;
+					if (contracts.contains(through) && !tested.contains(through)) return new String[] {"calls through", through};
+				}
+			}
+			return null;
+		}
+
+		/** Every method {@code m}'s code calls, or hands out as a method reference. */
+		private static List<Call> calls(MethodNode m) {
+			List<Call> out = new ArrayList<>();
+			if (m.instructions == null) return out;
+			for (org.objectweb.asm.tree.AbstractInsnNode insn : m.instructions) {
+				if (insn instanceof org.objectweb.asm.tree.MethodInsnNode mi) {
+					out.add(new Call(mi.owner, mi.name, mi.desc, mi.getOpcode() != Opcodes.INVOKESTATIC));
+				}
+				else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy && indy.bsmArgs != null) {
+					for (Object arg : indy.bsmArgs) {
+						if (arg instanceof org.objectweb.asm.Handle h && h.getTag() >= Opcodes.H_INVOKEVIRTUAL) {
+							out.add(new Call(h.getOwner(), h.getName(), h.getDesc(), h.getTag() != Opcodes.H_INVOKESTATIC));
+						}
+					}
+				}
+			}
+			return out;
+		}
+
+		private boolean plain(String cls, Set<String> contracts, String home) {
 			if (cls == null || cls.startsWith(mixinPackage) || contracts.contains(cls) || cls.startsWith("[")) return false;
 			String dotted = cls.replace('/', '.');
-			return !net.forbric.kernel.classloading.DelegationPolicy.alwaysGame(dotted)
-					&& !net.forbric.kernel.classloading.DelegationPolicy.alwaysParent(dotted);
+			if (net.forbric.kernel.classloading.DelegationPolicy.alwaysGame(dotted)
+					|| net.forbric.kernel.classloading.DelegationPolicy.alwaysParent(dotted)) return false;
+			return home == null || home.equals(originOf(cls));
+		}
+
+		/** The index of the jar {@code home} names, read once; null when there is none. */
+		private JarIndex indexOf(String home) {
+			if (home == null || jars == null) return null;
+			if (indexes.containsKey(home)) return indexes.get(home);
+			JarIndex index = null;
+			try {
+				index = jars.apply(home);
+			} catch (RuntimeException unreadable) {
+				Caught.warn(unreadable, "[Forbric/Mixin] could not index %s; every instance call into it is followed", home);
+			}
+			indexes.put(home, index);
+			return index;
+		}
+
+		/** Where {@code cls} is served from, or null when unseen or no {@code origin} was given. */
+		private String originOf(String cls) {
+			if (origin == null) return null;
+			if (origins.containsKey(cls)) return origins.get(cls);
+			String where = null;
+			try {
+				where = origin.apply(cls + ".class");
+			} catch (RuntimeException unseen) {
+				Caught.warn(unseen, "[Forbric/Mixin] could not tell where %s is served from; it is not followed for a lost cast "
+						+ "contract", cls);
+			}
+			origins.put(cls, where);
+			return where;
 		}
 
 		private ClassNode node(String cls) {
 			if (nodes.containsKey(cls)) return nodes.get(cls);
 			ClassNode node = null;
-			if (nodes.size() < PLAIN_LIMIT) {
-				byte[] bytes = read.apply(cls + ".class");
-				if (bytes != null) node = MixinFit.parse(bytes);
+			if (nodes.size() < CLASS_LIMIT) {
+				try {
+					byte[] bytes = read.apply(cls + ".class");
+					if (bytes != null) node = MixinFit.parse(bytes);
+				} catch (RuntimeException unreadable) {
+					Caught.warn(unreadable, "[Forbric/Mixin] could not read %s; it is not followed for a lost cast contract", cls);
+				}
 			}
 			nodes.put(cls, node);
 			return node;
-		}
-
-		/** Every class the code of {@code node} names: owners of calls and fields, casts and tests, constants, handles. */
-		private static Set<String> referenced(ClassNode node) {
-			Set<String> out = new LinkedHashSet<>();
-			if (node.methods == null) return out;
-			for (MethodNode m : node.methods) {
-				if (m.instructions == null) continue;
-				for (org.objectweb.asm.tree.AbstractInsnNode insn : m.instructions) {
-					if (insn instanceof org.objectweb.asm.tree.MethodInsnNode mi) out.add(mi.owner);
-					else if (insn instanceof org.objectweb.asm.tree.FieldInsnNode fi) out.add(fi.owner);
-					else if (insn instanceof org.objectweb.asm.tree.TypeInsnNode ti) out.add(ti.desc);
-					else if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc && ldc.cst instanceof org.objectweb.asm.Type t
-							&& t.getSort() == org.objectweb.asm.Type.OBJECT) out.add(t.getInternalName());
-					else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy && indy.bsmArgs != null) {
-						for (Object arg : indy.bsmArgs) if (arg instanceof org.objectweb.asm.Handle h) out.add(h.getOwner());
-					}
-				}
-			}
-			out.remove(node.name);
-			return out;
 		}
 	}
 

@@ -1643,10 +1643,21 @@ public final class MixinFit {
 		return lost;
 	}
 
+	/**
+	 * {@code name} read once, or null when the resources serve nothing for it or it cannot be read: an unreadable class
+	 * in a hierarchy ends it there, and an unreadable interface makes every method the left-out mixin adds count, so
+	 * either way the contract is taken as lost rather than kept on a guess.
+	 */
 	private static ClassNode cached(Map<String, ClassNode> cache, String name, Function<String, byte[]> resource, boolean withCode) {
 		if (cache.containsKey(name)) return cache.get(name);
-		byte[] bytes = resource.apply(name + ".class");
-		ClassNode node = bytes == null ? null : read(bytes, withCode);
+		ClassNode node = null;
+		try {
+			byte[] bytes = resource.apply(name + ".class");
+			node = bytes == null ? null : read(bytes, withCode);
+		} catch (RuntimeException unreadable) {
+			Caught.warn(unreadable, "[Forbric/Mixin] could not read %s while asking which cast contracts a left-out mixin "
+					+ "takes with it; taken as unseen", name);
+		}
 		cache.put(name, node);
 		return node;
 	}

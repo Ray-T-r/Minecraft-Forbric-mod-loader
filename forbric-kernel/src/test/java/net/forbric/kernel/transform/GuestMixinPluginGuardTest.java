@@ -298,6 +298,7 @@ class GuestMixinPluginGuardTest {
 		classes.put(pkg + "/LeftOutParentMixin.class", danglingMixin(pkg + "/LeftOutParentMixin", "java/lang/Object", group));
 		classes.put(pkg + "/AddedChildMixin.class", plainMixin(pkg + "/AddedChildMixin", pkg + "/LeftOutParentMixin", group));
 		classes.put(pkg + "/AddedOtherMixin.class", plainMixin(pkg + "/AddedOtherMixin", "java/lang/Object", group));
+		net.forbric.kernel.mixin.KernelGuestMixinAdapter.resetForTests();
 		byte[] cfg = ("{\"package\":\"" + pkg.replace('/', '.') + "\",\"plugin\":\"" + plugin
 				+ "\",\"client\":[\"LeftOutParentMixin\"]}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
 		try {
@@ -310,6 +311,7 @@ class GuestMixinPluginGuardTest {
 					"the child of the left-out mixin goes; the unrelated one stays");
 		} finally {
 			net.forbric.api.CompatibilityFindings.reset();
+			net.forbric.kernel.mixin.KernelGuestMixinAdapter.resetForTests();
 		}
 	}
 
