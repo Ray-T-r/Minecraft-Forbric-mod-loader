@@ -19,6 +19,7 @@ package net.forbric.kernel.boot;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -1380,6 +1381,8 @@ public final class KernelLifecycle {
 		if (baselineBus != null) {
 			post.invoke(baselineBus, event);
 			posted++;
+			// No mod has had the event yet, so everything on it now is NeoForge's own.
+			recordPlatformDeclarations(event);
 		}
 		for (java.util.Map.Entry<String, KernelModLoader.NeoIdentity> e
 				: KernelModLoader.publishedNeoMods().entrySet()) {
@@ -1408,6 +1411,40 @@ public final class KernelLifecycle {
 		dataPackRegistryBuses = posted;
 		dataPackRegistryEvent = event;
 		return event;
+	}
+
+	/**
+	 * Records the datapack registries NeoForge's own bus declared on {@code event} ({@link NeoPlatformDataRegistries}),
+	 * read off the event's one list of declarations right after that post and before any mod's. Their data is the
+	 * platform's dialect, which native Fabric never reads; the game side reads them without the Fabric mods' packs. A
+	 * failure leaves the set empty, which is how the kernel read them before: from every pack.
+	 */
+	private static void recordPlatformDeclarations(Object event) {
+		try {
+			Field list = null;
+			for (Field field : event.getClass().getDeclaredFields()) {
+				if (java.util.List.class.equals(field.getType()) && !Modifier.isStatic(field.getModifiers())) {
+					if (list != null) throw new IllegalStateException(event.getClass().getName() + " holds more than one list");
+					list = field;
+				}
+			}
+			if (list == null) throw new IllegalStateException(event.getClass().getName() + " holds no list of declarations");
+			list.setAccessible(true);
+			java.util.List<String> ids = new java.util.ArrayList<>();
+			for (Object declaration : (java.util.List<?>) list.get(event)) {
+				Method loaderData = declaration.getClass().getDeclaredMethod("loaderData");
+				loaderData.setAccessible(true);
+				Object data = loaderData.invoke(declaration);
+				Object key = data.getClass().getMethod("key").invoke(data);
+				ids.add(String.valueOf(key.getClass().getMethod("identifier").invoke(key)));
+			}
+			NeoPlatformDataRegistries.record(ids);
+			ForbricLog.info("[Forbric/EcoData] NeoForge declares %d datapack registr(ies) of its own %s — data native "
+					+ "Fabric has no reader for", ids.size(), new java.util.TreeSet<>(ids));
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/EcoData] could not read which datapack registries NeoForge declares itself — they "
+					+ "read every pack, a Fabric mod's NeoForge-only data included");
+		}
 	}
 
 	/**
