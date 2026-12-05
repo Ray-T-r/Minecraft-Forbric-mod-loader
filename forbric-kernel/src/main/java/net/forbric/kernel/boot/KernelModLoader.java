@@ -39,6 +39,7 @@ import net.forbric.kernel.metadata.forge.ModsTomlParser;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
 import net.forbric.kernel.util.Reflect;
+import net.forbric.api.CompatibilityFindings;
 import net.forbric.api.ModCatalog;
 
 /**
@@ -288,6 +289,8 @@ public final class KernelModLoader {
 			} else {
 				ModAnnotationScanner.ModClassInfo info = claimed.get(i);
 				Throwable t = threw.get(k);
+				// A constructor that died on a class its jar names and this instance lacks: the audit's suspicion, seen.
+				AbiLinkAudit.observed(t);
 				recordNeoOutcome(info, true, t, otherSide, failedNeo);
 				// Natively FMLModContainer.constructMod throws fml.modloadingissue.failedtoloadmod naming the mod, and once
 				// every mod has been constructed "Mod Construction" stops the boot on it (RegistrationStop, D82). Not a
@@ -375,6 +378,11 @@ public final class KernelModLoader {
 	 *
 	 * <p>Pulled out of the construction loop so the wiring into settleNeo is tested, not only settleNeo: dropping
 	 * either branch in the loop brought back RollingGate's masking while every settleNeo test stayed green.
+	 *
+	 * <p>What the constructor threw goes with it, as evidence for the constructor finding the withdrawal leads to
+	 * ({@link CompatibilityFindings#attachEvidence}): the row's reason names only the class, and the exception is what
+	 * tells a mod that is broken from a kernel object that is not the native type the mod casts it to
+	 * ({@link KernelTypeMismatch}) — the load report's advice depends on which.
 	 */
 	static void recordNeoOutcome(ModAnnotationScanner.ModClassInfo info, boolean runsHere, Throwable failure,
 			Set<String> otherSide, Map<String, List<String>> failedNeo) {
@@ -384,8 +392,12 @@ public final class KernelModLoader {
 		}
 		if (failure != null) {
 			failedNeo.computeIfAbsent(safeId(info), id -> new ArrayList<>()).add(info.className);
+			CompatibilityFindings.attachEvidence(safeId(info), CONSTRUCTOR_FINDING, KernelTypeMismatch.evidence(failure));
 		}
 	}
+
+	/** The id of the finding a withdrawn mod's constructor failure becomes ({@code CompatibilityFindings}). */
+	static final String CONSTRUCTOR_FINDING = "initialization:constructor";
 
 	/**
 	 * The FAILED reason for a withdrawn NeoForge mod, naming the {@code @Mod} classes that threw when known. It starts

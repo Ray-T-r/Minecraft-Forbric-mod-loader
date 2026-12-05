@@ -146,6 +146,8 @@ public final class KernelEventSubscribers {
 					Caught.expected(real);
 					ForbricLog.error("[Forbric/EBS] could not register %s%s — \"%s\" stops the boot on it", sub.className(),
 							causeChain(real), RegistrationStop.CONSTRUCTION);
+					// A listener whose event class its jar names and this instance lacks: the ABI audit's suspicion, seen.
+					AbiLinkAudit.observed(real);
 					registrationFailed(modId, sub.className(), real);
 					KernelModLoader.NeoIdentity owner = modId == null ? null : KernelModLoader.publishedNeoMods().get(modId);
 					RegistrationStop.pending(RegistrationStop.CONSTRUCTION, modId,

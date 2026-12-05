@@ -27,8 +27,10 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * Where every exception the kernel catches and does not rethrow goes, so that none of them is lost.
@@ -83,6 +85,9 @@ public final class Caught {
 	private static final ConcurrentHashMap<String, Site> SITES = new ConcurrentHashMap<>();
 	private static final AtomicLong ERRORS = new AtomicLong();
 	private static final AtomicBoolean HOOKED = new AtomicBoolean();
+	private static final List<Consumer<Throwable>> LISTENERS = new CopyOnWriteArrayList<>();
+	/** Set while this thread hands a failure to the listeners: a failure a listener itself reports is not handed back. */
+	private static final ThreadLocal<Boolean> TELLING = new ThreadLocal<>();
 
 	/** What a catch said about what it caught. */
 	public enum Kind {
@@ -182,6 +187,18 @@ public final class Caught {
 	}
 
 	/**
+	 * Also hands every failure ({@link #warn}, {@link #error}) to {@code listener}, after it is logged: what the kernel
+	 * carried on from can be the evidence an audit was waiting for. {@code AbiLinkAudit} listens, because a linkage error
+	 * naming a class it saw a jar name and this instance lack is the observation that turns its suspicion into a finding;
+	 * this package may not name it, so it adds itself. Not {@link #expected}: an exception that is the answer (a probe of
+	 * an optional class, say) is not a mod's call failing. A listener that throws is reported as this class's own failure
+	 * is, and a failure a listener reports while it runs is not handed back to the listeners.
+	 */
+	public static void onFailure(Consumer<Throwable> listener) {
+		if (listener != null) LISTENERS.add(listener);
+	}
+
+	/**
 	 * An exception that is the answer rather than a failure: counted, and logged only under {@code -Dforbric.debug}.
 	 *
 	 * <p>Use it only where nothing went wrong. A repair that declines because the bytecode is not the shape it is
@@ -240,8 +257,20 @@ public final class Caught {
 						+ (n == PRINTED_PER_SITE ? "; later repeats here are counted, not printed (see the summary)" : ""),
 						null);
 			}
+			tell(caught);
 		} catch (Throwable broken) {
 			last(broken, thrown);
+		}
+	}
+
+	/** Hands {@code caught} to the {@link #onFailure} listeners, unless this thread is already doing so. */
+	private static void tell(Throwable caught) {
+		if (LISTENERS.isEmpty() || TELLING.get() != null) return;
+		TELLING.set(Boolean.TRUE);
+		try {
+			for (Consumer<Throwable> listener : LISTENERS) listener.accept(caught);
+		} finally {
+			TELLING.remove();
 		}
 	}
 

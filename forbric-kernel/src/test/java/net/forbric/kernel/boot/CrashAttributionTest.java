@@ -472,6 +472,64 @@ class CrashAttributionTest {
 		assertTrue(text.contains(CORE_LIB), "it must point at the real report: " + text);
 	}
 
+	/** Better ModList's client stop: its constructor's cast of a kernel object NeoForge's mod-loading error reports. */
+	private static final String KERNEL_CAST_REPORT = "---- Minecraft Crash Report ----\n"
+			+ "// I blame Dinnerbone.\n\n"
+			+ "Time: 2026-11-24 19:20:48\n"
+			+ "Description: Bootstrap\n\n"
+			+ "net.neoforged.fml.ModLoadingException: Loading errors encountered:\n"
+			+ "\t- Better ModList (better_modlist) has failed to load correctly\n"
+			+ "\t  java.lang.ClassCastException: class net.forbric.kernel.runtime.KernelModFileInfo cannot be cast to class "
+			+ "net.neoforged.fml.loading.moddiscovery.ModFileInfo (net.forbric.kernel.runtime.KernelModFileInfo and "
+			+ "net.neoforged.fml.loading.moddiscovery.ModFileInfo are in unnamed module of loader 'forbric' @56102e1c)\n\n"
+			+ "\tat forbric/net.neoforged.fml.ModLoader.waitForFuture(ModLoader.java:253) ~[neoforge-runtime.jar:26.2.0.93] {}\n"
+			+ "\tat net.forbric.kernel.boot.RegistrationStop.nativeStop(RegistrationStop.java:175) "
+			+ "~[forbric-kernel-0.1.0-SNAPSHOT.jar:?] {}\n\n\n"
+			+ "A detailed walkthrough of the error, its code path and all known details is as follows:\n"
+			+ "---------------------------------------------------------------------------------------\n\n"
+			+ "-- System Details --\n"
+			+ "Details:\n"
+			+ "\tMod List: better_modlist-26.2.3.jar\n";
+
+	/**
+	 * The mod NeoForge names is where a kernel object failed a native cast, and the analysis says so: naming only the mod
+	 * sent the player after it (and offered to switch it off) for what is Forbric's object not being the native type.
+	 */
+	@Test
+	void aKernelObjectTheModCouldNotCastIsNamedAsForbricsProblem() throws Exception {
+		Path dir = tmp.resolve("crash-reports");
+		Files.createDirectories(dir);
+		Files.writeString(dir.resolve("crash-cast.txt"), KERNEL_CAST_REPORT);
+		ModCatalog.publish(List.of(new ModCatalog.Entry(Ecosystem.NEOFORGE, "better_modlist", "Better ModList", "26.2.3", "",
+				List.of(), "better_modlist-26.2.3.jar", "", "")));
+
+		CrashAttribution.setRunDir(tmp, 0);
+		CrashAttribution.run();
+
+		String text = Files.readString(tmp.resolve(".forbric-kernel").resolve("crash-analysis.txt"), StandardCharsets.UTF_8);
+		assertTrue(text.contains("Better ModList"), text);
+		assertTrue(text.contains("net.forbric.kernel.runtime.KernelModFileInfo"), "the kernel's type is named: " + text);
+		String en = CrashAttribution.render(false, "crash-cast.txt", CrashAttribution.suspects(KERNEL_CAST_REPORT),
+				KernelTypeMismatch.subjectInText(KERNEL_CAST_REPORT));
+		assertTrue(en.contains("Forbric's problem"), en);
+		assertTrue(en.indexOf("report it to Forbric") < en.indexOf("Take the first one out")
+				|| !en.contains("Take the first one out"), "reporting comes before switching the mod off: " + en);
+	}
+
+	/** A mod's own cast failing names no kernel type, and the advice is the usual one. */
+	@Test
+	void aModsOwnCastIsNotTheKernelsProblem() {
+		String own = KERNEL_CAST_REPORT.replace("class net.forbric.kernel.runtime.KernelModFileInfo cannot be cast",
+				"class com.terraformersmc.modmenu.Thing cannot be cast");
+		ModCatalog.publish(List.of(new ModCatalog.Entry(Ecosystem.NEOFORGE, "better_modlist", "Better ModList", "26.2.3", "",
+				List.of(), "better_modlist-26.2.3.jar", "", "")));
+		assertEquals(null, KernelTypeMismatch.subjectInText(own));
+		String en = CrashAttribution.render(false, "crash-cast.txt", CrashAttribution.suspects(own),
+				KernelTypeMismatch.subjectInText(own));
+		assertFalse(en.contains("Forbric's problem"), en);
+		assertTrue(en.contains("Take the first one out"), en);
+	}
+
 	@Test
 	void aRunThatDidNotCrashWritesNothing() throws Exception {
 		ModCatalog.publish(List.of(mod("sodium", "Sodium", "sodium.jar")));
