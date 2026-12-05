@@ -53,6 +53,8 @@ class MixinRetargetRenamedBodyCorpusTest {
 
 	/** How a move into a renamed body nothing calls reads: it binds there and never runs. */
 	private static final String NEVER_RUNS = " (never runs)";
+	/** A hook relayed out of a renamed body nothing calls into NeoForge's tooltip slots ({@link MixinTooltipSlotRelay}). */
+	private static final String RELAYED = " (relayed)";
 
 	/**
 	 * Every move, as {@code mixin#handler -> renamed method}: each read against vanilla 26.2, both carriers' patched jars
@@ -62,8 +64,11 @@ class MixinRetargetRenamedBodyCorpusTest {
 	 * that holds vanilla's checks (a piece the method hands the position in place, and whose lefts it returns: apoli's
 	 * avian veto and Fabric API's direction wrap cancel with one); polymer's id and apoli's power lines
 	 * the advanced tooltip tail (a piece handed the tooltip's own arguments); and the known-packs filter
-	 * {@code runConfiguration}, which {@code handlePong} runs. malilib's last tooltip hook and trinkets' attribute line go
-	 * to NeoForge's renamed tooltip body, which nothing calls: there they bind and never run, and the move says so.
+	 * {@code runConfiguration}, which {@code handlePong} runs. malilib's last tooltip hook and trinkets' attribute line were
+	 * written into vanilla's tooltip body, which NeoForge keeps as a renamed method nothing calls and draws from appenders
+	 * of its own: they are relayed to the kernel's slot beside the component each was written after (malilib's after
+	 * BLOCK_STATE's lines, trinkets' before the attribute lines, i.e. after SULFUR_CUBE_CONTENT's) instead of binding there
+	 * and never running.
 	 */
 	private static final Set<String> EXPECTED = Set.of(
 			"carpet/mixins/PersistentEntitySectionManager_scarpetMixin#handleAddedEntity -> addEntityWithoutEvent",
@@ -71,8 +76,8 @@ class MixinRetargetRenamedBodyCorpusTest {
 			"com/pufferler/translucentarmor/mixin/InventoryScreenMixin#davids$applyLivePreviewRotation -> renderEntityInInventoryFollowsAngle",
 			"dev/architectury/mixin/fabric/MixinPersistentEntitySectionManager#addEntity -> addEntityWithoutEvent",
 			"eu/pb4/polymer/core/mixin/client/item/ItemStackMixin#polymer$changeId -> addDetailsToTooltipTail",
-			"eu/pb4/trinkets/mixin/fabric/ItemStackMixin#getTooltipVanilla -> addDetailsToTooltipComponents" + NEVER_RUNS,
-			"fi/dy/masa/malilib/mixin/item/MixinItemStack#onGetTooltipComponentsLast -> addDetailsToTooltipComponents" + NEVER_RUNS,
+			"eu/pb4/trinkets/mixin/fabric/ItemStackMixin#getTooltipVanilla -> after DataComponents.SULFUR_CUBE_CONTENT" + RELAYED,
+			"fi/dy/masa/malilib/mixin/item/MixinItemStack#onGetTooltipComponentsLast -> after DataComponents.BLOCK_STATE" + RELAYED,
 			"io/github/apace100/apoli/mixin/ItemStackMixinClient#addEquipmentPowerTooltips -> addDetailsToTooltipTail",
 			"io/github/apace100/apoli/mixin/ServerPlayerEntityMixin#preventAvianSleep -> lambda$startSleepInBed$0",
 			"me/drex/essentials/mixin/style/AnvilMenuMixin#itemNameFormatting -> createResultInternal",
@@ -171,6 +176,16 @@ class MixinRetargetRenamedBodyCorpusTest {
 		}
 		for (MixinRetarget.Rewrite rewrite : plan.rewrites()) {
 			if (!rewrite.why().contains("renamed the vanilla body")) continue;
+			if (rewrite.element() == MixinRetarget.Element.SLOT) {
+				// Relayed into NeoForge's tooltip slots: the handler (its name and descriptor) and the slots it runs in.
+				List<String> slots = new ArrayList<>();
+				for (String slot : rewrite.to().substring(rewrite.to().indexOf(' ') + 1).split(" ")) {
+					slots.add(slot.replace(':', ' ').replaceFirst(" .*/", " "));
+				}
+				out.add(mixin.name + "#" + rewrite.handler().substring(0, rewrite.handler().indexOf('(')) + " -> "
+						+ String.join(", ", slots) + RELAYED);
+				continue;
+			}
 			out.add(mixin.name + "#" + rewrite.handler() + " -> " + rewrite.to().substring(0, rewrite.to().indexOf('('))
 					+ (rewrite.why().contains("never runs") ? NEVER_RUNS : ""));
 		}

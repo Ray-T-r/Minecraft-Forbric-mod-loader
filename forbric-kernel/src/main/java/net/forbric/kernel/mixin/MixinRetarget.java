@@ -146,9 +146,11 @@ public final class MixinRetarget {
 	/**
 	 * What a rewrite edits: the injector's {@code method} selector, one of its {@code @At.target}s, or the handler itself:
 	 * (R6) put behind a guard, {@code from} the handler and {@code to} where its body moves; or (R7) given a method of its
-	 * name that takes the replacement's arguments, {@code from} the handler and {@code to} the replacement it selects.
+	 * name that takes the replacement's arguments, {@code from} the handler and {@code to} the replacement it selects; or
+	 * relayed out of a renamed body nothing calls into NeoForge's tooltip slots ({@link MixinTooltipSlotRelay}: {@code SLOT},
+	 * {@code from} the handler, {@code to} the method it was written for and its slots).
 	 */
-	public enum Element { SELECTOR, AT_TARGET, GUARD, PROJECT, LOCAL_INDEX, AT_ORDINAL }
+	public enum Element { SELECTOR, AT_TARGET, GUARD, PROJECT, LOCAL_INDEX, AT_ORDINAL, SLOT }
 
 	/** One rewrite inside one handler's injector annotation. */
 	public record Rewrite(String handler, Element element, String from, String to, String why) {
@@ -228,8 +230,10 @@ public final class MixinRetarget {
 						own.addAll(renamedBodies(mixin, oneTarget, handler, injector, selectors, target, resolver, true));
 					}
 				// The selector moves when the method is a stub, a rename or a split; the point moves only when the method
-				// keeps a body of its own and the call went one level down. Never both for one handler.
-					if (oneTarget && !executionPathMoved && own.stream().noneMatch(r -> r.element() == Element.SELECTOR)) {
+				// keeps a body of its own and the call went one level down. Never both for one handler. A relay out of a
+				// renamed body moves the handler as a whole.
+					if (oneTarget && !executionPathMoved && own.stream().noneMatch(r -> r.element() == Element.SELECTOR
+							|| r.element() == Element.SLOT)) {
 					own.addAll(movedCalls(mixin.name, handler, injector, selectors, target, resolver));
 				}
 				// Neither moved nor split: the method kept its body and the call its place, and only the callee changed.
@@ -447,6 +451,14 @@ public final class MixinRetarget {
 				if (carried == null) continue;
 				// A value the handler shares lives per method: its partners in selected must all move with it.
 				if (shares && !shareGroupMoves(mixin, oneTarget, handler, target, selected, renamed, resolver)) continue;
+				// Nothing calls the body, but NeoForge draws its lines from appenders of its own: a hook at one of its component
+				// calls runs in the kernel's slot beside that component's appender instead of where it never runs.
+				Rewrite relay = carried.called() ? null : MixinTooltipSlotRelay.plan(mixin, oneTarget, handler, injector, target,
+						selected, renamed);
+				if (relay != null) {
+					out.add(relay);
+					continue;
+				}
 				why = !carried.called()
 						? "a carrier renamed the vanilla body to " + renamed.name + ", which nothing in the game calls: bound "
 								+ "there as in the body, the injector never runs (carrier-renames.txt)"
@@ -1481,6 +1493,10 @@ public final class MixinRetarget {
 				if (project(node, rewrite)) applied++;
 				continue;
 			}
+			if (rewrite.element() == Element.SLOT) {
+				if (MixinTooltipSlotRelay.apply(node, rewrite)) applied++;
+				continue;
+			}
 			for (MethodNode m : node.methods) {
 				if (!m.name.equals(rewrite.handler()) && !(m.name + m.desc).equals(rewrite.handler())) continue;
 				AnnotationNode injector = MixinFit.injectorOf(m);
@@ -1696,7 +1712,11 @@ public final class MixinRetarget {
 	/** Applies the remembered plan, if any, to the node the bytecode provider is about to hand Mixin. */
 	public static int applyRemembered(String className, ClassNode node) {
 		Plan plan = planFor(className);
-		return plan == null ? 0 : apply(node, plan);
+		if (plan == null) return 0;
+		int applied = apply(node, plan);
+		// The node Mixin receives: the slots its relayed hooks run in are the game's now.
+		MixinTooltipSlotRelay.register(node, plan);
+		return applied;
 	}
 
 	/** Test seam. */
@@ -1704,6 +1724,7 @@ public final class MixinRetarget {
 		PLANS.clear();
 		SKIPPED.clear();
 		MergedBaseCalleeSwaps.reset();
+		MixinTooltipSlotRelay.reset();
 	}
 
 	/** Test seam: the handlers R6's guard has skipped for a {@code LinkageError}, as {@code mixin.handler}. */

@@ -159,10 +159,11 @@ step "launch the client into $WORLD via quick-play ($(ls -1 "$RUNDIR/mods"/*.jar
 #   The recipes written beside their checks below, measured in the same batch:
 #     guestInjectorPruner=off 3 red; "mixinRetarget=off mixinStubRebind=off" 49 red (STRICT stop; the two rebound lines,
 #     the two half-applied absences, the isAir pair); mixinRetarget=off 44 red (STRICT stop; the isAir rebound pair and
-#     its half-applied absence, malilib's never-runs pair); snippetFunnel=off 42 red (STRICT stop; its three checks);
+#     its half-applied absence, malilib's relay checks); snippetFunnel=off 42 red (STRICT stop; its three checks);
 #     widenedFieldTwins=off 42 red (STRICT stop; its three checks); tooltipOrderScrape=off 1; fieldDriftAudit=off 1;
 #     fabricTooltipBridge=off 2; mixinStubRebind=off 1 (malilib's language format hook); mixinRetarget.renameCensus.
-#     uncalled=off 41 red (STRICT stop; malilib's never-runs pair); decodeSourceScopes=off 2; fabricConditions=off 1;
+#     uncalled=off 41 red (STRICT stop; malilib's never-runs pair, measured before the tooltip slot relay);
+#     tooltipSlotRelay=off: malilib's four relay checks (expected, not measured); decodeSourceScopes=off 2; fabricConditions=off 1;
 #     datapackDeclarationAfterFabric=off 2.
 # (-Dforbric.pruneDuplicateLambdas=off was a control here on the merged base, where it brought back StubException and the
 # failed world load; NeoForge's base carries no lambda name twice and the pruner was deleted in Stage 4.)
@@ -773,20 +774,27 @@ check_absent "the stale 'recorded but not applied' claim is gone" \
 check "malilib's language format hook reaches the body the game calls" \
   "MixinLanguage: malilib_onLoadCustomText now targets net.minecraft.locale.Language.loadFromJson\(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/util/function/BiConsumer;\)V" "$LOG"
 # malilib's onGetTooltipComponentsLast (required: defaultRequire=1) is an @Inject after addToTooltip ordinal 23 of
-# vanilla's tooltip body, and on the merged base that body is only NeoForge's renamed addDetailsToTooltipComponents,
-# which nothing calls (NeoForge draws tooltips from its appenders). R3 moves the hook there to bind, and it is reported
-# as an injector that never runs: malilib's row is marked, and the strict acceptance below still holds. Kept out of that
-# body it bound nowhere, a confirmed required loss that stopped this STRICT client. RED with
-# M9_EXTRA_JVM=-Dforbric.mixinRetarget.renameCensus.uncalled=off: this check and the strict acceptance fail.
-check "malilib's last tooltip hook binds in the renamed tooltip body, where it never runs" \
-  "retargeted guest mixin malilib.*MixinItemStack — addDetailsToTooltip\(.* → addDetailsToTooltipComponents\(.*never runs" "$LOG"
+# vanilla's tooltip body — BLOCK_STATE's call — and on the merged base that body is only NeoForge's renamed
+# addDetailsToTooltipComponents, which nothing calls: NeoForge draws its lines from one appender per component. The hook
+# is relayed to the kernel's slot after BLOCK_STATE's appender (MixinTooltipSlotRelay): its injector leaves the mixin,
+# which reads FIT, and the bridge Mixin merges into ItemStack runs where vanilla's body ran the hook — the smoke's
+# tooltip draws through it. Nothing marks malilib's row. RED with M9_EXTRA_JVM=-Dforbric.tooltipSlotRelay=off: R3 binds
+# the hook in the renamed body again, where it never runs (these four fail; the row is marked, the strict acceptance
+# holds); with -Dforbric.mixinRetarget.renameCensus.uncalled=off as well it binds nowhere, a confirmed required loss that
+# stops this STRICT client.
+check "malilib's last tooltip hook is relayed to NeoForge's tooltip slot after BLOCK_STATE's lines" \
+  "retargeted guest mixin malilib.*MixinItemStack — onGetTooltipComponentsLast\(.* → addDetailsToTooltip\(.* after:net/minecraft/core/component/DataComponents\.BLOCK_STATE \(.*verdict PARTIAL→FIT" "$LOG"
+check "and NeoForge's tooltip draws it there" \
+  "Tooltips\] fi\.dy\.masa\.malilib\.mixin\.item\.MixinItemStack\.onGetTooltipComponentsLast, written into vanilla's tooltip body, is drawn in NeoForge's tooltip after DataComponents\.BLOCK_STATE" "$LOG"
+check "and it ran when the smoke drew a tooltip" \
+  "Tooltips\] fi\.dy\.masa\.malilib\.mixin\.item\.MixinItemStack\.onGetTooltipComponentsLast ran in NeoForge's tooltip after DataComponents\.BLOCK_STATE" "$LOG"
 python3 - "$RUNDIR/.forbric-kernel/compatibility-report.json" <<'PY_MALILIB'
 import json, pathlib, sys
 report = json.loads(pathlib.Path(sys.argv[1]).read_text())
-last = [row for row in report['findings'] if 'fi.dy.masa.malilib.mixin.item.MixinItemStack#onGetTooltipComponentsLast' in row['id']]
-ok = last and all(row['confidence'] == 'CONFIRMED' and not row['required'] and 'never runs' in row['detail'] for row in last)
-print('[kernel] PASS malilib\'s last tooltip hook is reported as never running, not as a required loss' if ok
-      else '[kernel] FAIL malilib\'s last tooltip hook is not reported as never running: ' + str(last))
+last = [row for row in report['findings'] if 'MixinItemStack#onGetTooltipComponentsLast' in row['id'] and row['confidence'] != 'RESOLVED']
+ok = not last
+print('[kernel] PASS malilib\'s last tooltip hook marks no row: it runs' if ok
+      else '[kernel] FAIL malilib\'s last tooltip hook is still reported: ' + str(last))
 raise SystemExit(0 if ok else 1)
 PY_MALILIB
 [ $? -eq 0 ] || FAIL=1

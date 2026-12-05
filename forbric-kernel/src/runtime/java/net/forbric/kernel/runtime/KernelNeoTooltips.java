@@ -4,13 +4,18 @@ package net.forbric.kernel.runtime;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import net.forbric.kernel.boot.KernelLifecycle;
+import net.forbric.kernel.mixin.MixinTooltipSlotRelay;
 import net.forbric.kernel.transform.GuestInjectorPruner;
 import net.forbric.kernel.transform.NeoTooltipAppendersInjector;
 import net.forbric.kernel.util.Caught;
@@ -51,6 +56,11 @@ import net.neoforged.neoforge.event.RegisterTooltipAppendersEvent;
  * read on every tooltip, as Fabric reads them, so a provider registered after NeoForge's event — every client
  * entrypoint is — still shows. Only while fabric-item-api's injectors were actually pruned: otherwise the one that
  * does draw would draw the same lines a second time.
+ *
+ * <p>The same wrap is where a hook written at one of the component calls of vanilla's tooltip body runs, now that NeoForge
+ * keeps that body as a renamed method nothing calls ({@link MixinTooltipSlotRelay}): before or after the component's own
+ * appender, through the bridge Mixin merged into {@code ItemStack} with the hook, on the appender's stack and arguments.
+ * A relayed hook that no wrap took is said once {@code init} has built the appenders, and marks its mod's row.
  */
 public final class KernelNeoTooltips {
 	private static final AtomicBoolean ORDER_CHECKED = new AtomicBoolean();
@@ -72,6 +82,8 @@ public final class KernelNeoTooltips {
 			return;
 		}
 		ItemTooltipHandler.init();
+		MixinTooltipSlotRelay.close();
+		reportRelayed();
 		int vanilla = ItemTooltipHandler.getVanillaAppenderOrder().size();
 		if (vanilla == 0) {
 			ForbricLog.warn("[Forbric/Tooltips] NeoForge built its tooltip appenders with no vanilla component in them — "
@@ -94,16 +106,128 @@ public final class KernelNeoTooltips {
 		}
 	}
 
-	/** Called by {@code ItemTooltipHandler.addDataComponentAppenders} with each component's appender as it is listed. */
+	/**
+	 * Called by {@code ItemTooltipHandler.addDataComponentAppenders} with each component's appender as it is listed: Fabric's
+	 * before/after providers and the hooks relayed out of vanilla's renamed tooltip body ({@link MixinTooltipSlotRelay})
+	 * are drawn around it.
+	 */
 	public static TooltipAppender around(TooltipAppender inner, DataComponentType<?> type) {
 		if (inner == null || type == null || !ItemTooltipHandler.getVanillaAppenderOrder().contains(type)) return inner;
 		Fabric bridge = fabric();
-		if (bridge == null) return inner;
+		List<Relayed> before = relayed(type, false), after = relayed(type, true);
+		if (bridge == null && before.isEmpty() && after.isEmpty()) return inner;
 		return (stack, context, display, player, flag, out) -> {
-			if (modded(bridge)) call(bridge.onBefore(), stack, type, context, display, out, flag);
+			if (bridge != null && modded(bridge)) call(bridge.onBefore(), stack, type, context, display, out, flag);
+			for (Relayed hook : before) hook.run(stack, context, display, player, flag, out);
 			inner.append(stack, context, display, player, flag, out);
-			if (modded(bridge)) call(bridge.onAfter(), stack, type, context, display, out, flag);
+			for (Relayed hook : after) hook.run(stack, context, display, player, flag, out);
+			if (bridge != null && modded(bridge)) call(bridge.onAfter(), stack, type, context, display, out, flag);
 		};
+	}
+
+	// ---------------------------------------------------------------------------------------------------------------
+	// Hooks relayed out of vanilla's tooltip body
+
+	/** The slots a relayed hook was wired into: {@link #init} reports the rest, which are drawn nowhere. */
+	private static final Set<MixinTooltipSlotRelay.Slot> WIRED = ConcurrentHashMap.newKeySet();
+	/** Each slot's component constant, read once (empty: unreadable, said once). */
+	private static final Map<MixinTooltipSlotRelay.Slot, Optional<Object>> COMPONENTS = new ConcurrentHashMap<>();
+
+	/** A relayed hook in one slot: the bridge Mixin merged into the stack's class, typed as an appender's arguments. */
+	private record Relayed(MixinTooltipSlotRelay.Slot slot, MethodHandle bridge, AtomicBoolean ran) {
+		/** A hook that throws costs its own lines, once reported; the component's lines beside it are always drawn. */
+		void run(ItemStack stack, Item.TooltipContext context, TooltipDisplay display, Player player, TooltipFlag flag,
+				Consumer<Component> out) {
+			try {
+				bridge.invokeExact(stack, context, display, player, flag, out);
+			} catch (Throwable t) {
+				Caught.warn(t, "[Forbric/Tooltips] %s, relayed to NeoForge's tooltip %s, threw — its lines are left out of this "
+						+ "tooltip, the rest is drawn", slot.hook(), slot.place());
+				return;
+			}
+			if (ran.compareAndSet(false, true)) {
+				ForbricLog.info("[Forbric/Tooltips] %s ran in NeoForge's tooltip %s, the place vanilla's tooltip body ran it",
+						slot.hook(), slot.place());
+			}
+		}
+	}
+
+	/** The relayed hooks of {@code type}'s slot, before or {@code after} its appender, in the order they were relayed. */
+	private static List<Relayed> relayed(DataComponentType<?> type, boolean after) {
+		List<Relayed> out = new ArrayList<>();
+		for (MixinTooltipSlotRelay.Slot slot : MixinTooltipSlotRelay.slots()) {
+			if (slot.after() != after || component(slot) != type) continue;
+			MethodHandle bridge = bridge(slot);
+			if (bridge == null) continue;
+			WIRED.add(slot);
+			out.add(new Relayed(slot, bridge, new AtomicBoolean()));
+		}
+		return out;
+	}
+
+	/** The component constant {@code slot} names, read from its static field as the game defines it; null when unreadable. */
+	private static Object component(MixinTooltipSlotRelay.Slot slot) {
+		return COMPONENTS.computeIfAbsent(slot, s -> {
+			try {
+				Class<?> owner = Class.forName(s.owner().replace('/', '.'), false, ItemStack.class.getClassLoader());
+				java.lang.reflect.Field field = owner.getField(s.field());
+				return java.lang.reflect.Modifier.isStatic(field.getModifiers()) ? Optional.ofNullable(field.get(null)) : Optional.empty();
+			} catch (ReflectiveOperationException | LinkageError unreadable) {
+				Caught.warn(unreadable, "[Forbric/Tooltips] the component %s.%s cannot be read — %s, relayed beside it, is not drawn",
+						s.owner(), s.field(), s.hook());
+				return Optional.empty();
+			}
+		}).orElse(null);
+	}
+
+	/** The slot's bridge, typed {@code (ItemStack, TooltipContext, TooltipDisplay, Player, TooltipFlag, Consumer)V}; null when absent. */
+	private static MethodHandle bridge(MixinTooltipSlotRelay.Slot slot) {
+		MethodType appender = MethodType.methodType(void.class, ItemStack.class, Item.TooltipContext.class, TooltipDisplay.class,
+				Player.class, TooltipFlag.class, Consumer.class);
+		try {
+			ClassLoader loader = ItemStack.class.getClassLoader();
+			Class<?> target = Class.forName(slot.target().replace('/', '.'), false, loader);
+			MethodHandle found = MethodHandles.publicLookup().findVirtual(target, slot.bridge(),
+					MethodType.fromMethodDescriptorString(slot.desc(), loader));
+			if (!ItemStack.class.isAssignableFrom(target) || !found.type().dropParameterTypes(0, 1).equals(appender.dropParameterTypes(0, 1))) {
+				ForbricLog.warn("[Forbric/Tooltips] %s was relayed to NeoForge's tooltip %s, but its bridge %s%s does not take an "
+						+ "appender's arguments — it is not drawn", slot.hook(), slot.place(), slot.bridge(), slot.desc());
+				return null;
+			}
+			return found.asType(appender);
+		} catch (ReflectiveOperationException | LinkageError | IllegalArgumentException absent) {
+			Caught.warn(absent, "[Forbric/Tooltips] %s was relayed to NeoForge's tooltip %s, but its bridge is not in the defined "
+					+ "class — it is not drawn", slot.hook(), slot.place());
+			return null;
+		}
+	}
+
+	/**
+	 * Every relayed hook wired into a slot is said once; one that is not — NeoForge lists no appender of its component, the
+	 * class has no bridge, or the appenders were built some other way — is drawn nowhere: a loss on its mod's row.
+	 */
+	private static void reportRelayed() {
+		for (MixinTooltipSlotRelay.Slot slot : MixinTooltipSlotRelay.slots()) {
+			if (WIRED.contains(slot)) {
+				ForbricLog.info("[Forbric/Tooltips] %s, written into vanilla's tooltip body, is drawn in NeoForge's tooltip %s",
+						slot.hook(), slot.place());
+				continue;
+			}
+			String why = !NeoTooltipAppendersInjector.aroundSpliced() ? "NeoForge's ItemTooltipHandler was not the shape the kernel wraps"
+					: component(slot) == null || !ItemTooltipHandler.getVanillaAppenderOrder().contains(component(slot))
+					? "NeoForge lists no appender of that component" : "its bridge is not in the defined class";
+			String detail = slot.hook() + " was relayed out of vanilla's tooltip body to NeoForge's tooltip " + slot.place()
+					+ ", and " + why + ": it is drawn nowhere";
+			ForbricLog.warn("[Forbric/Tooltips] %s", detail);
+			String config = net.forbric.kernel.mixin.MixinStubRebind.configOf(slot.mixin());
+			String mod = config == null ? null : net.forbric.kernel.mixin.MixinConfigOwners.modIdOf(config);
+			net.forbric.api.CompatibilityFindings.record(new net.forbric.api.CompatibilityFinding(
+					"tooltip-slot-relay:" + slot.mixin().replace('/', '.') + "#" + slot.handler(),
+					mod != null ? mod : config != null ? "config:" + config : "mixin:" + slot.mixin().replace('/', '.'),
+					"Tooltip hook " + slot.handler(), "KernelNeoTooltips", net.forbric.api.CompatibilityFinding.Confidence.CONFIRMED,
+					false, detail, List.of("target=" + slot.target(), "bridge=" + slot.bridge() + slot.desc(), "slot=" + slot.place(),
+							"-D" + MixinTooltipSlotRelay.PROPERTY + "=off binds it where it never runs")));
+		}
 	}
 
 	private static void first(ItemStack stack, Item.TooltipContext context, TooltipDisplay display, Player player,
