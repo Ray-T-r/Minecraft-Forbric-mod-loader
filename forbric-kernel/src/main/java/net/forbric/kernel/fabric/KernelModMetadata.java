@@ -152,6 +152,16 @@ public final class KernelModMetadata implements ModMetadata, net.fabricmc.loader
 				bare.languageAdapters);
 	}
 
+	/**
+	 * This metadata with Fabric Loader's override tables applied: {@code version} and {@code dependencies} in place of
+	 * what the {@code fabric.mod.json} declares, everything else as declared. See {@link FabricMetadataOverrides}.
+	 */
+	public KernelModMetadata withOverrides(Version version, Collection<ModDependency> dependencies) {
+		return new KernelModMetadata(type, id, provides, version, environment, List.copyOf(dependencies), name,
+				description, authors, contributors, contact, license, icons, customValues, entrypoints, mixinConfigs,
+				accessWidener, nestedJars, languageAdapters);
+	}
+
 	// --- loader-facing (kernel) ---
 
 	/** Entrypoint declarations by key ({@code main}, {@code client}, {@code server}, {@code preLaunch}, custom…). */

@@ -423,7 +423,7 @@ Fabric and NeoForge need opposite states in the constructor, so the kernel has t
   `FabricModDiscovery` walks `mods/` and Fabric `jars` only, so `KernelBoot.scanFabricMods` hands it what the jars it
   does not read hard-require: the NeoForge mods, and the Fabric manifests of the jars their JarJar carries (no
   Fabric container there, but on the classpath). `-Dforbric.nestedRequirements=off` loads every nested mod again;
-  `off:<id>,<id>` exempts only those ids (the kernel does not read Fabric's `config/fabric_loader_dependencies.json`).
+  `off:<id>,<id>` exempts only those ids. Fabric's own `config/fabric_loader_dependencies.json` applies here as it does natively: the kernel applies it, and `-Dfabric.debug.replaceVersion`, to every `fabric.mod.json` it reads (`fabric.FabricMetadataOverrides`), so the rule judges the overridden dependencies.
 - One Fabric mod per id, `provides` included (`fabric.FabricUniqueIds`, on the selection: `DuplicateModArbiter` after
   `ReachableCandidateSelector`, and `FabricModDiscovery` without a plan). Fabric Loader indexes every candidate under
   its id and each id it provides (`ModPrioSorter.sort`) and lets at most one of each load (`UNIQUE_ID`). A jar in

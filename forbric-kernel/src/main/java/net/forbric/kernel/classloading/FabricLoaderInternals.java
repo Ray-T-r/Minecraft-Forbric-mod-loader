@@ -62,6 +62,8 @@ public final class FabricLoaderInternals {
 			"net.fabricmc.loader.impl.metadata.ModMetadataParser",
 			"net.fabricmc.loader.impl.metadata.VersionOverrides",
 			"net.fabricmc.loader.impl.metadata.DependencyOverrides",
+			"net.fabricmc.loader.impl.metadata.DependencyOverrides$Entry",
+			"net.fabricmc.loader.impl.metadata.DependencyOverrides$Operation",
 			"net.fabricmc.loader.impl.discovery.ModCandidateImpl");
 
 	/** Shipped internals the game itself calls; pinned, never withheld. */

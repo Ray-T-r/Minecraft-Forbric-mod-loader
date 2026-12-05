@@ -31,6 +31,7 @@ import com.electronwill.nightconfig.json.JsonFormat;
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
 import net.forbric.api.UnifiedDependency;
+import net.forbric.kernel.fabric.FabricMetadataOverrides;
 
 /**
  * Reads a {@code fabric.mod.json} (schema v1) into Forbric's unified {@link DiscoveredMod} model.
@@ -52,7 +53,10 @@ public final class FabricModJsonReader {
 		UnmodifiableConfig json = JsonFormat.fancyInstance().createParser().parse(reader);
 
 		String id = getString(json, "id");
-		String version = getString(json, "version");
+		// Fabric Loader's override tables, as the kernel's full reader applies them (FabricMetadataOverrides): the
+		// nested-requirement rule and the dependency audit's index of nested providers read mods through this reader,
+		// and must see the same version and the same requirements as everything read through the full one.
+		String version = FabricMetadataOverrides.version(id, getString(json, "version"));
 		String name = getString(json, "name");
 
 		List<UnifiedDependency> deps = new ArrayList<>();
@@ -69,7 +73,7 @@ public final class FabricModJsonReader {
 				id,
 				version,
 				name,
-				deps,
+				FabricMetadataOverrides.hardDependencies(id, deps),
 				readMixins(json),
 				getString(json, "accessWidener"),
 				source).withAliases(readProvides(json));

@@ -207,6 +207,9 @@ public final class KernelBoot {
 
 		Path gameDir = extractGameDir(gameArgs, side.stripGameDir);
 		String gameVersion = detectGameVersion(gameJar);
+		// Fabric Loader's override tables (config/fabric_loader_dependencies.json, -Dfabric.debug.replaceVersion), read
+		// before anything parses a fabric.mod.json: every reader applies them, as Fabric Loader's own parser does.
+		net.forbric.kernel.fabric.FabricMetadataOverrides.load(gameDir);
 
 		// After a crash the last run attributed, offer to start without its suspects. Here, before arbitration,
 		// because "start without" is a line in forbric-disabled.txt and arbitration is what reads that file.
