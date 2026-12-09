@@ -18,6 +18,7 @@ package net.forbric.kernel.mixin;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -30,6 +31,8 @@ import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -203,6 +206,12 @@ public final class MixinAtWidenedCall {
 	public static final String REDIRECT_PROPERTY = "forbric.mixinAtWidenRedirect";
 
 	/**
+	 * {@code -Dforbric.mixinAtWidenRedirect.shortForm=off} leaves a redirect of a widened static call whose short form is a
+	 * constant-appending carrier stub (outside {@link #REDIRECTABLE}) as compiled.
+	 */
+	public static final String SHORT_FORM_REDIRECT_PROPERTY = "forbric.mixinAtWidenRedirect.shortForm";
+
+	/**
 	 * A widened static call a {@code @Redirect} of its vanilla form may follow.
 	 *
 	 * @param member  the widened call, as an {@code @At} target
@@ -234,6 +243,10 @@ public final class MixinAtWidenedCall {
 
 	static boolean redirectEnabled() {
 		return enabled() && !"off".equalsIgnoreCase(System.getProperty(REDIRECT_PROPERTY, "on"));
+	}
+
+	static boolean shortFormRedirectEnabled() {
+		return redirectEnabled() && !"off".equalsIgnoreCase(System.getProperty(SHORT_FORM_REDIRECT_PROPERTY, "on"));
 	}
 
 	/** Whether an injector of this kind ignores the arguments of the call or construction it anchors on. */
@@ -459,13 +472,22 @@ public final class MixinAtWidenedCall {
 
 	/**
 	 * The handler renamed aside, and in its place a method of its name, access and injector annotation shaped for the
-	 * widened static call: it takes the call's arguments, then the target arguments the handler captured, and hands the
-	 * original the named call's arguments and those captures.
+	 * widened static call: it takes the call's arguments, then the target arguments (or sugar) the handler captured, and
+	 * hands the original the named call's arguments and those captures.
+	 *
+	 * <p>For a reviewed {@link #REDIRECTABLE} row, the carrier's appended arguments are dropped and the original handler
+	 * runs unchanged. Otherwise (a short-form constant-appending stub whose short form the handler calls directly), the
+	 * aside handler is extended with the appended parameters at its end — body locals shifted and frames updated — and
+	 * every direct {@code invokestatic} of the short form inside it forwards those appended parameters into the widened
+	 * call.
 	 */
-	private static MethodNode redirectWrapper(ClassNode mixin, MethodNode handler, AnnotationNode injector, String named,
+	static MethodNode redirectWrapper(ClassNode mixin, MethodNode handler, AnnotationNode injector, String named,
 			String moved) {
-		Type[] own = Type.getArgumentTypes(parse(named).descriptor());
-		Type[] wide = Type.getArgumentTypes(parse(moved).descriptor());
+		Member ownMember = parse(named);
+		Member wideMember = parse(moved);
+		boolean forwardAppended = redirectable(moved) == null;
+		Type[] own = Type.getArgumentTypes(ownMember.descriptor());
+		Type[] wide = Type.getArgumentTypes(wideMember.descriptor());
 		Type[] params = Type.getArgumentTypes(handler.desc);
 		Type[] outerParams = new Type[wide.length + params.length - own.length];
 		System.arraycopy(wide, 0, outerParams, 0, wide.length);
@@ -479,6 +501,18 @@ public final class MixinAtWidenedCall {
 		if (!visible && handler.invisibleAnnotations != null) handler.invisibleAnnotations.remove(injector);
 		if (visible) outer.visibleAnnotations = new ArrayList<>(List.of(injector));
 		else outer.invisibleAnnotations = new ArrayList<>(List.of(injector));
+		outer.visibleParameterAnnotations = shiftedParamAnnotations(handler.visibleParameterAnnotations, own.length,
+				wide.length - own.length, outerParams.length);
+		outer.invisibleParameterAnnotations = shiftedParamAnnotations(handler.invisibleParameterAnnotations, own.length,
+				wide.length - own.length, outerParams.length);
+		handler.visibleParameterAnnotations = null;
+		handler.invisibleParameterAnnotations = null;
+		handler.visibleAnnotableParameterCount = 0;
+		handler.invisibleAnnotableParameterCount = 0;
+
+		if (forwardAppended) {
+			rewriteShortFormCalls(mixin.name, handler, ownMember, wideMember);
+		}
 
 		int[] slots = new int[outerParams.length + 1];
 		int slot = isStatic ? 0 : 1;
@@ -496,6 +530,12 @@ public final class MixinAtWidenedCall {
 			outer.instructions.add(new VarInsnNode(outerParams[i].getOpcode(Opcodes.ILOAD), slots[i]));
 			stack += outerParams[i].getSize();
 		}
+		if (forwardAppended) {
+			for (int i = own.length; i < wide.length; i++) {
+				outer.instructions.add(new VarInsnNode(outerParams[i].getOpcode(Opcodes.ILOAD), slots[i]));
+				stack += outerParams[i].getSize();
+			}
+		}
 		String aside = MixinHandlerShim.asideName(mixin.name, handler.name, REDIRECT_SUFFIX);
 		outer.instructions.add(MixinHandlerShim.callOwn(mixin, isStatic, aside, handler.desc));
 		outer.instructions.add(new InsnNode(returned.getOpcode(Opcodes.IRETURN)));
@@ -503,6 +543,159 @@ public final class MixinAtWidenedCall {
 		outer.maxStack = Math.max(stack, returned.getSize());
 		handler.name = aside;
 		return outer;
+	}
+
+	@SuppressWarnings("unchecked")
+	private static List<AnnotationNode>[] shiftedParamAnnotations(List<AnnotationNode>[] original, int ownCount, int shift, int size) {
+		if (original == null) return null;
+		List<AnnotationNode>[] moved = new List[size];
+		for (int i = 0; i < original.length; i++) {
+			if (original[i] == null) continue;
+			int dest = i < ownCount ? i : i + shift;
+			if (dest < size) moved[dest] = new ArrayList<>(original[i]);
+		}
+		return moved;
+	}
+
+	/**
+	 * Extends {@code handler} with {@code wide}'s appended arguments at its end, shifts body local slots past its original
+	 * parameters, updates frames and local variable table entries, and rewrites every direct {@code invokestatic} to
+	 * {@code own} to push those appended arguments and call {@code wide}.
+	 */
+	private static void rewriteShortFormCalls(String mixinName, MethodNode handler, Member own, Member wide) {
+		boolean isStatic = (handler.access & Opcodes.ACC_STATIC) != 0;
+		Type[] ownArgs = Type.getArgumentTypes(own.descriptor());
+		Type[] wideArgs = Type.getArgumentTypes(wide.descriptor());
+		Type[] params = Type.getArgumentTypes(handler.desc);
+		Type[] appended = Arrays.copyOfRange(wideArgs, ownArgs.length, wideArgs.length);
+
+		int oldEnd = isStatic ? 0 : 1;
+		for (Type t : params) oldEnd += t.getSize();
+		int[] appendedSlots = new int[appended.length];
+		int delta = 0;
+		for (int i = 0; i < appended.length; i++) {
+			appendedSlots[i] = oldEnd + delta;
+			delta += appended[i].getSize();
+		}
+
+		List<Object> appendedFrames = new ArrayList<>(appended.length);
+		for (Type t : appended) appendedFrames.add(frameType(t));
+
+		List<Object> oldLocals = new ArrayList<>();
+		if (!isStatic) oldLocals.add(mixinName);
+		for (Type t : params) oldLocals.add(frameType(t));
+
+		List<MethodInsnNode> shortCalls = new ArrayList<>();
+		for (AbstractInsnNode insn : handler.instructions) {
+			if (insn instanceof VarInsnNode v && v.var >= oldEnd) {
+				v.var += delta;
+			} else if (insn instanceof IincInsnNode inc && inc.var >= oldEnd) {
+				inc.var += delta;
+			} else if (insn instanceof FrameNode frame) {
+				oldLocals = updateFrame(frame, oldLocals, oldEnd, appendedFrames);
+			} else if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESTATIC
+					&& call.owner.equals(own.owner()) && call.name.equals(own.name()) && call.desc.equals(own.descriptor())) {
+				shortCalls.add(call);
+			}
+		}
+
+		for (MethodInsnNode call : shortCalls) {
+			for (int i = 0; i < appended.length; i++) {
+				handler.instructions.insertBefore(call, new VarInsnNode(appended[i].getOpcode(Opcodes.ILOAD), appendedSlots[i]));
+			}
+			call.desc = wide.descriptor();
+		}
+
+		if (handler.localVariables != null) {
+			for (LocalVariableNode lv : handler.localVariables) {
+				if (lv.index >= oldEnd) lv.index += delta;
+			}
+		}
+
+		Type[] newParams = new Type[params.length + appended.length];
+		System.arraycopy(params, 0, newParams, 0, params.length);
+		System.arraycopy(appended, 0, newParams, params.length, appended.length);
+		handler.desc = Type.getMethodDescriptor(Type.getReturnType(handler.desc), newParams);
+		handler.signature = null;
+		handler.parameters = null;
+		handler.visibleLocalVariableAnnotations = null;
+		handler.invisibleLocalVariableAnnotations = null;
+		handler.maxLocals = Math.max(handler.maxLocals + delta, oldEnd + delta);
+		handler.maxStack = handler.maxStack + delta;
+	}
+
+	private static List<Object> updateFrame(FrameNode frame, List<Object> oldLocals, int oldEnd, List<Object> appendedFrames) {
+		switch (frame.type) {
+			case Opcodes.F_SAME, Opcodes.F_SAME1 -> {
+				return oldLocals;
+			}
+			case Opcodes.F_APPEND -> {
+				boolean wasBelowParams = frameSlots(oldLocals) < oldEnd;
+				List<Object> next = new ArrayList<>(oldLocals);
+				if (frame.local != null) next.addAll(frame.local);
+				if (wasBelowParams) {
+					frame.type = Opcodes.F_FULL;
+					frame.local = insertAppendedFrameTypes(next, oldEnd, appendedFrames);
+					frame.stack = new ArrayList<>();
+				}
+				return next;
+			}
+			case Opcodes.F_CHOP -> {
+				boolean wasBelowParams = frameSlots(oldLocals) < oldEnd;
+				int count = frame.local == null ? 0 : frame.local.size();
+				int remaining = Math.max(0, oldLocals.size() - count);
+				List<Object> next = new ArrayList<>(oldLocals.subList(0, remaining));
+				if (wasBelowParams || frameSlots(next) < oldEnd) {
+					frame.type = Opcodes.F_FULL;
+					frame.local = insertAppendedFrameTypes(next, oldEnd, appendedFrames);
+					frame.stack = new ArrayList<>();
+				}
+				return next;
+			}
+			case Opcodes.F_FULL, Opcodes.F_NEW -> {
+				List<Object> next = frame.local == null ? new ArrayList<>() : new ArrayList<>(frame.local);
+				frame.local = insertAppendedFrameTypes(next, oldEnd, appendedFrames);
+				return next;
+			}
+			default -> {
+				return oldLocals;
+			}
+		}
+	}
+
+	private static List<Object> insertAppendedFrameTypes(List<Object> oldLocals, int oldEnd, List<Object> appendedFrames) {
+		List<Object> out = new ArrayList<>(oldLocals.size() + appendedFrames.size());
+		int slot = 0;
+		int idx = 0;
+		while (idx < oldLocals.size() && slot < oldEnd) {
+			Object entry = oldLocals.get(idx++);
+			out.add(entry);
+			slot += entry == Opcodes.LONG || entry == Opcodes.DOUBLE ? 2 : 1;
+		}
+		while (slot < oldEnd) {
+			out.add(Opcodes.TOP);
+			slot++;
+		}
+		out.addAll(appendedFrames);
+		while (idx < oldLocals.size()) out.add(oldLocals.get(idx++));
+		return out;
+	}
+
+	private static int frameSlots(List<Object> locals) {
+		int slots = 0;
+		for (Object entry : locals) slots += entry == Opcodes.LONG || entry == Opcodes.DOUBLE ? 2 : 1;
+		return slots;
+	}
+
+	private static Object frameType(Type type) {
+		return switch (type.getSort()) {
+			case Type.BOOLEAN, Type.BYTE, Type.CHAR, Type.SHORT, Type.INT -> Opcodes.INTEGER;
+			case Type.FLOAT -> Opcodes.FLOAT;
+			case Type.LONG -> Opcodes.LONG;
+			case Type.DOUBLE -> Opcodes.DOUBLE;
+			case Type.ARRAY -> type.getDescriptor();
+			default -> type.getInternalName();
+		};
 	}
 
 	/**
@@ -527,18 +720,32 @@ public final class MixinAtWidenedCall {
 	}
 
 	/**
+	 * Where {@link #widen} would point one {@code @At(atValue, target)} of {@code handler}'s {@code injector} if it were
+	 * bound to {@code body}, or null when it leaves that point as compiled. Shared by {@link MixinStubRebind} (and
+	 * {@link MixinFit} when a stub rebind lands on {@code body}) so stub rebind and call widening make one decision.
+	 */
+	static String decideOnBody(MethodNode handler, AnnotationNode injector, MethodNode body, String atValue,
+			String target, Function<String, ClassNode> owners) {
+		if (!enabled() || handler == null || injector == null || body == null || atValue == null || target == null) return null;
+		return eligible(handler, injector) ? decide(handler, injector, List.of(body), atValue, target, owners) : null;
+	}
+
+	/**
 	 * The bodies an injector's points may move within, or null when none of its points moves: a handler in a
 	 * {@code @Group} (the group is the mod's own statement that some of these points are meant to miss), an injector
 	 * whose handler describes the call, or a selector naming nothing.
 	 */
 	private static List<MethodNode> movable(MethodNode handler, AnnotationNode injector, List<MethodNode> declared) {
-		if (!annotationsOf(handler).contains(injector) || inGroup(handler)) return null;
-		if (!ARGUMENT_BLIND.contains(injector.desc) && !MODIFY_ARG.equals(injector.desc)
-				&& !(REDIRECT.equals(injector.desc) && redirectEnabled()) && !(WRAP_OPERATION.equals(injector.desc) && wrapEnabled())) {
-			return null;
-		}
+		if (!eligible(handler, injector)) return null;
 		List<MethodNode> bodies = selected(injector, declared);
 		return bodies.isEmpty() ? null : bodies;
+	}
+
+	private static boolean eligible(MethodNode handler, AnnotationNode injector) {
+		if (!annotationsOf(handler).contains(injector) || inGroup(handler)) return false;
+		return ARGUMENT_BLIND.contains(injector.desc) || MODIFY_ARG.equals(injector.desc)
+				|| (REDIRECT.equals(injector.desc) && redirectEnabled())
+				|| (WRAP_OPERATION.equals(injector.desc) && wrapEnabled());
 	}
 
 	/** Whether {@code handler} is one alternative of a callback {@code @Group}, which no point of it moves out of. */
@@ -570,7 +777,7 @@ public final class MixinAtWidenedCall {
 			String moved = widenedAcross(bodies, target, owners);
 			if (moved == null) return null;
 			if (REDIRECT.equals(injector.desc)) {
-				return "INVOKE".equals(atValue) && staticRedirect(handler, bodies, target, moved) ? moved : null;
+				return "INVOKE".equals(atValue) && staticRedirect(handler, bodies, target, moved, owners) ? moved : null;
 			}
 			return blind || singleArgumentAtFixedIndex(handler, injector, target, moved, bodies) ? moved : null;
 		}
@@ -638,12 +845,15 @@ public final class MixinAtWidenedCall {
 	}
 
 	/**
-	 * A redirect of {@code named} the wrapper can serve at {@code moved}: a {@link #REDIRECTABLE} row, every widened call in
-	 * the bodies an {@code invokestatic}, and a handler that takes the named call's arguments first and returns its type.
+	 * A redirect of {@code named} the wrapper can serve at {@code moved}: every widened call in the bodies an
+	 * {@code invokestatic}, a handler that takes the named call's arguments first and returns its type, and either a
+	 * reviewed {@link #REDIRECTABLE} row or a short-form constant-appending carrier stub that {@code handler} calls
+	 * directly ({@link #shortFormRedirect}).
 	 */
-	private static boolean staticRedirect(MethodNode handler, List<MethodNode> bodies, String named, String moved) {
+	private static boolean staticRedirect(MethodNode handler, List<MethodNode> bodies, String named, String moved,
+			Function<String, ClassNode> owners) {
 		Member call = parse(moved), own = parse(named);
-		if (call == null || own == null || redirectable(moved) == null) return false;
+		if (call == null || own == null) return false;
 		int calls = 0;
 		for (MethodNode body : bodies) {
 			if (body.instructions == null) continue;
@@ -659,7 +869,93 @@ public final class MixinAtWidenedCall {
 		Type[] params = Type.getArgumentTypes(handler.desc);
 		if (params.length < wanted.length) return false;
 		for (int i = 0; i < wanted.length; i++) if (!params[i].equals(wanted[i])) return false;
-		return true;
+		if (redirectable(moved) != null) return true;
+		return shortFormRedirect(handler, own, call, owners);
+	}
+
+	/**
+	 * Whether {@code own} is a pure constant-appending static stub forwarding to {@code wide} (its own arguments in place,
+	 * every appended argument a {@link MixinStubRebind#CONSTANT}), and {@code handler} calls {@code own} directly via
+	 * {@code invokestatic} with no two-slot value straddling its parameter/local boundary.
+	 */
+	private static boolean shortFormRedirect(MethodNode handler, Member own, Member wide, Function<String, ClassNode> owners) {
+		if (!shortFormRedirectEnabled() || owners == null || handler.instructions == null || handler.instructions.size() == 0) {
+			return false;
+		}
+		ClassNode owner = owners.apply(own.owner());
+		if (owner == null || owner.methods == null) return false;
+		MethodNode shortMethod = null;
+		for (MethodNode m : owner.methods) {
+			if ((m.access & Opcodes.ACC_STATIC) != 0 && m.name.equals(own.name()) && m.desc.equals(own.descriptor())) {
+				shortMethod = m;
+				break;
+			}
+		}
+		if (shortMethod == null) return false;
+		MixinStubRebind.Delegation del = MixinStubRebind.delegation(owner, shortMethod);
+		if (del == null || del.computed() || del.sources() == null) return false;
+		if (!del.delegate().name.equals(wide.name()) || !del.delegate().desc.equals(wide.descriptor())) return false;
+		Type[] ownArgs = Type.getArgumentTypes(own.descriptor());
+		Type[] wideArgs = Type.getArgumentTypes(wide.descriptor());
+		if (del.positions().length != ownArgs.length || del.sources().length != wideArgs.length) return false;
+		for (int i = 0; i < ownArgs.length; i++) {
+			if (del.positions()[i] != i || del.sources()[i] != i) return false;
+		}
+		for (int j = ownArgs.length; j < wideArgs.length; j++) {
+			if (del.sources()[j] != MixinStubRebind.CONSTANT) return false;
+		}
+
+		boolean isStatic = (handler.access & Opcodes.ACC_STATIC) != 0;
+		Type[] params = Type.getArgumentTypes(handler.desc);
+		int oldEnd = isStatic ? 0 : 1;
+		for (Type t : params) oldEnd += t.getSize();
+		List<Object> oldLocals = new ArrayList<>();
+		if (!isStatic) oldLocals.add("java/lang/Object");
+		for (Type t : params) oldLocals.add(frameType(t));
+
+		int directCalls = 0;
+		for (AbstractInsnNode insn : handler.instructions) {
+			if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESTATIC
+					&& call.owner.equals(own.owner()) && call.name.equals(own.name()) && call.desc.equals(own.descriptor())) {
+				directCalls++;
+			} else if (insn instanceof VarInsnNode v && oldEnd > 0 && v.var == oldEnd - 1 && isTwoSlotVar(v.getOpcode())) {
+				return false;
+			} else if (insn instanceof FrameNode frame) {
+				oldLocals = advanceFrame(frame, oldLocals);
+				if (straddlesBoundary(oldLocals, oldEnd)) return false;
+			}
+		}
+		return directCalls > 0;
+	}
+
+	private static boolean isTwoSlotVar(int opcode) {
+		return opcode == Opcodes.LLOAD || opcode == Opcodes.DLOAD || opcode == Opcodes.LSTORE || opcode == Opcodes.DSTORE;
+	}
+
+	private static List<Object> advanceFrame(FrameNode frame, List<Object> oldLocals) {
+		return switch (frame.type) {
+			case Opcodes.F_APPEND -> {
+				List<Object> next = new ArrayList<>(oldLocals);
+				if (frame.local != null) next.addAll(frame.local);
+				yield next;
+			}
+			case Opcodes.F_CHOP -> {
+				int count = frame.local == null ? 0 : frame.local.size();
+				yield new ArrayList<>(oldLocals.subList(0, Math.max(0, oldLocals.size() - count)));
+			}
+			case Opcodes.F_FULL, Opcodes.F_NEW -> frame.local == null ? new ArrayList<>() : new ArrayList<>(frame.local);
+			default -> oldLocals;
+		};
+	}
+
+	private static boolean straddlesBoundary(List<Object> locals, int boundary) {
+		int slot = 0;
+		for (Object entry : locals) {
+			int width = entry == Opcodes.LONG || entry == Opcodes.DOUBLE ? 2 : 1;
+			if (slot < boundary && slot + width > boundary) return true;
+			slot += width;
+		}
+		return false;
 	}
 
 	/** A fixed prefix argument keeps its index/type when the carrier appends arguments. A full-arguments
@@ -778,11 +1074,18 @@ public final class MixinAtWidenedCall {
 					widened++;
 					moves.add(new String[] {target, moved});
 					if (REDIRECT.equals(injector.desc)) {
-						ForbricLog.info("[Forbric/Mixin] %s: @Redirect %s names the vanilla signature of a static call, and "
-								+ "nothing in the method it selects calls that — pointed at %s, the same call with the "
-								+ "parameters the surviving carrier appended; %s takes them and hands its original the "
-								+ "arguments it was written for, replacing the call as it replaces vanilla's",
-								mixinName.replace('/', '.'), target, moved, handler.name);
+						if (redirectable(moved) != null) {
+							ForbricLog.info("[Forbric/Mixin] %s: @Redirect %s names the vanilla signature of a static call, and "
+									+ "nothing in the method it selects calls that — pointed at %s, the same call with the "
+									+ "parameters the surviving carrier appended; %s takes them and hands its original the "
+									+ "arguments it was written for, replacing the call as it replaces vanilla's",
+									mixinName.replace('/', '.'), target, moved, handler.name);
+						} else {
+							ForbricLog.info("[Forbric/Mixin] %s: @Redirect %s names a constant-appending stub of a widened static "
+									+ "call — pointed at %s; %s takes the appended parameters and forwards them into the "
+									+ "widened call wherever the original called the short form",
+									mixinName.replace('/', '.'), target, moved, handler.name);
+						}
 					} else {
 						ForbricLog.info("[Forbric/Mixin] %s: injection point %s names the vanilla signature, and nothing "
 								+ "in the method it selects calls that — pointed at %s, the same call with the "

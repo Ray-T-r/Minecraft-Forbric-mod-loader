@@ -853,6 +853,276 @@ class MixinAtWidenedCallTest {
 		assertEquals("(" + OUTLINE_ARGS + SHAPES + "Ljava/util/List;)L" + BLOCK_OUTLINE + ";", outlinePoint(longForm));
 	}
 
+	// ---- @Redirect of a widened static call whose short form is a constant-appending carrier stub ----
+
+	private static final String HELPER = "p/LangHelper";
+	private static final String HELPER_SHORT = "(Ljava/io/InputStream;Ljava/util/function/BiConsumer;)V";
+	private static final String HELPER_WIDE = "(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/util/function/BiConsumer;)V";
+	private static final String LOADER = "net/example/LangLoader";
+
+	/**
+	 * A {@code @Redirect} of a widened static call not on {@code REDIRECTABLE}, where the short form is a pure
+	 * constant-appending stub forwarding to the widened form and the handler calls the short form directly: the point
+	 * widens, the aside handler receives the appended parameter at its end (shifting body locals and updating frames)
+	 * and forwards it into every short-form call.
+	 */
+	@Test void aRedirectCallingAConstantAppendingShortFormStubForwardsTheAppendedArguments() throws Exception {
+		ClassNode helper = langHelper(false);
+		ClassNode loader = langLoader(Opcodes.INVOKESTATIC);
+		java.util.function.Function<String, ClassNode> base = name -> name.equals(LOADER) ? loader
+				: name.equals(HELPER) ? helper : null;
+		byte[] loaderBytes = bytes(loader), helperBytes = bytes(helper);
+		java.util.function.Function<String, byte[]> resolver = name -> name.equals(LOADER + ".class") ? loaderBytes
+				: name.equals(HELPER + ".class") ? helperBytes : null;
+
+		ClassNode mixin = shortFormRedirectMixin(true);
+		MixinFit.Result verdict = MixinFit.evaluate(bytes(mixin), resolver);
+		assertEquals(MixinFit.Verdict.FIT, verdict.verdict(), verdict.reason());
+
+		assertEquals(1, MixinAtWidenedCall.widen(mixin, base));
+		MethodNode outer = mixin.methods.stream().filter(m -> m.name.equals("onLoad")).findFirst().orElseThrow();
+		assertEquals("L" + HELPER + ";load" + HELPER_WIDE,
+				MixinFit.value(MixinFit.atNodes(MixinFit.injectorOf(outer)).getFirst(), "target"));
+		assertEquals("(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/util/function/BiConsumer;Ljava/lang/String;)V",
+				outer.desc, "outer takes the widened call's arguments plus the trailing capture");
+		String asideName = MixinHandlerShim.asideName(mixin.name, "onLoad", MixinAtWidenedCall.REDIRECT_SUFFIX);
+		MethodNode aside = mixin.methods.stream().filter(m -> m.name.equals(asideName)).findFirst().orElseThrow();
+		assertEquals("(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/lang/String;Ljava/util/function/BiConsumer;)V",
+				aside.desc, "aside appends the carrier's extra parameter after the handler's own parameters");
+		long wideCalls = java.util.Arrays.stream(aside.instructions.toArray())
+				.filter(i -> i instanceof MethodInsnNode m && m.owner.equals(HELPER) && m.name.equals("load") && m.desc.equals(HELPER_WIDE))
+				.count();
+		long shortCalls = java.util.Arrays.stream(aside.instructions.toArray())
+				.filter(i -> i instanceof MethodInsnNode m && m.owner.equals(HELPER) && m.name.equals("load") && m.desc.equals(HELPER_SHORT))
+				.count();
+		assertEquals(2, wideCalls, "both short-form calls inside the handler are rewritten to the widened form");
+		assertEquals(0, shortCalls, "no short-form call remains");
+		new org.objectweb.asm.tree.analysis.Analyzer<>(new org.objectweb.asm.tree.analysis.BasicVerifier()).analyze(mixin.name, outer);
+		new org.objectweb.asm.tree.analysis.Analyzer<>(new org.objectweb.asm.tree.analysis.BasicVerifier()).analyze(mixin.name, aside);
+		assertEquals(0, MixinAtWidenedCall.widen(mixin, base), "a second pass is a no-op");
+
+		System.setProperty(MixinAtWidenedCall.SHORT_FORM_REDIRECT_PROPERTY, "off");
+		try {
+			ClassNode off = shortFormRedirectMixin(true);
+			assertEquals(MixinFit.Verdict.PARTIAL, MixinFit.evaluate(bytes(off), resolver).verdict());
+			assertEquals(0, MixinAtWidenedCall.widen(off, base), "the switch leaves it as compiled");
+		} finally {
+			System.clearProperty(MixinAtWidenedCall.SHORT_FORM_REDIRECT_PROPERTY);
+		}
+	}
+
+	/**
+	 * Negative guards for short-form static redirects: a handler that replaces the call without calling the short form,
+	 * a short-form stub that computes the appended argument from an input, and an instance call all stay as compiled.
+	 */
+	@Test void aRedirectWithoutShortFormCallOrConstantStubStaysAsCompiled() {
+		ClassNode helper = langHelper(false);
+		ClassNode computedHelper = langHelper(true);
+		ClassNode loader = langLoader(Opcodes.INVOKESTATIC);
+		ClassNode virtualLoader = langLoader(Opcodes.INVOKEVIRTUAL);
+
+		assertEquals(0, MixinAtWidenedCall.widen(shortFormRedirectMixin(false),
+				name -> name.equals(LOADER) ? loader : name.equals(HELPER) ? helper : null),
+				"a handler that never calls the short form needs a reviewed REDIRECTABLE row");
+		assertEquals(0, MixinAtWidenedCall.widen(shortFormRedirectMixin(true),
+				name -> name.equals(LOADER) ? loader : name.equals(HELPER) ? computedHelper : null),
+				"a short-form stub that computes the appended argument from its inputs is not constant-appending");
+		assertEquals(0, MixinAtWidenedCall.widen(shortFormRedirectMixin(true),
+				name -> name.equals(LOADER) ? virtualLoader : name.equals(HELPER) ? helper : null),
+				"an instance call never moves");
+	}
+
+	/**
+	 * A short-form redirect whose widened call appends a two-slot {@code long} and whose handler uses body locals with
+	 * {@code IINC}, {@code F_CHOP} into parameter slots, and {@code F_FULL}: all body slots shift by 2, frames stay
+	 * valid under verification, and the appended {@code long} is forwarded into the widened call.
+	 */
+	@Test void aShortFormRedirectWithTwoSlotAppendedArgIincAndChopFramesVerifiesCleanly() throws Exception {
+		String shortDesc = "(I)V";
+		String wideDesc = "(IJ)V";
+		ClassNode helper = new ClassNode();
+		helper.version = Opcodes.V21;
+		helper.access = Opcodes.ACC_PUBLIC;
+		helper.name = HELPER;
+		helper.superName = "java/lang/Object";
+		MethodNode stub = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "load", shortDesc, null, null);
+		stub.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, 0));
+		stub.instructions.add(new InsnNode(Opcodes.LCONST_0));
+		stub.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, "load", wideDesc, false));
+		stub.instructions.add(new InsnNode(Opcodes.RETURN));
+		MethodNode body = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "load", wideDesc, null, null);
+		body.instructions.add(new InsnNode(Opcodes.RETURN));
+		helper.methods = new ArrayList<>(List.of(stub, body));
+
+		ClassNode loader = new ClassNode();
+		loader.version = Opcodes.V21;
+		loader.access = Opcodes.ACC_PUBLIC;
+		loader.name = LOADER;
+		loader.superName = "java/lang/Object";
+		MethodNode run = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "run", "(I)V", null, null);
+		run.instructions.add(new InsnNode(Opcodes.ICONST_1));
+		run.instructions.add(new InsnNode(Opcodes.LCONST_1));
+		run.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, "load", wideDesc, false));
+		run.instructions.add(new InsnNode(Opcodes.RETURN));
+		loader.methods = new ArrayList<>(List.of(run));
+
+		ClassNode mixin = new ClassNode();
+		mixin.version = Opcodes.V21;
+		mixin.name = "com/example/TwoSlotShortFormMixin";
+		mixin.superName = "java/lang/Object";
+		AnnotationNode type = new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		type.values = new ArrayList<>(List.of("value", new ArrayList<>(List.of(Type.getObjectType(LOADER)))));
+		mixin.invisibleAnnotations = new ArrayList<>(List.of(type));
+		AnnotationNode at = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+		at.values = new ArrayList<>(List.of("value", "INVOKE", "target", "L" + HELPER + ";load" + shortDesc));
+		AnnotationNode redirect = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Redirect;");
+		redirect.values = new ArrayList<>(List.of("method", new ArrayList<>(List.of("run(I)V")), "at", at));
+		MethodNode handler = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "onLoad", "(II)V", null, null);
+		handler.visibleAnnotations = new ArrayList<>(List.of(redirect));
+		org.objectweb.asm.tree.LabelNode skip = new org.objectweb.asm.tree.LabelNode();
+		org.objectweb.asm.tree.LabelNode done = new org.objectweb.asm.tree.LabelNode();
+		handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, 0));
+		handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ISTORE, 2)); // body local at slot 2
+		handler.instructions.add(new org.objectweb.asm.tree.IincInsnNode(2, 1));
+		handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, 1));
+		handler.instructions.add(new org.objectweb.asm.tree.JumpInsnNode(Opcodes.IFEQ, skip));
+		handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, 2));
+		handler.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, "load", shortDesc, false));
+		handler.instructions.add(new org.objectweb.asm.tree.JumpInsnNode(Opcodes.GOTO, done));
+		handler.instructions.add(skip);
+		// F_CHOP(1) from [INT, INT] chops the second parameter — must convert to F_FULL keeping the appended LONG!
+		handler.instructions.add(new org.objectweb.asm.tree.FrameNode(Opcodes.F_CHOP, 1, null, 0, null));
+		handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, 0));
+		handler.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, "load", shortDesc, false));
+		handler.instructions.add(done);
+		handler.instructions.add(new org.objectweb.asm.tree.FrameNode(Opcodes.F_FULL, 1, new Object[] {Opcodes.INTEGER}, 0, new Object[0]));
+		handler.instructions.add(new InsnNode(Opcodes.RETURN));
+		handler.maxLocals = 3;
+		handler.maxStack = 2;
+		mixin.methods = new ArrayList<>(List.of(handler));
+
+		assertEquals(1, MixinAtWidenedCall.widen(mixin, name -> name.equals(LOADER) ? loader : name.equals(HELPER) ? helper : null));
+		MethodNode outer = mixin.methods.stream().filter(m -> m.name.equals("onLoad")).findFirst().orElseThrow();
+		assertEquals("(IJI)V", outer.desc);
+		String asideName = MixinHandlerShim.asideName(mixin.name, "onLoad", MixinAtWidenedCall.REDIRECT_SUFFIX);
+		MethodNode aside = mixin.methods.stream().filter(m -> m.name.equals(asideName)).findFirst().orElseThrow();
+		assertEquals("(IIJ)V", aside.desc);
+		// Body local slot 2 shifted by 2 -> slot 4 (including IINC).
+		assertTrue(java.util.Arrays.stream(aside.instructions.toArray())
+				.anyMatch(i -> i instanceof org.objectweb.asm.tree.IincInsnNode inc && inc.var == 4),
+				"IINC on body local shifted past two-slot long parameter");
+		// Both F_CHOP (into param) and F_FULL kept the appended LONG at slot 2.
+		List<org.objectweb.asm.tree.FrameNode> frames = java.util.Arrays.stream(aside.instructions.toArray())
+				.filter(org.objectweb.asm.tree.FrameNode.class::isInstance).map(org.objectweb.asm.tree.FrameNode.class::cast).toList();
+		assertEquals(2, frames.size());
+		for (org.objectweb.asm.tree.FrameNode frame : frames) {
+			assertEquals(Opcodes.F_FULL, frame.type);
+			assertEquals(List.of(Opcodes.INTEGER, Opcodes.TOP, Opcodes.LONG), frame.local);
+		}
+		new org.objectweb.asm.tree.analysis.Analyzer<>(new org.objectweb.asm.tree.analysis.BasicVerifier()).analyze(mixin.name, outer);
+		new org.objectweb.asm.tree.analysis.Analyzer<>(new org.objectweb.asm.tree.analysis.BasicVerifier()).analyze(mixin.name, aside);
+		// Round-trip through ClassWriter(0) without throwing on frame structure.
+		assertNotNull(bytes(mixin));
+	}
+
+	private static ClassNode langHelper(boolean computedExtra) {
+		ClassNode owner = new ClassNode();
+		owner.version = Opcodes.V21;
+		owner.access = Opcodes.ACC_PUBLIC;
+		owner.name = HELPER;
+		owner.superName = "java/lang/Object";
+		MethodNode stub = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "load", HELPER_SHORT, null, null);
+		stub.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 0));
+		stub.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 1));
+		if (computedExtra) {
+			// Computes the 3rd arg from input arg 1 rather than passing a constant.
+			stub.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 1));
+			stub.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, "derive",
+					"(Ljava/util/function/BiConsumer;)Ljava/util/function/BiConsumer;", false));
+		} else {
+			stub.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		}
+		stub.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, "load", HELPER_WIDE, false));
+		stub.instructions.add(new InsnNode(Opcodes.RETURN));
+		stub.maxLocals = 2;
+		stub.maxStack = 3;
+		MethodNode body = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "load", HELPER_WIDE, null, null);
+		body.instructions.add(new InsnNode(Opcodes.RETURN));
+		body.maxLocals = 3;
+		body.maxStack = 0;
+		owner.methods = new ArrayList<>(List.of(stub, body));
+		return owner;
+	}
+
+	private static ClassNode langLoader(int opcode) {
+		ClassNode target = new ClassNode();
+		target.version = Opcodes.V21;
+		target.access = Opcodes.ACC_PUBLIC;
+		target.name = LOADER;
+		target.superName = "java/lang/Object";
+		MethodNode run = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "run", "(Ljava/lang/String;)V", null, null);
+		if (opcode != Opcodes.INVOKESTATIC) run.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		run.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		run.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		run.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		run.instructions.add(new MethodInsnNode(opcode, HELPER, "load", HELPER_WIDE, false));
+		run.instructions.add(new InsnNode(Opcodes.RETURN));
+		run.maxLocals = 1;
+		run.maxStack = 4;
+		target.methods = new ArrayList<>(List.of(run));
+		return target;
+	}
+
+	private static ClassNode shortFormRedirectMixin(boolean callsShortForm) {
+		ClassNode mixin = new ClassNode();
+		mixin.version = Opcodes.V21;
+		mixin.name = "com/example/ShortFormRedirectMixin";
+		mixin.superName = "java/lang/Object";
+		AnnotationNode type = new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		type.values = new ArrayList<>(List.of("value", new ArrayList<>(List.of(Type.getObjectType(LOADER)))));
+		mixin.invisibleAnnotations = new ArrayList<>(List.of(type));
+		AnnotationNode at = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+		at.values = new ArrayList<>(List.of("value", "INVOKE", "target", "L" + HELPER + ";load" + HELPER_SHORT));
+		AnnotationNode redirect = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Redirect;");
+		redirect.values = new ArrayList<>(List.of("method", new ArrayList<>(List.of("run(Ljava/lang/String;)V")), "at", at));
+		MethodNode handler = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "onLoad",
+				"(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/lang/String;)V", null, null);
+		handler.visibleAnnotations = new ArrayList<>(List.of(redirect));
+		if (callsShortForm) {
+			org.objectweb.asm.tree.LabelNode start = new org.objectweb.asm.tree.LabelNode();
+			org.objectweb.asm.tree.LabelNode elseBranch = new org.objectweb.asm.tree.LabelNode();
+			org.objectweb.asm.tree.LabelNode end = new org.objectweb.asm.tree.LabelNode();
+			handler.instructions.add(start);
+			// Store a body local in slot 3 (must be shifted to slot 4 when appended param takes slot 3).
+			handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 2));
+			handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ASTORE, 3));
+			handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 3));
+			handler.instructions.add(new org.objectweb.asm.tree.JumpInsnNode(Opcodes.IFNULL, elseBranch));
+			handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 0));
+			handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 1));
+			handler.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, "load", HELPER_SHORT, false));
+			handler.instructions.add(new org.objectweb.asm.tree.JumpInsnNode(Opcodes.GOTO, end));
+			handler.instructions.add(elseBranch);
+			handler.instructions.add(new org.objectweb.asm.tree.FrameNode(Opcodes.F_APPEND, 1, new Object[] {"java/lang/String"}, 0, null));
+			handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 0));
+			handler.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 1));
+			handler.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, "load", HELPER_SHORT, false));
+			handler.instructions.add(end);
+			handler.instructions.add(new org.objectweb.asm.tree.FrameNode(Opcodes.F_SAME, 0, null, 0, null));
+			handler.instructions.add(new InsnNode(Opcodes.RETURN));
+			handler.localVariables = new ArrayList<>(List.of(
+					new org.objectweb.asm.tree.LocalVariableNode("tag", "Ljava/lang/String;", null, start, end, 3)));
+			handler.maxLocals = 4;
+			handler.maxStack = 2;
+		} else {
+			handler.instructions.add(new InsnNode(Opcodes.RETURN));
+			handler.maxLocals = 3;
+			handler.maxStack = 0;
+		}
+		mixin.methods = new ArrayList<>(List.of(handler));
+		return mixin;
+	}
+
 	private static ClassNode stagedOutlineMixin(String injectorDesc, String handlerDesc, String atTarget) {
 		ClassNode mixin = outlineMixin(injectorDesc, handlerDesc, "NEW", atTarget);
 		AnnotationNode type = mixin.invisibleAnnotations.getFirst();

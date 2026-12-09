@@ -51,6 +51,8 @@ class MixinStubRebindTest {
 		System.clearProperty(MixinStubRebind.ALLOW_PROPERTY);
 		System.clearProperty(MixinStubRebind.UNREAD_ARGS_PROPERTY);
 		System.clearProperty(MixinStubRebind.WRAP_METHOD_PROPERTY);
+		System.clearProperty(MixinStubRebind.WIDENED_PROPERTY);
+		System.clearProperty(MixinAtWidenedCall.SHORT_FORM_REDIRECT_PROPERTY);
 		MixinStubRebind.forget();
 	}
 
@@ -1250,6 +1252,207 @@ class MixinStubRebindTest {
 	private static boolean calls(MethodNode method, String owner, String name) {
 		return Arrays.stream(method.instructions.toArray()).anyMatch(i -> i instanceof MethodInsnNode call
 				&& call.owner.equals(owner) && call.name.equals(name));
+	}
+
+	private static final String CLIENT_LANGUAGE = "net/minecraft/client/resources/language/ClientLanguage";
+	private static final String APPEND_STUB = "(Ljava/lang/String;Ljava/util/List;Ljava/util/Map;)V";
+	private static final String APPEND_BODY = "(Ljava/lang/String;Ljava/util/List;Ljava/util/Map;Ljava/util/Map;)V";
+	private static final String LOAD_SHORT = "(Ljava/io/InputStream;Ljava/util/function/BiConsumer;)V";
+	private static final String LOAD_WIDE = "(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/util/function/BiConsumer;)V";
+
+	/**
+	 * A Fabric {@code @Redirect} on a carrier stub ({@code ClientLanguage.appendFrom(3) -> appendFrom(4)}) whose
+	 * {@code @At(INVOKE)} targets a widened static call ({@code Language.loadFromJson(2) -> loadFromJson(3)}) where the
+	 * short form is itself a constant-appending stub and the handler calls the short form directly: the redirect moves
+	 * onto {@code appendFrom(4)}, widens onto {@code loadFromJson(3)}, keeps its trailing {@code String} capture, and
+	 * rewrites the aside handler to forward the appended consumer into both short-form calls.
+	 */
+	@Test void aRedirectOfAWidenedStaticCallInsideAStubsDelegateMovesAndForwardsAppendedArguments() throws Exception {
+		ClassNode clientLanguage = syntheticClientLanguage();
+		ClassNode language = syntheticLanguage();
+		java.util.function.Function<String, ClassNode> targets = name -> name.equals(CLIENT_LANGUAGE) ? clientLanguage
+				: name.equals(LANGUAGE) ? language : null;
+		byte[] clBytes = classBytes(clientLanguage), langBytes = classBytes(language);
+		java.util.function.Function<String, byte[]> resolver = name -> name.equals(CLIENT_LANGUAGE + ".class") ? clBytes
+				: name.equals(LANGUAGE + ".class") ? langBytes : null;
+
+		ClassNode mixin = syntheticWidenedRedirectMixin();
+		MixinStubRebind.noteEcosystem(mixin.name, Ecosystem.FABRIC);
+		MethodNode handler = mixin.methods.getFirst();
+		MethodNode destination = MixinStubRebind.destination(mixin, handler, clientLanguage, targets);
+		assertNotNull(destination, "stub-bound @Redirect on a widened constant-appending static call moves to the delegate");
+		assertEquals("appendFrom" + APPEND_BODY, destination.name + destination.desc);
+
+		// MixinFit agrees before adapt runs.
+		MixinFit.Result verdict = MixinFit.evaluate(classBytes(mixin), resolver);
+		assertEquals(MixinFit.Verdict.FIT, verdict.verdict(), verdict.toString());
+
+		assertEquals(1, MixinStubRebind.adapt(mixin, targets));
+		MethodNode outer = mixin.methods.stream().filter(m -> m.name.equals("onAppendFrom")).findFirst().orElseThrow();
+		assertEquals(List.of("appendFrom" + APPEND_BODY), selectors(mixin, "onAppendFrom"));
+		assertEquals("L" + LANGUAGE + ";loadFromJson" + LOAD_WIDE,
+				MixinFit.value(MixinFit.atNodes(MixinFit.injectorOf(outer)).getFirst(), "target"));
+		assertEquals("(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/util/function/BiConsumer;Ljava/lang/String;)V",
+				outer.desc, "outer takes the widened call's arguments followed by the captured language code");
+		String asideName = MixinHandlerShim.asideName(mixin.name, "onAppendFrom", MixinAtWidenedCall.REDIRECT_SUFFIX);
+		MethodNode aside = mixin.methods.stream().filter(m -> m.name.equals(asideName)).findFirst().orElseThrow();
+		assertEquals("(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/lang/String;Ljava/util/function/BiConsumer;)V",
+				aside.desc, "aside receives the appended consumer at its end");
+		assertNull(MixinFit.injectorOf(aside));
+		long wideCalls = Arrays.stream(aside.instructions.toArray())
+				.filter(i -> i instanceof MethodInsnNode m && m.owner.equals(LANGUAGE) && m.name.equals("loadFromJson") && m.desc.equals(LOAD_WIDE))
+				.count();
+		assertEquals(2, wideCalls, "both internal short-form calls are widened");
+		new Analyzer<>(new BasicVerifier()).analyze(mixin.name, outer);
+		new Analyzer<>(new BasicVerifier()).analyze(mixin.name, aside);
+		assertEquals(0, MixinStubRebind.adapt(mixin, targets), "a second pass is a no-op");
+
+		// Off switch leaves the redirect on the stub and MixinFit PARTIAL.
+		System.setProperty(MixinStubRebind.WIDENED_PROPERTY, "off");
+		try {
+			ClassNode off = syntheticWidenedRedirectMixin();
+			MixinStubRebind.noteEcosystem(off.name, Ecosystem.FABRIC);
+			assertNull(MixinStubRebind.destination(off, off.methods.getFirst(), clientLanguage, targets));
+			assertEquals(MixinFit.Verdict.PARTIAL, MixinFit.evaluate(classBytes(off), resolver).verdict());
+			assertEquals(0, MixinStubRebind.adapt(off, targets));
+		} finally {
+			System.clearProperty(MixinStubRebind.WIDENED_PROPERTY);
+		}
+
+		// NeoForge mod on neo=stub stays on the stub.
+		MixinStubRebind.forget();
+		ClassNode neo = syntheticWidenedRedirectMixin();
+		MixinStubRebind.noteEcosystem(neo.name, Ecosystem.NEOFORGE);
+		assertEquals(0, MixinStubRebind.adapt(neo, targets));
+
+		// A trailing capture that does NOT match the stub's leading parameter keeps the redirect on the stub and reports it.
+		MixinStubRebind.forget();
+		ClassNode wrongCapture = syntheticWidenedRedirectMixin();
+		wrongCapture.methods.getFirst().desc = "(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/util/List;)V";
+		MixinStubRebind.noteEcosystem(wrongCapture.name, Ecosystem.FABRIC, "wrong.mixins.json");
+		assertEquals(0, MixinStubRebind.adapt(wrongCapture, targets));
+		assertTrue(CompatibilityFindings.all().stream()
+				.anyMatch(f -> f.id().startsWith("mixin-stub-bound:wrong.mixins.json:")),
+				"a stub-bound widened redirect whose trailing capture does not survive reports staysOnStub");
+	}
+
+	/** An argument-blind {@code @Inject} capturing stub arguments at a widened call in the delegate moves too. */
+	@Test void anInjectAtAWidenedCallInsideAStubsDelegateMovesWithItsCaptureShim() throws Exception {
+		ClassNode clientLanguage = syntheticClientLanguage();
+		ClassNode language = syntheticLanguage();
+		java.util.function.Function<String, ClassNode> targets = name -> name.equals(CLIENT_LANGUAGE) ? clientLanguage
+				: name.equals(LANGUAGE) ? language : null;
+		AnnotationNode at = at("INVOKE", "target", "L" + LANGUAGE + ";loadFromJson" + LOAD_SHORT);
+		ClassNode mixin = synthetic("com/example/ClientLangInjectMixin", CLIENT_LANGUAGE, "onAppend",
+				"(Ljava/lang/String;Ljava/util/List;Ljava/util/Map;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+				true, injector("Lorg/spongepowered/asm/mixin/injection/Inject;", "appendFrom" + APPEND_STUB, new java.util.ArrayList<>(List.of(at))));
+		mixin.methods.getFirst().instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		MixinStubRebind.noteEcosystem(mixin.name, Ecosystem.FABRIC);
+
+		assertEquals(1, MixinStubRebind.adapt(mixin, targets));
+		MethodNode outer = mixin.methods.stream().filter(m -> m.name.equals("onAppend")).findFirst().orElseThrow();
+		assertEquals(List.of("appendFrom" + APPEND_BODY), selectors(mixin, "onAppend"));
+		assertEquals("L" + LANGUAGE + ";loadFromJson" + LOAD_WIDE,
+				MixinFit.value(MixinFit.atNodes(MixinFit.injectorOf(outer)).getFirst(), "target"));
+		assertEquals("(Ljava/lang/String;Ljava/util/List;Ljava/util/Map;Ljava/util/Map;"
+				+ "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", outer.desc);
+		new Analyzer<>(new BasicVerifier()).analyze(mixin.name, outer);
+		assertEquals(0, MixinStubRebind.adapt(mixin, targets));
+	}
+
+	private static ClassNode syntheticClientLanguage() {
+		ClassNode node = new ClassNode();
+		node.version = Opcodes.V21;
+		node.access = Opcodes.ACC_PUBLIC;
+		node.name = CLIENT_LANGUAGE;
+		node.superName = LANGUAGE;
+		// Caller so MixinFit's neverRuns knows appendFrom(4) runs and appendFrom(3) does not.
+		MethodNode loadFrom = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "loadFrom", "()V", null, null);
+		loadFrom.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+		loadFrom.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+		loadFrom.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+		loadFrom.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+		loadFrom.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, CLIENT_LANGUAGE, "appendFrom", APPEND_BODY, false));
+		loadFrom.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		loadFrom.maxStack = 4;
+		// Stub appendFrom(3) -> appendFrom(4) with new HashMap()
+		MethodNode stub = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "appendFrom", APPEND_STUB, null, null);
+		stub.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		stub.instructions.add(new VarInsnNode(Opcodes.ALOAD, 1));
+		stub.instructions.add(new VarInsnNode(Opcodes.ALOAD, 2));
+		stub.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(Opcodes.NEW, "java/util/HashMap"));
+		stub.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.DUP));
+		stub.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, "java/util/HashMap", "<init>", "()V", false));
+		stub.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, CLIENT_LANGUAGE, "appendFrom", APPEND_BODY, false));
+		stub.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		stub.maxLocals = 3;
+		stub.maxStack = 5;
+		// Body appendFrom(4) calling Language.loadFromJson(3)
+		MethodNode body = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "appendFrom", APPEND_BODY, null, null);
+		body.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+		body.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+		body.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+		body.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, LANGUAGE, "loadFromJson", LOAD_WIDE, false));
+		body.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		body.maxLocals = 4;
+		body.maxStack = 3;
+		node.methods = new java.util.ArrayList<>(List.of(loadFrom, stub, body));
+		return node;
+	}
+
+	private static ClassNode syntheticLanguage() {
+		ClassNode node = new ClassNode();
+		node.version = Opcodes.V21;
+		node.access = Opcodes.ACC_PUBLIC;
+		node.name = LANGUAGE;
+		node.superName = "java/lang/Object";
+		MethodNode stub = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "loadFromJson", LOAD_SHORT, null, null);
+		stub.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		stub.instructions.add(new VarInsnNode(Opcodes.ALOAD, 1));
+		stub.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+		stub.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, LANGUAGE, "loadFromJson", LOAD_WIDE, false));
+		stub.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		stub.maxLocals = 2;
+		stub.maxStack = 3;
+		MethodNode body = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "loadFromJson", LOAD_WIDE, null, null);
+		body.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		body.maxLocals = 3;
+		body.maxStack = 0;
+		node.methods = new java.util.ArrayList<>(List.of(stub, body));
+		return node;
+	}
+
+	private static ClassNode syntheticWidenedRedirectMixin() {
+		AnnotationNode at = at("INVOKE", "target", "L" + LANGUAGE + ";loadFromJson" + LOAD_SHORT);
+		ClassNode mixin = synthetic("com/example/ClientLangRedirectMixin", CLIENT_LANGUAGE, "onAppendFrom",
+				"(Ljava/io/InputStream;Ljava/util/function/BiConsumer;Ljava/lang/String;)V", true,
+				injector("Lorg/spongepowered/asm/mixin/injection/Redirect;", "appendFrom" + APPEND_STUB, at));
+		MethodNode handler = mixin.methods.getFirst();
+		org.objectweb.asm.tree.LabelNode elseBranch = new org.objectweb.asm.tree.LabelNode();
+		org.objectweb.asm.tree.LabelNode end = new org.objectweb.asm.tree.LabelNode();
+		handler.instructions.add(new VarInsnNode(Opcodes.ALOAD, 2));
+		handler.instructions.add(new org.objectweb.asm.tree.JumpInsnNode(Opcodes.IFNULL, elseBranch));
+		handler.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		handler.instructions.add(new VarInsnNode(Opcodes.ALOAD, 1));
+		handler.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, LANGUAGE, "loadFromJson", LOAD_SHORT, false));
+		handler.instructions.add(new org.objectweb.asm.tree.JumpInsnNode(Opcodes.GOTO, end));
+		handler.instructions.add(elseBranch);
+		handler.instructions.add(new org.objectweb.asm.tree.FrameNode(Opcodes.F_SAME, 0, null, 0, null));
+		handler.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		handler.instructions.add(new VarInsnNode(Opcodes.ALOAD, 1));
+		handler.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, LANGUAGE, "loadFromJson", LOAD_SHORT, false));
+		handler.instructions.add(end);
+		handler.instructions.add(new org.objectweb.asm.tree.FrameNode(Opcodes.F_SAME, 0, null, 0, null));
+		handler.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		handler.maxLocals = 3;
+		handler.maxStack = 2;
+		return mixin;
+	}
+
+	private static byte[] classBytes(ClassNode node) {
+		org.objectweb.asm.ClassWriter writer = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+		node.accept(writer);
+		return writer.toByteArray();
 	}
 
 	private static ClassNode conduit(String desc, String local, int ordinal) {
