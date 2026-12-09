@@ -93,8 +93,11 @@ import net.forbric.kernel.util.ForbricLog;
  *       call: torrential's {@code @ModifyReturnValue} on {@code FuelValues.vanillaBurnTimes(Provider, FeatureFlagSet,
  *       int)} captures all three, the stub feeds the first two into a {@code Builder}, and moving it to
  *       {@code (Builder, int)} made MixinExtras reject the handler and the whole required mixin with it. It now
- *       stays on the stub, where it binds, and is reported SUSPECTED: it then runs only where something calls the
- *       stub. NeoForge's dedicated server builds its fuel without calling it; the kernel's fuel bridge
+ *       stays where it binds. By default that is no stub any more: NativeConstructorFacadeRestorer gives the method
+ *       its native body back, so nothing moves and the handler attaches where the mod's own platform runs it (the
+ *       final-application ledger reads that shape, not this table). With
+ *       {@code -Dforbric.nativeConstructorFacades=off} it stays on the base's stub and is reported SUSPECTED: it then
+ *       runs only where something calls the stub. NeoForge's dedicated server builds its fuel without calling it; the kernel's fuel bridge
  *       ({@code KernelFabricFuel.throughVanillaReturnHooks}) now calls it there, so this one runs on both sides unless
  *       {@code -Dforbric.fabricFuel.returnHooks=off} ({@code -Dforbric.mixinStubRebind.stubFinding=off} drops the
  *       finding); puzzleslib's {@code getDestroySpeed(float, BlockState)} still moves,

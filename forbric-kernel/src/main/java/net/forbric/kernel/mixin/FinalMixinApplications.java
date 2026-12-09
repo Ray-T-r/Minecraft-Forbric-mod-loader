@@ -52,7 +52,7 @@ public final class FinalMixinApplications {
  private static final Set<String> DISCHARGED = ConcurrentHashMap.newKeySet();
  static final String DISCHARGE = "all modelled injectors are attached, originally optional or verified as replaced across all observed targets";
  private FinalMixinApplications() { }
- public static void reset() { CONFIGS.clear(); PLANS.clear(); TARGETS.clear(); OUTCOMES.clear(); DISCHARGED.clear(); MixinNativeEquivalence.reset();MixinDelegationEquivalence.reset(); }
+ public static void reset() { CONFIGS.clear(); PLANS.clear(); TARGETS.clear(); OUTCOMES.clear(); DISCHARGED.clear(); MixinNativeEquivalence.reset();MixinDelegationEquivalence.reset();MixinWidenedRedirectEquivalence.reset(); }
 
  /** Whether the final classes already discharged a whole-mixin preflight suspicion about {@code mixin}. */
  static boolean discharged(String mixin) { return DISCHARGED.contains(mixin); }
@@ -83,6 +83,7 @@ public final class FinalMixinApplications {
  static void remember(ClassNode mixin) {
   MixinNativeEquivalence.remember(mixin);
   MixinDelegationEquivalence.remember(mixin);
+  MixinWidenedRedirectEquivalence.remember(mixin);
   String binary=mixin.name.replace('/','.');Set<Config> configs=CONFIGS.get(binary);
   if(configs==null || configs.size()!=1)return; // Dynamic/ambiguous ownership is not a proved contract.
   Config config=configs.iterator().next();List<String> targets=MixinFit.mixinTargets(mixin).stream().map(n->n.replace('/','.')).toList();
@@ -157,10 +158,10 @@ public final class FinalMixinApplications {
       ?MixinEquivalentImplementations.proof(mixin,injector.name(),injector.desc(),injector.bodyHash(),target):null;
     if(replacement!=null)state=Outcome.EQUIVALENT;
     // Attached, but only inside a forwarding stub the base kept for vanilla's signature, where the mod's own platform
-    // ran code: it runs only when something still calls that old signature. torrential's fuel hook stays on
-    // FuelValues.vanillaBurnTimes' stub (its captures need the stub's arguments), which the server never calls
-    // until the kernel's fuel bridge began handing its table through it (KernelFabricFuel.throughVanillaReturnHooks).
-    // Still a reference, so not a loss; not a discharge either.
+    // ran code: it runs only when something still calls that old signature. Still a reference, so not a loss; not a
+    // discharge either. A table row alone does not make the host a stub: where the class the pipeline handed Mixin no
+    // longer only forwards there (FuelValues.vanillaBurnTimes, which NativeConstructorFacadeRestorer gives back its
+    // native body), the handler sits where the mod's own platform runs it, and is attached like any other.
     String stub=references>0?stubOnlyHost(target,candidates.getFirst(),plan.config().name()):null;
     observed.put(binary+"#"+injector.symbol(),stub!=null?Outcome.UNKNOWN:state);
     String id=id(plan,injector,binary),mod=owner(plan.config().name());
@@ -287,14 +288,21 @@ public final class FinalMixinApplications {
  /** {@code -Dforbric.mixinStubHostReport=off}: a handler attached only inside a carrier stub reads ATTACHED, as before. */
  static final String STUB_HOST_PROPERTY="forbric.mixinStubHostReport";
  /** The stub every reference to {@code handler} sits in, when each is a carrier stub over code the mod's own platform ran
-  * (MixinStubRebind's table and the config owner's family); null when any reference is elsewhere or nothing says. */
+  * (MixinStubRebind's table and the config owner's family) that the class the pipeline handed Mixin still only forwards in;
+  * null when any reference is elsewhere or nothing says. */
  private static String stubOnlyHost(ClassNode target,MethodNode handler,String config) {
   if("off".equalsIgnoreCase(System.getProperty(STUB_HOST_PROPERTY,"on")))return null;
   if(!MixinStubRebind.ownsCarrierStub(target.name))return null; // no row here: no method of it could be the host
   net.forbric.api.Ecosystem ecosystem=MixinConfigOwners.ecosystemOf(config);if(ecosystem==null)return null;
+  ClassNode current=null;boolean read=false;
   String host=null;
   for(MethodNode method:attachmentHosts(target,handler).keySet()) {
    if(!MixinStubRebind.isStubOverBody(target,method,ecosystem))return null;
+   // The table names the base's method; the pipeline may have changed it since. The final method carries Mixin's own
+   // code, so the shape is read in the pre-Mixin class; where that is not to be had, the table decides as before.
+   if(!read){current=NativeGameReferences.current(target.name);read=true;}
+   MethodNode before=current==null?null:NativeCallChanges.method(current,method.name+method.desc);
+   if(before!=null&&MixinStubRebind.delegation(current,before)==null)return null;
    host=method.name+method.desc;
   }
   return host;

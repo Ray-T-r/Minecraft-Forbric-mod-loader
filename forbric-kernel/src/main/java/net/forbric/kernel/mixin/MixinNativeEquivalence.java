@@ -188,7 +188,8 @@ final class MixinNativeEquivalence {
         return ordered.size() == 1 ? nativeBody.locals().get(ordered.getFirst()) : null;
     }
 
-    private static boolean knownDead(ClassNode target, MethodNode method) {
+    /** Whether {@code method} of {@code target} is one an established census says nothing in the game calls, for any family. */
+    static boolean knownDead(ClassNode target, MethodNode method) {
         if (!MergedBaseUncalledMethods.lists(target.name) && !CarrierRenames.listsUncalled(target.name)) return false;
         // Ownership is not needed to accept a proof: any established dead route is reason to refuse it.
         for (var ecosystem : net.forbric.api.Ecosystem.values()) {
