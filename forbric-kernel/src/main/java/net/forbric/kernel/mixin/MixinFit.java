@@ -331,11 +331,13 @@ public final class MixinFit {
 		// Most checks need only annotation metadata. A same-mixin target also needs the body Mixin will add: read it when
 		// an injector can name a method this mixin merges, and, as since such targets were first judged, whenever the
 		// mixin has a @Unique one (the reread's other readers -- the mixin's own field writes -- see what they saw then).
-		// A @WrapMethod also needs its body so MixinSplitBodyEdges can tell whether it only gates its method.
+		// A @WrapMethod also needs its body so MixinSplitBodyEdges can tell whether it only gates its method, and a
+		// @Redirect may follow a constant-appending short-form stub only when its own bytecode calls that short form directly.
 		ClassNode metadata = mixin;
-		if (mixin.methods.stream().anyMatch(m -> (selfAddedCandidate(m) && (unique(m) || selectable(metadata, m.name))) || wrapsMethod(m))) {
+		if (mixin.methods.stream().anyMatch(m -> (selfAddedCandidate(m) && (unique(m) || selectable(metadata, m.name)))
+				|| wrapsMethod(m) || needsHandlerCode(m))) {
 			mixin = new ClassNode();
-			new ClassReader(mixinBytes).accept(mixin, ClassReader.SKIP_FRAMES);
+			new ClassReader(mixinBytes).accept(mixin, 0);
 		}
 		List<String> targets = mixinTargets(mixin);
 		if (targets.isEmpty()) return new Result(Verdict.FIT, List.of(), 0, 0, List.of());
@@ -693,6 +695,11 @@ public final class MixinFit {
 		return injector != null && "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;".equals(injector.desc);
 	}
 
+	private static boolean needsHandlerCode(MethodNode method) {
+		AnnotationNode injector = injectorOf(method);
+		return injector != null && REDIRECT_DESC.equals(injector.desc);
+	}
+
 	/**
 	 * A method {@code mixin} merges that an injector may bind once it is merged: Mixin's merge rule, less {@code @Final}
 	 * and less a native method, which has no body to inject into.
@@ -859,16 +866,21 @@ public final class MixinFit {
 		// The move MixinStubRebind will make for an injector bound to a carrier stub its own platform ran as a body
 		// (any Fabric mod's; a Forge-family mod's where the other carrier added the stub), judged here too so the
 		// verdict and the rebind cannot disagree: its anchors are asked of the body it lands on.
+		MethodNode stubMoved = null;
 		if (selectors.size() == 1 && hits.size() == 1 && MixinStubRebind.isCarrierStub(target, hits.get(0))) {
 			// The rebind reads the selector off the annotation, and it runs after the pin: asked about the bare name it
 			// would see the body Mixin binds first and move nothing (AxeItem.evaluateNewBlockState, body before stub).
 			// This is MixinFit's own parse of the mixin, never the node Mixin applies.
 			if (pinnedAs != null) setSelectors(injector, List.of(pinnedAs));
-			MethodNode moved = MixinStubRebind.destination(mixin, m, target);
+			Function<String, ClassNode> code = name -> withCode(resolver, name);
+			MethodNode moved = MixinStubRebind.destination(mixin, m, target, code);
 			// A @Local by name is checked against the body's local variable table, which this read skipped.
 			ClassNode locals = moved == null ? withLocals.get() : null;
-			if (locals != null) moved = MixinStubRebind.destination(mixin, m, locals);
-			if (moved != null) hits = new ArrayList<>(List.of(moved));
+			if (locals != null) moved = MixinStubRebind.destination(mixin, m, locals, code);
+			if (moved != null) {
+				stubMoved = moved;
+				hits = new ArrayList<>(List.of(moved));
+			}
 		}
 		// The move MixinSplitBodyEdges will make for a start or end of a method a carrier split into pieces the game
 		// runs one by one (Balm's health events on Hud.extractPlayerHealth), judged here too so the verdict and the move
@@ -897,7 +909,7 @@ public final class MixinFit {
 			String atTarget = asString(value(at, "target"));
 			if (atTarget == null || atValue == null) continue;
 			if ("NEW".equals(atValue)) {
-				out.add(newAnchor(injector, m, atTarget, hits, target.methods, declarations(resolver)));
+				out.add(newAnchor(injector, m, atTarget, hits, target.methods, declarations(resolver), stubMoved));
 				continue;
 			}
 			if (!RESOLVABLE_AT.contains(atValue)) continue;
@@ -929,7 +941,11 @@ public final class MixinFit {
 					ClassNode completeTarget = withLocals.get();
 					if (completeTarget != null) wideningTarget = completeTarget;
 				}
-				anywhere = MixinAtWidenedCall.wouldMove(m, injector, wideningTarget.methods, atValue, atTarget, declarations(resolver)) != null
+				Function<String, ClassNode> owners = REDIRECT_DESC.equals(injector.desc)
+						? name -> withCode(resolver, name) : declarations(resolver);
+				anywhere = (stubMoved != null
+								? MixinAtWidenedCall.decideOnBody(m, injector, stubMoved, atValue, atTarget, owners) != null
+								: MixinAtWidenedCall.wouldMove(m, injector, wideningTarget.methods, atValue, atTarget, owners) != null)
 						|| MixinWrapOperationShim.wouldWrap(mixin, m, target) != null
 						// …and MixinSubtypeOwnerRetarget's: the same call through another owner (Decoder.parse made as
 						// Codec.parse, Monster.lookAt made as Mob.lookAt through the field the base widened).
@@ -2016,7 +2032,7 @@ public final class MixinFit {
 	 * construction of the type inside the hit methods; other injector kinds only need the construction to exist.
 	 */
 	private static Anchor newAnchor(AnnotationNode injector, MethodNode handler, String atTarget, List<MethodNode> hits,
-			List<MethodNode> declared, Function<String, ClassNode> owners) {
+			List<MethodNode> declared, Function<String, ClassNode> owners, MethodNode stubMoved) {
 		String type;
 		Type[] wanted = null;
 		if (atTarget.startsWith("(")) {
@@ -2062,7 +2078,9 @@ public final class MixinFit {
 			if (MixinAtWidenedCall.argumentBlind(injector.desc)) {
 				for (MethodNode hit : hits) if (MixinAtWidenedCall.widenedNewIn(hit, atTarget) != null) { resolved = true; break; }
 			}
-		} else if (!resolved && wanted != null && MixinAtWidenedCall.wouldMove(handler, injector, declared, "NEW", atTarget, owners) != null) {
+		} else if (!resolved && wanted != null && (stubMoved != null
+				? MixinAtWidenedCall.decideOnBody(handler, injector, stubMoved, "NEW", atTarget, owners) != null
+				: MixinAtWidenedCall.wouldMove(handler, injector, declared, "NEW", atTarget, owners) != null)) {
 			resolved = true;
 		}
 		if (resolved) return new Anchor("@At(NEW)", simple + where, true);

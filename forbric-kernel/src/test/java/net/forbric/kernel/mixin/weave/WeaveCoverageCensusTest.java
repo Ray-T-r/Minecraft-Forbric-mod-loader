@@ -57,9 +57,10 @@ class WeaveCoverageCensusTest {
 			Map.entry("KernelGuestMixinAdapter", Switch.own("forbric.guestMixinAdapter", "forbric.lateMixinJudgment")), // + PluginAddedMixinRetargetWeaveTest
 			Map.entry("FinalMixinApplications", Switch.own()), // WeaveHarnessSelfTest, MixinOutcomeWeaveTest
 			// MixinOutcomeWeaveTest; the redirect of a widened static call in MixinAtWidenedRedirectWeaveTest; the wrap of a
-			// widened construction in WidenedConstructionWrapWeaveTest.
-			Map.entry("MixinAtWidenedCall", Switch.own("forbric.mixinAtWiden", "forbric.mixinAtWidenRedirect", "forbric.mixinAtWidenWrap")),
-			Map.entry("MixinStubRebind", Switch.own("forbric.mixinStubRebind")),
+			// widened construction in WidenedConstructionWrapWeaveTest; the short-form redirect + stub rebind in MixinStubWidenedRedirectWeaveTest.
+			Map.entry("MixinAtWidenedCall", Switch.own("forbric.mixinAtWiden", "forbric.mixinAtWidenRedirect",
+					"forbric.mixinAtWidenRedirect.shortForm", "forbric.mixinAtWidenWrap")),
+			Map.entry("MixinStubRebind", Switch.own("forbric.mixinStubRebind", "forbric.mixinStubRebind.widened")),
 			// The whole retarget, and R3's census of carrier renames: MixinRetargetWeaveTest; its left exit:
 			// MixinRetargetSleepPieceWeaveTest; its move into a renamed body nothing calls: MixinRetargetUncalledBodyWeaveTest;
 			// R7 (a vanilla method the carrier replaced): MixinRetargetReplacedCallWeaveTest.

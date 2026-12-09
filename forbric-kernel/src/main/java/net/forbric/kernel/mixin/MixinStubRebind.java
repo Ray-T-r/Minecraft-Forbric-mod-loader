@@ -175,6 +175,11 @@ public final class MixinStubRebind {
 	public static final String UNREAD_ARGS_PROPERTY = "forbric.mixinStubRebind.unreadArgs";
 	/** {@code -Dforbric.mixinStubRebind.wrapMethod=off}: no {@code @WrapMethod} moves off a stub, as before. */
 	public static final String WRAP_METHOD_PROPERTY = "forbric.mixinStubRebind.wrapMethod";
+	/**
+	 * {@code -Dforbric.mixinStubRebind.widened=off}: an injector on a stub whose {@code @At} call was widened in the
+	 * delegate stays on the stub, as before.
+	 */
+	public static final String WIDENED_PROPERTY = "forbric.mixinStubRebind.widened";
 
 	private static boolean cancellableEnabled() {
 		return !"off".equalsIgnoreCase(System.getProperty(CANCELLABLE_PROPERTY, "on"));
@@ -190,6 +195,10 @@ public final class MixinStubRebind {
 
 	private static boolean wrapMethodEnabled() {
 		return !"off".equalsIgnoreCase(System.getProperty(WRAP_METHOD_PROPERTY, "on"));
+	}
+
+	static boolean widenedEnabled() {
+		return !"off".equalsIgnoreCase(System.getProperty(WIDENED_PROPERTY, "on"));
 	}
 
 	private static final String INJECT = "Lorg/spongepowered/asm/mixin/injection/Inject;";
@@ -361,7 +370,7 @@ public final class MixinStubRebind {
 		ClassNode target = targets.apply(targetNames.getFirst());
 		if (target == null || target.methods == null) return 0;
 		int moved = 0;
-		for (Map.Entry<MethodNode, Plan> planned : plans(mixin, target, ecosystem,
+		for (Map.Entry<MethodNode, Plan> planned : plans(mixin, target, targets, ecosystem,
 				(handler, stub, delegate) -> staysOnStub(mixin, handler, target, stub, delegate)).entrySet()) {
 			if (planned.getValue() == null) continue;
 			MethodNode handler = planned.getKey();
@@ -381,11 +390,20 @@ public final class MixinStubRebind {
 	 * this so its verdict and the rebind cannot disagree.
 	 */
 	public static MethodNode destination(ClassNode mixin, MethodNode handler, ClassNode target) {
+		return destination(mixin, handler, target, target == null ? null : name -> name.equals(target.name) ? target : null);
+	}
+
+	/**
+	 * As {@link #destination(ClassNode, MethodNode, ClassNode)}, with {@code targets} resolving owners of widened calls
+	 * inside the delegate (with code), as {@link #adapt} passes it.
+	 */
+	public static MethodNode destination(ClassNode mixin, MethodNode handler, ClassNode target,
+			Function<String, ClassNode> targets) {
 		if (!enabled() || mixin == null || mixin.methods == null || handler == null || target == null || target.methods == null) return null;
 		Ecosystem ecosystem = ECOSYSTEMS.get(mixin.name);
 		if (ecosystem == null) return null;
 		if (MixinOverloadPin.targetsOf(mixin).size() != 1) return null;   // adapt moves nothing in a mixin of several targets
-		Plan plan = plans(mixin, target, ecosystem, null).get(handler);
+		Plan plan = plans(mixin, target, targets, ecosystem, null).get(handler);
 		return plan == null ? null : plan.delegation().delegate();
 	}
 
@@ -398,14 +416,14 @@ public final class MixinStubRebind {
 	 * @param capturesLost told {@code (handler, stub, delegate)} for a handler that would have moved but for its trailing
 	 *                     captures of the stub's arguments; {@code null} when the caller only wants the answer
 	 */
-	private static Map<MethodNode, Plan> plans(ClassNode mixin, ClassNode target, Ecosystem ecosystem,
-			CapturesLost capturesLost) {
+	private static Map<MethodNode, Plan> plans(ClassNode mixin, ClassNode target, Function<String, ClassNode> targets,
+			Ecosystem ecosystem, CapturesLost capturesLost) {
 		Map<MethodNode, Plan> plans = new java.util.LinkedHashMap<>();
 		// The level Mixin weaves this mixin at, which decides where it looks for a @ModifyVariable's points.
 		int level = KernelMixinBootstrap.wovenLevel(configOf(mixin.name));
 		for (MethodNode handler : new ArrayList<>(mixin.methods)) {
 			if (handler.name.contains(MixinHandlerShim.INNER_SUFFIX)) continue;
-			plans.put(handler, plan(handler, target, ecosystem, level, capturesLost == null ? null
+			plans.put(handler, plan(handler, target, targets, ecosystem, level, capturesLost == null ? null
 					: (stub, delegate) -> capturesLost.accept(handler, stub, delegate)));
 		}
 		for (boolean dropped = true; dropped; ) {   // dropping one sharer can leave another group incomplete
@@ -515,10 +533,11 @@ public final class MixinStubRebind {
 	 * @param wrapsMethod a {@code @WrapMethod}, moved through {@link #wrapShim}
 	 * @param guard      for a {@code @WrapMethod} that never calls its original, each body argument the stub fills with a
 	 *                   constant (by its position) and that constant: the handler runs only for calls that pass it
+	 * @param widened    each {@code @At} node whose target was widened inside the delegate, mapped to its widened target
 	 */
 	private record Plan(AnnotationNode injector, MethodNode stub, Delegation delegation, boolean captures, List<String> shares,
 			Map<Integer, Integer> pins, int variableIndex, int level, List<Integer> unread, boolean wrapsMethod,
-			Map<Integer, AbstractInsnNode> guard) {
+			Map<Integer, AbstractInsnNode> guard, Map<AnnotationNode, String> widened) {
 	}
 
 	/** {@link #ordinalLocalPinned}'s answer for a {@code @ModifyVariable} that moves keeping its ordinal, unpinned. */
@@ -539,15 +558,6 @@ public final class MixinStubRebind {
 		Type[] stubParams = Type.getArgumentTypes(stub.desc);
 		boolean captures = plan.captures();
 		String selector = delegate.name + delegate.desc;
-		MethodNode carrier = handler;
-		if (plan.wrapsMethod()) {
-			carrier = wrapShim(mixin, handler, injector, delegate, delegation.positions(), stubParams.length, plan.guard());
-		} else if (captures) {
-			carrier = shim(mixin, handler, injector, delegate, delegation.positions(), stubParams.length);
-		}
-		for (int i = 0; i + 1 < injector.values.size(); i += 2) {
-			if ("method".equals(injector.values.get(i))) injector.values.set(i + 1, new ArrayList<>(List.of(selector)));
-		}
 		for (Map.Entry<Integer, Integer> pin : plan.pins().entrySet()) {
 			AnnotationNode local = local(handler, pin.getKey());
 			if (local == null) continue;
@@ -558,6 +568,34 @@ public final class MixinStubRebind {
 					+ "argument the carrier added", mixin.name.replace('/', '.'), handler.name,
 					Type.getArgumentTypes(handler.desc)[pin.getKey()].getClassName(), target.name.replace('/', '.'), delegate.name,
 					delegate.desc, pin.getValue());
+		}
+		List<String[]> widenedMoves = new ArrayList<>();
+		for (Map.Entry<AnnotationNode, String> widened : plan.widened().entrySet()) {
+			AnnotationNode at = widened.getKey();
+			String moved = widened.getValue();
+			if (at.values == null) continue;
+			for (int i = 0; i + 1 < at.values.size(); i += 2) {
+				if ("target".equals(at.values.get(i)) && at.values.get(i + 1) instanceof String named) {
+					at.values.set(i + 1, moved);
+					widenedMoves.add(new String[] {named, moved});
+					break;
+				}
+			}
+		}
+		MethodNode carrier = handler;
+		if (plan.wrapsMethod()) {
+			carrier = wrapShim(mixin, handler, injector, delegate, delegation.positions(), stubParams.length, plan.guard());
+		} else if (captures) {
+			carrier = shim(mixin, handler, injector, delegate, delegation.positions(), stubParams.length);
+		} else if (REDIRECT.equals(injector.desc) && widenedMoves.size() == 1) {
+			carrier = MixinAtWidenedCall.redirectWrapper(mixin, handler, injector, widenedMoves.getFirst()[0],
+					widenedMoves.getFirst()[1]);
+		} else if (WRAP_OPERATION.equals(injector.desc) && widenedMoves.size() == 1) {
+			carrier = MixinWrapOperationShim.wrapWidenedConstruction(mixin, handler, injector, widenedMoves.getFirst()[0],
+					widenedMoves.getFirst()[1]);
+		}
+		for (int i = 0; i + 1 < injector.values.size(); i += 2) {
+			if ("method".equals(injector.values.get(i))) injector.values.set(i + 1, new ArrayList<>(List.of(selector)));
 		}
 		if (plan.variableIndex() == ORDINAL_KEPT) {
 			ForbricLog.info("[Forbric/Mixin] %s: %s keeps its ordinal on %s.%s%s — woven at %d, below 0.10.0, where Mixin finds its "
@@ -591,6 +629,14 @@ public final class MixinStubRebind {
 						.append("), and any other call runs the body as it is");
 			}
 		}
+		for (String[] widenedMove : widenedMoves) {
+			shape.append("; @At target ").append(widenedMove[0]).append(" pointed at the widened call ").append(widenedMove[1]);
+			if (REDIRECT.equals(injector.desc)) {
+				shape.append(MixinAtWidenedCall.redirectable(widenedMove[1]) != null
+						? " through a wrapper"
+						: " with the appended parameters forwarded into the widened call");
+			}
+		}
 		ForbricLog.info("[Forbric/Mixin] %s: %s now targets %s.%s%s — Mixin bound its selector to the carrier-added stub %s, "
 				+ "which only forwards to it%s%s", mixin.name.replace('/', '.'), carrier.name, target.name.replace('/', '.'),
 				delegate.name, delegate.desc, stub.desc, shape,
@@ -603,8 +649,8 @@ public final class MixinStubRebind {
 	 * @param capturesLost told {@code (stub, delegate)} when the handler would have moved but for its trailing captures
 	 *                     of the stub's arguments; {@code null} when the caller only wants the answer
 	 */
-	private static Plan plan(MethodNode handler, ClassNode target, Ecosystem ecosystem, int level,
-			BiConsumer<MethodNode, MethodNode> capturesLost) {
+	private static Plan plan(MethodNode handler, ClassNode target, Function<String, ClassNode> targets, Ecosystem ecosystem,
+			int level, BiConsumer<MethodNode, MethodNode> capturesLost) {
 		List<AnnotationNode> annotations = new ArrayList<>();
 		if (handler.visibleAnnotations != null) annotations.addAll(handler.visibleAnnotations);
 		if (handler.invisibleAnnotations != null) annotations.addAll(handler.invisibleAnnotations);
@@ -641,6 +687,7 @@ public final class MixinStubRebind {
 		List<AnnotationNode> points = MixinFit.atNodes(injector);
 		if (points.isEmpty()) return null;
 		int variableIndex = -1;
+		Map<AnnotationNode, String> widened = new java.util.IdentityHashMap<>();
 		if (variable) {
 			if (!namedLocalMoved(injector, handler, stub, delegate) && !headArgumentMoved(injector, handler, stub, delegation)) {
 				variableIndex = ordinalLocalPinned(injector, handler, target, stub, delegation, ecosystem, level);
@@ -652,8 +699,15 @@ public final class MixinStubRebind {
 				if (EDGE_POINTS.contains(value)) continue;
 				String member = MixinFit.asString(MixinFit.value(at, "target"));
 				if (!CALL_POINTS.contains(value) || member == null) return null;
-				if (MixinFit.containsMember(stub, member) || !MixinFit.containsMember(delegate, member)) return null;
+				if (MixinFit.containsMember(stub, member) || "NEW".equals(value) && constructs(stub, member)) return null;
+				if (!MixinFit.containsMember(delegate, member)) {
+					if (!widenedEnabled()) return null;
+					String moved = MixinAtWidenedCall.decideOnBody(handler, injector, delegate, value, member, targets);
+					if (moved == null) return null;
+					widened.put(at, moved);
+				}
 			}
+			if ((REDIRECT.equals(injector.desc) || WRAP_OPERATION.equals(injector.desc)) && widened.size() > 1) return null;
 		}
 
 		Type[] params = Type.getArgumentTypes(handler.desc);
@@ -675,7 +729,7 @@ public final class MixinStubRebind {
 			for (int i = 0; i < params.length; i++) if (trailingSugar(handler, i)) { plain = i; break; }
 			// Past the injector's own contract, un-annotated parameters are captures of the target's arguments: they
 			// must still be the delegate's, in the same places, carrying what the stub was handed.
-			int own = capturesGuarded() ? intrinsicArity(injector, params, plain, delegate) : plain;
+			int own = capturesGuarded() ? intrinsicArity(injector, params, plain, delegate, widened) : plain;
 			if (own < 0 || own > plain) return null;
 			// Decided last: everything below must also hold for "only its captures kept it here" to be true.
 			lost = !capturesSurvive(injector, params, own, plain, stub, delegation);
@@ -697,7 +751,7 @@ public final class MixinStubRebind {
 				// carrier added. fabric-renderer-api's SectionCompilerMixin hands every block of a chunk section to the
 				// FRAPI renderer that way: vanilla's compile tessellates once, and so does NeoForge's overload, whose extra
 				// geometry is drawn by calls of its own the redirect does not name.
-				if (REDIRECT.equals(injector.desc) && !replacesOnlyNativeCalls(points, target, stub, delegate, ecosystem)) return null;
+				if (REDIRECT.equals(injector.desc) && !replacesOnlyNativeCalls(points, target, stub, delegate, ecosystem, widened)) return null;
 				shares.add(key);
 				continue;
 			}
@@ -717,18 +771,18 @@ public final class MixinStubRebind {
 			}
 			if (names.isEmpty() && byTypeOnly(local)) {
 				if (!typedLocalEnabled()) return null;
-				if (theOnlyLocalOfItsType(target, delegate, params[i], points)) continue;
+				if (theOnlyLocalOfItsType(target, delegate, params[i], points, widened)) continue;
 				// A value the stub hands the delegate from constants alone is never one of vanilla's locals. Decided beside
 				// those, the one slot left is pinned (architectury's explosion hook takes the entity list by type in
 				// hurtEntities, where NeoForge's body also takes the affected blocks, handed List.of() by the stub).
-				int slot = onlyLocalOfItsType(target, delegate, params[i], points, addedArgumentSlots(stub, delegation));
+				int slot = onlyLocalOfItsType(target, delegate, params[i], points, addedArgumentSlots(stub, delegation), widened);
 				if (slot < 0) return null;
 				pins.put(i, slot);
 				continue;
 			}
 			if (names.size() != 1 || MixinFit.value(local, "argsOnly") != null || !hasLocal(delegate, names.getFirst(), params[i])) return null;
 		}
-		if (!withinAllow(injector, handler, points, delegate)) return null;
+		if (!withinAllow(injector, handler, points, delegate, widened)) return null;
 		if (lost) {
 			if (capturesLost != null) capturesLost.accept(stub, delegate);
 			return null;
@@ -747,7 +801,29 @@ public final class MixinStubRebind {
 			}
 		}
 		return new Plan(injector, stub, delegation, captures, List.copyOf(shares), Map.copyOf(pins), variableIndex, level,
-				List.copyOf(unread), false, Map.of());
+				List.copyOf(unread), false, Map.of(), java.util.Collections.unmodifiableMap(widened));
+	}
+
+	/** Whether {@code method} constructs the {@code @At(NEW)} constructor descriptor {@code member}. */
+	private static boolean constructs(MethodNode method, String member) {
+		if (method == null || method.instructions == null || member == null || !member.startsWith("(")) return false;
+		Type ctor;
+		try {
+			ctor = Type.getMethodType(member);
+		} catch (RuntimeException malformed) {
+			Caught.expected(malformed);
+			return false;
+		}
+		if (ctor.getReturnType().getSort() != Type.OBJECT) return false;
+		String type = ctor.getReturnType().getInternalName();
+		String initDesc = Type.getMethodDescriptor(Type.VOID_TYPE, ctor.getArgumentTypes());
+		for (AbstractInsnNode insn : method.instructions) {
+			if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESPECIAL
+					&& call.name.equals("<init>") && call.owner.equals(type) && call.desc.equals(initDesc)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Whether {@code handler}'s code never loads, stores or increments its {@code parameter}: proved on its bytecode. */
@@ -799,7 +875,7 @@ public final class MixinStubRebind {
 			guard = comparableConstants(target, stub, delegation);
 			if (guard == null) return null;
 		}
-		return new Plan(injector, stub, delegation, false, List.copyOf(shares), Map.of(), -1, level, List.of(), true, guard);
+		return new Plan(injector, stub, delegation, false, List.copyOf(shares), Map.of(), -1, level, List.of(), true, guard, Map.of());
 	}
 
 	/**
@@ -858,6 +934,11 @@ public final class MixinStubRebind {
 	 */
 	static boolean replacesOnlyNativeCalls(List<AnnotationNode> points, ClassNode target, MethodNode stub, MethodNode delegate,
 			Ecosystem ecosystem) {
+		return replacesOnlyNativeCalls(points, target, stub, delegate, ecosystem, Map.of());
+	}
+
+	private static boolean replacesOnlyNativeCalls(List<AnnotationNode> points, ClassNode target, MethodNode stub, MethodNode delegate,
+			Ecosystem ecosystem, Map<AnnotationNode, String> widened) {
 		ClassNode reference = ecosystem == null ? null : NativeGameReferences.reference(ecosystem, target.name);
 		MethodNode was = reference == null ? null : reference.methods.stream()
 				.filter(m -> m.name.equals(stub.name) && m.desc.equals(stub.desc)).findFirst().orElse(null);
@@ -865,7 +946,8 @@ public final class MixinStubRebind {
 		for (AnnotationNode at : points) {
 			if (MixinFit.value(at, "ordinal") != null) return false;
 			String value = MixinFit.asString(MixinFit.value(at, "value")), member = MixinFit.asString(MixinFit.value(at, "target"));
-			List<AbstractInsnNode> natively = anchors(was, value, member), merged = anchors(delegate, value, member);
+			List<AbstractInsnNode> natively = anchors(was, value, member);
+			List<AbstractInsnNode> merged = anchors(delegate, value, widened.getOrDefault(at, member));
 			if (natively == null || merged == null || natively.isEmpty() || natively.size() != merged.size()) return false;
 		}
 		return true;
@@ -897,7 +979,8 @@ public final class MixinStubRebind {
 	 * above: a {@code LOAD}/{@code STORE} by every access of its named slot ({@link #localAccesses}), an
 	 * {@code INVOKE_STRING} by every call of its member, whatever constant it is passed.
 	 */
-	private static boolean withinAllow(AnnotationNode injector, MethodNode handler, List<AnnotationNode> points, MethodNode delegate) {
+	private static boolean withinAllow(AnnotationNode injector, MethodNode handler, List<AnnotationNode> points, MethodNode delegate,
+			Map<AnnotationNode, String> widened) {
 		if ("off".equalsIgnoreCase(System.getProperty(ALLOW_PROPERTY, "on"))) return true;
 		if (!(MixinFit.value(injector, "allow") instanceof Integer allow) || allow < 0) return true;
 		int matches = 0;
@@ -916,7 +999,8 @@ public final class MixinStubRebind {
 				if (found < 0) return false;
 			} else {
 				String point = "INVOKE_STRING".equals(value) ? "INVOKE" : value;
-				List<AbstractInsnNode> hits = anchors(delegate, point, MixinFit.asString(MixinFit.value(at, "target")));
+				String member = MixinFit.asString(MixinFit.value(at, "target"));
+				List<AbstractInsnNode> hits = anchors(delegate, point, widened.getOrDefault(at, member));
 				// A point this cannot count: the bound cannot be shown to hold. (No NEW gets here: plan finds none in a body.)
 				if (hits == null) return false;
 				found = hits.size();
@@ -1209,6 +1293,11 @@ public final class MixinStubRebind {
 	 * parameters begin.
 	 */
 	static int intrinsicArity(AnnotationNode injector, Type[] params, int plain, MethodNode body) {
+		return intrinsicArity(injector, params, plain, body, Map.of());
+	}
+
+	private static int intrinsicArity(AnnotationNode injector, Type[] params, int plain, MethodNode body,
+			Map<AnnotationNode, String> widened) {
 		if (injector == null) return -1;
 		if (ONE_VALUE.contains(injector.desc)) return plain >= 1 ? 1 : -1;
 		List<AnnotationNode> points = MixinFit.atNodes(injector);
@@ -1224,7 +1313,7 @@ public final class MixinStubRebind {
 			return call.length == plain && Arrays.equals(call, Arrays.copyOf(params, plain)) ? plain : -1;
 		}
 		if (!CALL_SHAPED.contains(injector.desc) || target == null || value == null) return -1;
-		int own = accessShape(value, target, at, body);
+		int own = accessShape(value, target, at, body, widened.get(at));
 		if (own < 0) return -1;
 		if (WRAP_OPERATION.equals(injector.desc)) {
 			if (own >= plain || !OPERATION.equals(params[own].getDescriptor())) return -1;
@@ -1234,7 +1323,7 @@ public final class MixinStubRebind {
 	}
 
 	/** Receiver plus arguments of the access {@code target} names in {@code body}; -1 when absent or not one shape. */
-	private static int accessShape(String value, String target, AnnotationNode at, MethodNode body) {
+	private static int accessShape(String value, String target, AnnotationNode at, MethodNode body, String widenedTarget) {
 		if (body == null || body.instructions == null) return -1;
 		if ("NEW".equals(value)) {
 			if (!target.startsWith("(")) return -1;   // a class-name NEW: which constructor is not written down
@@ -1245,8 +1334,9 @@ public final class MixinStubRebind {
 				return -1;
 			}
 		}
-		MixinFit.Member member = MixinFit.parseMember(target);
-		if (member == null) return -1;
+		MixinFit.Member member = MixinFit.parseMember(widenedTarget != null ? widenedTarget : target);
+		MixinFit.Member original = MixinFit.parseMember(target);
+		if (member == null || original == null) return -1;
 		boolean field = "FIELD".equals(value);
 		if (field && MixinFit.value(at, "args") != null) return -1;   // array element access: another handler shape
 		if (!field && !CALL_POINTS.contains(value)) return -1;
@@ -1256,7 +1346,9 @@ public final class MixinStubRebind {
 			if (!field && insn instanceof MethodInsnNode call) {
 				if (member.desc() == null || !call.name.equals(member.name()) || !call.desc.equals(member.desc())
 						|| member.owner() != null && !call.owner.equals(member.owner())) continue;
-				one = (call.getOpcode() == Opcodes.INVOKESTATIC ? 0 : 1) + Type.getArgumentTypes(call.desc).length;
+				// Before redirectWrapper runs, the handler's own call-shaped parameters match the original (short) call.
+				String argsDesc = widenedTarget != null && original.desc() != null ? original.desc() : call.desc;
+				one = (call.getOpcode() == Opcodes.INVOKESTATIC ? 0 : 1) + Type.getArgumentTypes(argsDesc).length;
 			} else if (field && insn instanceof FieldInsnNode access) {
 				if (!access.name.equals(member.name()) || member.desc() != null && !access.desc.equals(member.desc())
 						|| member.owner() != null && !access.owner.equals(member.owner())) continue;
@@ -1887,7 +1979,12 @@ public final class MixinStubRebind {
 	 * ({@link #loadedOrStoredSinceAFrame}).
 	 */
 	static boolean theOnlyLocalOfItsType(ClassNode owner, MethodNode delegate, Type type, List<AnnotationNode> points) {
-		return onlyLocalOfItsType(owner, delegate, type, points, new java.util.BitSet()) >= 0;
+		return theOnlyLocalOfItsType(owner, delegate, type, points, Map.of());
+	}
+
+	private static boolean theOnlyLocalOfItsType(ClassNode owner, MethodNode delegate, Type type, List<AnnotationNode> points,
+			Map<AnnotationNode, String> widened) {
+		return onlyLocalOfItsType(owner, delegate, type, points, new java.util.BitSet(), widened) >= 0;
 	}
 
 	/**
@@ -1917,6 +2014,11 @@ public final class MixinStubRebind {
 	 * is MixinExtras' own implicit pick; with a slot excluded it is the pick an explicit {@code index} has to make.
 	 */
 	static int onlyLocalOfItsType(ClassNode owner, MethodNode delegate, Type type, List<AnnotationNode> points, java.util.BitSet excluded) {
+		return onlyLocalOfItsType(owner, delegate, type, points, excluded, Map.of());
+	}
+
+	private static int onlyLocalOfItsType(ClassNode owner, MethodNode delegate, Type type, List<AnnotationNode> points,
+			java.util.BitSet excluded, Map<AnnotationNode, String> widened) {
 		if (delegate.localVariables == null || delegate.instructions == null) return -1;
 		if (type.getSort() != Type.OBJECT && type.getSort() != Type.ARRAY) return -1;
 		List<AbstractInsnNode> anchors = new ArrayList<>();
@@ -1926,7 +2028,7 @@ public final class MixinStubRebind {
 			if (!"INVOKE".equals(value) && !"FIELD".equals(value) || member == null) return -1;
 			// BEFORE and AFTER one call or field access leave the locals as they are; BY walks past other instructions.
 			if (MixinFit.value(at, "shift") instanceof String[] shift && !"BEFORE".equals(shift[1]) && !"AFTER".equals(shift[1])) return -1;
-			List<AbstractInsnNode> found = anchors(delegate, value, member);
+			List<AbstractInsnNode> found = anchors(delegate, value, widened.getOrDefault(at, member));
 			if (found == null || found.isEmpty()) return -1;
 			anchors.addAll(found);
 		}
