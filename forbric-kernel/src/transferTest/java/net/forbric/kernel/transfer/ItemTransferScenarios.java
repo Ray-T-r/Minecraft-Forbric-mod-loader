@@ -17,11 +17,13 @@ import net.fabricmc.fabric.api.transfer.v1.item.ItemStorage;
 import net.fabricmc.fabric.api.transfer.v1.item.ItemVariant;
 import net.fabricmc.fabric.api.transfer.v1.storage.SlottedStorage;
 import net.fabricmc.fabric.api.transfer.v1.storage.Storage;
+import net.fabricmc.fabric.api.transfer.v1.storage.base.CombinedStorage;
 import net.fabricmc.fabric.api.transfer.v1.storage.base.SingleVariantItemStorage;
 import net.fabricmc.fabric.api.transfer.v1.storage.base.SingleVariantStorage;
 import net.fabricmc.fabric.api.transfer.v1.transaction.Transaction;
 import net.forbric.api.Ecosystem;
 import net.forbric.api.ModCatalog;
+import net.forbric.kernel.runtime.transfer.ItemContexts;
 import net.forbric.kernel.runtime.transfer.TransferIssues;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.MappedRegistry;
@@ -39,6 +41,8 @@ import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.item.alchemy.Potions;
 import net.minecraft.world.item.component.ItemContainerContents;
 import net.minecraft.world.level.material.Fluids;
 import net.neoforged.neoforge.capabilities.Capabilities;
@@ -74,7 +78,8 @@ public final class ItemTransferScenarios {
 	static final String FABRIC_MOD = "forbrictestfabric", NEO_MOD = "forbrictestneo";
 	static DataComponentType<Long> droplets;
 	static DataComponentType<Integer> millibuckets, energy, sticks;
-	static Item fabricCell, fabricEmptyCell, fabricBattery, fabricSatchel, fabricPlain, neoTank, neoBattery, neoPouch, neoPlain;
+	static Item fabricCell, fabricEmptyCell, fabricCombinedEmpty, fabricRequery, fabricSameHolderRequery, fabricBattery, fabricSatchel, fabricPlain, neoTank, neoBattery, neoPouch, neoPlain;
+	static int sameHolderRequeryCalls;
 	static final List<TransferIssues.Issue> ISSUES = new ArrayList<>();
 	private static boolean booted;
 
@@ -132,7 +137,12 @@ public final class ItemTransferScenarios {
 		@Override protected long getCapacity(FluidVariant fluid) { return BUCKET; }
 	}
 
-	static void boot() throws Exception {
+	static void boot() throws Exception { boot(true); }
+	static void boot(boolean withReborn) throws Exception {
+		ISSUES.clear();
+		var reset = TransferIssues.class.getDeclaredMethod("resetForTests");
+		reset.setAccessible(true);
+		reset.invoke(null);
 		if (booted) return;
 		booted = true;
 		SharedConstants.tryDetectVersion();
@@ -149,6 +159,9 @@ public final class ItemTransferScenarios {
 		holders.set(registry, new IdentityHashMap<>());
 		fabricCell = item(FABRIC_MOD, "cell");
 		fabricEmptyCell = item(FABRIC_MOD, "empty_cell");
+		fabricCombinedEmpty = item(FABRIC_MOD, "combined_empty");
+		fabricRequery = item(FABRIC_MOD, "requery");
+		fabricSameHolderRequery = item(FABRIC_MOD, "same_holder_requery");
 		fabricBattery = item(FABRIC_MOD, "battery");
 		fabricSatchel = item(FABRIC_MOD, "satchel");
 		fabricPlain = item(FABRIC_MOD, "plain");
@@ -163,6 +176,18 @@ public final class ItemTransferScenarios {
 		// Each mod's own providers, in its own ecosystem's API.
 		FluidStorage.ITEM.registerForItems((stack, context) -> new Cell(context), fabricCell);
 		FluidStorage.ITEM.registerForItems((stack, context) -> new EmptyItemFluidStorage(context, fabricCell, Fluids.WATER, BUCKET), fabricEmptyCell);
+		FluidStorage.combinedItemApiProvider(fabricCombinedEmpty).register(context -> new EmptyItemFluidStorage(context, fabricCell, Fluids.WATER, BUCKET));
+		ItemStorage.ITEM.registerForItems((stack, context) -> {
+			ItemStack fresh = context.getItemVariant().toStack();
+			Capabilities.Item.ITEM.getCapability(fresh, ItemAccess.forStack(fresh));
+			return null;
+		}, fabricRequery);
+		ItemStorage.ITEM.registerForItems((stack, context) -> {
+			sameHolderRequeryCalls++;
+			ItemStack fresh = context.getItemVariant().toStack();
+			Capabilities.Item.ITEM.getCapability(fresh, ItemContexts.neo(context));
+			return null;
+		}, fabricSameHolderRequery);
 		EnergyStorage.ITEM.registerForItems((stack, context) -> SimpleEnergyItem.createStorage(context, 1000, 100, 100), fabricBattery);
 		ItemStorage.ITEM.registerForItems((stack, context) -> new Satchel(context), fabricSatchel);
 		Constructor<RegisterCapabilitiesEvent> event = RegisterCapabilitiesEvent.class.getDeclaredConstructor();
@@ -175,8 +200,10 @@ public final class ItemTransferScenarios {
 		// The kernel's bridges, as KernelTransferInterop installs them: whichever this kernel has.
 		install("BlockTransferBridge", "install");
 		install("ItemTransferBridge", "install");
-		install("RebornEnergyBridge", "install");
-		install("RebornEnergyBridge", "installItems");
+		if (withReborn) {
+			install("RebornEnergyBridge", "install");
+			install("RebornEnergyBridge", "installItems");
+		}
 	}
 	private static Item item(String namespace, String path) {
 		ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath(namespace, path));
@@ -368,14 +395,81 @@ public final class ItemTransferScenarios {
 		closed();
 	}
 
-	/** Fabric's insertion-only empty cell has no slot NeoForge's indexed handler could show: reported, not exposed. */
+	/**
+	 * Fabric's insertion-only empty cell (and a combined provider wrapping one) has no slot NeoForge's indexed handler
+	 * could show: reported under the item's owning mod (not fabric-transfer-api-v1), not exposed.
+	 */
 	public static void anUnslottedFabricItemStorageIsReportedNotExposed() throws Exception {
 		boot();
 		ItemStack empty = new ItemStack(fabricEmptyCell);
 		yes(FluidStorage.ITEM.find(empty, ContainerItemContext.withConstant(empty)) instanceof EmptyItemFluidStorage, "the fixture's Fabric provider");
 		yes(Capabilities.Fluid.ITEM.getCapability(empty, ItemAccess.forStack(empty)) == null, "an unslotted Fabric storage was shown as an indexed handler");
-		yes(ISSUES.stream().anyMatch(issue -> issue.code().equals("UNSLOTTED_STORAGE") && issue.providerClass().equals(EmptyItemFluidStorage.class.getName())),
-				"the unslotted storage was not reported: " + ISSUES);
+		yes(ISSUES.stream().anyMatch(issue -> issue.code().equals("UNSLOTTED_STORAGE")
+						&& issue.providerClass().equals(EmptyItemFluidStorage.class.getName())
+						&& FABRIC_MOD.equals(issue.ownerModId())),
+				"the unslotted storage was not attributed to the item's owning mod: " + ISSUES);
+		ItemStack combined = new ItemStack(fabricCombinedEmpty);
+		yes(FluidStorage.ITEM.find(combined, ContainerItemContext.withConstant(combined)) instanceof CombinedStorage<?, ?>, "the combined fixture provider");
+		yes(Capabilities.Fluid.ITEM.getCapability(combined, ItemAccess.forStack(combined)) == null, "an unslotted combined storage was exposed");
+		yes(ISSUES.stream().anyMatch(issue -> issue.code().equals("UNSLOTTED_STORAGE")
+						&& issue.providerClass().equals(CombinedStorage.class.getName())
+						&& FABRIC_MOD.equals(issue.ownerModId())),
+				"the combined unslotted storage was not attributed to the item's owning mod: " + ISSUES);
+		closed();
+	}
+
+	/**
+	 * Vanilla glass bottles and water potions are answered in Fabric by GENERAL_COMBINED_PROVIDER with an unslotted
+	 * CombinedStorage. Because vanilla items have no owning mod (owner == null), declining to expose them to NeoForge
+	 * must not emit UNSLOTTED_STORAGE or blame fabric-transfer-api-v1.
+	 */
+	public static void vanillaBottlesAndWaterPotionsDeclineSilently() throws Exception {
+		boot();
+		ItemStack glassBottle = new ItemStack(Items.GLASS_BOTTLE);
+		ItemStack waterPotion = PotionContents.createItemStack(Items.POTION, Potions.WATER);
+		yes(FluidStorage.ITEM.find(glassBottle, ContainerItemContext.withConstant(glassBottle)) instanceof CombinedStorage<?, ?>,
+				"Fabric's combined provider should answer for glass bottle");
+		yes(FluidStorage.ITEM.find(waterPotion, ContainerItemContext.withConstant(waterPotion)) instanceof CombinedStorage<?, ?>,
+				"Fabric's combined provider should answer for water potion");
+		yes(Capabilities.Fluid.ITEM.getCapability(glassBottle, ItemAccess.forStack(glassBottle)) == null,
+				"unslotted glass bottle storage should not be exposed");
+		yes(Capabilities.Fluid.ITEM.getCapability(waterPotion, ItemAccess.forStack(waterPotion)) == null,
+				"unslotted water potion storage should not be exposed");
+		yes(ISSUES.isEmpty(), "vanilla bottles/potions must not report UNSLOTTED_STORAGE: " + ISSUES);
+		yes(ISSUES.stream().noneMatch(issue -> CombinedStorage.class.getName().equals(issue.providerClass())),
+				"CombinedStorage must not be reported as a provider issue: " + ISSUES);
+		closed();
+	}
+
+	/**
+	 * A Fabric provider that rebuilds a fresh ItemStack via ContainerItemContext.getItemVariant().toStack() and
+	 * re-queries NeoForge's capability must terminate cleanly without StackOverflowError: immediately when the
+	 * underlying holder identity matches, and within the depth cap even when a brand-new ItemAccess is created.
+	 */
+	public static void aProviderRequeryingWithAFreshStackDoesNotRecurse() throws Exception {
+		boot();
+		sameHolderRequeryCalls = 0;
+		ItemStack sameHolder = new ItemStack(fabricSameHolderRequery);
+		yes(Capabilities.Item.ITEM.getCapability(sameHolder, ItemAccess.forStack(sameHolder)) == null,
+				"same-holder fresh-stack recursion should terminate with null");
+		eq(1, sameHolderRequeryCalls, "origin identity should stop re-entry on the first hop");
+		ItemStack requery = new ItemStack(fabricRequery);
+		yes(Capabilities.Item.ITEM.getCapability(requery, ItemAccess.forStack(requery)) == null,
+				"fresh-stack + fresh-access recursion should terminate with null");
+		closed();
+	}
+
+	/** When Team Reborn Energy is not installed, Capabilities.Energy.ITEM declines before creating a Site or context adapter. */
+	public static void energyQueryWithoutRebornReturnsNullBeforeAllocatingSite() throws Exception {
+		boot(false);
+		ItemStack battery = new ItemStack(fabricBattery);
+		yes(Capabilities.Energy.ITEM.getCapability(battery, ItemAccess.forStack(battery)) == null,
+				"energy capability must be null without Reborn");
+		Class<?> bridge = Class.forName("net.forbric.kernel.runtime.transfer.ItemTransferBridge");
+		Field owners = bridge.getDeclaredField("OWNERS");
+		owners.setAccessible(true);
+		yes(!((java.util.Map<?, ?>) owners.get(null)).containsKey(fabricBattery),
+				"neoFallback should return null before allocating Site / looking up owner when fabricEnergy is null");
 		closed();
 	}
 }

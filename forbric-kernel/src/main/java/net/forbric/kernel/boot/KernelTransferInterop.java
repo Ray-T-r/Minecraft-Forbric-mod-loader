@@ -183,16 +183,30 @@ public final class KernelTransferInterop {
 			String provider = (String) issue.getClass().getMethod("providerClass").invoke(issue);
 			String detail = (String) issue.getClass().getMethod("detail").invoke(issue);
 			Class<?> source = (Class<?>) issue.getClass().getMethod("source").invoke(issue);
+			String explicitOwner = optionalOwnerModId(issue);
 			// A finding with no provider object has no class to look up: it is the kernel's own, attributed to forbric
-			// without asking a class loader for a class that does not exist.
+			// without asking a class loader for a class that does not exist. When the runtime already knows the owning
+			// mod (e.g. an item's registry namespace), attribute to it rather than the storage class's jar.
 			String shown = subject(provider, source);
+			String modId = explicitOwner != null && !explicitOwner.isBlank()
+					? explicitOwner
+					: (provider == null ? "forbric" : owner(loader, provider, source));
 			CompatibilityFindings.record(new CompatibilityFinding("transfer:" + code + ":" + shown,
-					provider == null ? "forbric" : owner(loader, provider, source),
+					modId,
 					"Cross-ecosystem storage", "transfer:" + shown, CompatibilityFinding.Confidence.CONFIRMED,
 					false, detail, List.of(code, shown)));
 			ForbricLog.warn("[Forbric/Transfer] %s: %s — %s", code, shown, detail);
 		} catch (ReflectiveOperationException unreadable) {
 			Caught.warn(unreadable, "[Forbric/Transfer] could not attribute transfer finding: %s", String.valueOf(issue));
+		}
+	}
+
+	private static String optionalOwnerModId(Object issue) throws ReflectiveOperationException {
+		try {
+			return (String) issue.getClass().getMethod("ownerModId").invoke(issue);
+		} catch (NoSuchMethodException legacy) {
+			Caught.expected(legacy);
+			return null;
 		}
 	}
 

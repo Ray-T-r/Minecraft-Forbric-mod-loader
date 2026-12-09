@@ -49,6 +49,10 @@ public final class ItemContexts {
 		if (context instanceof FromNeo own) return own.access;
 		return new FromFabric(context);
 	}
+	/** The underlying holder behind an access: unwraps our Fabric adapter to the original ContainerItemContext. */
+	static Object origin(ItemAccess access) { return access instanceof FromFabric own ? own.context : access; }
+	/** The underlying holder behind a context: unwraps our NeoForge adapter to the original ItemAccess. */
+	static Object origin(ContainerItemContext context) { return context instanceof FromNeo own ? own.access : context; }
 	private static void validResult(long moved, long request, Object holder) {
 		if (moved < 0 || moved > request) {
 			throw new IllegalStateException("Item holder " + holder.getClass().getName() + " returned an invalid amount: " + moved + "/" + request);

@@ -6,6 +6,8 @@ import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import net.forbric.kernel.transform.AnchorSet;
@@ -15,11 +17,24 @@ import net.forbric.kernel.transform.TransferTransactionHooks;
 
 /**
  * Item-held stores (tanks, cells, batteries, backpacks) between Fabric and NeoForge, on the real game and the real
- * engines: ItemTransferScenarios, each in a loader of its own that bootstraps NeoForge's patched Minecraft (GameStandIns)
- * and applies the kernel's transfer transforms as KernelBoot registers them when both transfer APIs are installed. Before
- * the item bridge, every consumer below found nothing on the other ecosystem's item: only placed block entities crossed.
+ * engines: ItemTransferScenarios, in a loader that bootstraps NeoForge's patched Minecraft (GameStandIns) and applies
+ * the kernel's transfer transforms as KernelBoot registers them when both transfer APIs are installed. Before the item
+ * bridge, every consumer below found nothing on the other ecosystem's item: only placed block entities crossed.
  */
 class ItemTransferBridgeTest {
+	private static GameLoader sharedGame;
+
+	@BeforeAll static void openGame() throws Exception {
+		sharedGame = new GameLoader(TransferTestClasspath.urls(false));
+	}
+
+	@AfterAll static void closeGame() throws Exception {
+		if (sharedGame != null) {
+			sharedGame.close();
+			sharedGame = null;
+		}
+	}
+
 	@Test void aNeoForgeConsumerReadsSimulatesDrainsAndFillsAFabricCell() throws Exception { scenario("neoForgeConsumerOfAFabricCell"); }
 	@Test void drainingOneCellOfAStackExchangesOneAndConservesEveryCellAndDroplet() throws Exception { scenario("neoForgeConsumerExchangesOneCellOfAStack"); }
 	@Test void aFabricConsumerReadsAndDrainsANeoForgeTankItem() throws Exception { scenario("fabricConsumerOfANeoForgeTank"); }
@@ -28,15 +43,26 @@ class ItemTransferBridgeTest {
 	@Test void itemsCrossIntoContainerItemsBothWays() throws Exception { scenario("itemsCrossInContainersBothWays"); }
 	@Test void aStoreNeitherEcosystemHasIsAbsentWithoutRecursion() throws Exception { scenario("aStoreNeitherSideHasIsAbsentBothWays"); }
 	@Test void anUnslottedFabricItemStorageIsReportedNotExposed() throws Exception { scenario("anUnslottedFabricItemStorageIsReportedNotExposed"); }
+	@Test void vanillaBottlesAndWaterPotionsDeclineSilentlyWithoutCombinedStorageIssue() throws Exception { scenario("vanillaBottlesAndWaterPotionsDeclineSilently"); }
+	@Test void aProviderRequeryingWithAFreshStackDoesNotRecurse() throws Exception { scenario("aProviderRequeryingWithAFreshStackDoesNotRecurse"); }
+	@Test void energyQueryWithoutRebornReturnsNullBeforeAllocatingSite() throws Exception { isolatedScenario("energyQueryWithoutRebornReturnsNullBeforeAllocatingSite"); }
 
 	private void scenario(String method) throws Exception {
+		invoke(sharedGame, method);
+	}
+
+	private void isolatedScenario(String method) throws Exception {
 		try (GameLoader game = new GameLoader(TransferTestClasspath.urls(false))) {
-			try { Class.forName(ItemTransferScenarios.class.getName(), true, game).getMethod(method).invoke(null); }
-			catch (InvocationTargetException failure) {
-				if (failure.getCause() instanceof Error error) throw error;
-				if (failure.getCause() instanceof Exception exception) throw exception;
-				throw failure;
-			}
+			invoke(game, method);
+		}
+	}
+
+	private static void invoke(GameLoader game, String method) throws Exception {
+		try { Class.forName(ItemTransferScenarios.class.getName(), true, game).getMethod(method).invoke(null); }
+		catch (InvocationTargetException failure) {
+			if (failure.getCause() instanceof Error error) throw error;
+			if (failure.getCause() instanceof Exception exception) throw exception;
+			throw failure;
 		}
 	}
 

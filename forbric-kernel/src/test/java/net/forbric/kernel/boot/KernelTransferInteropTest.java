@@ -224,8 +224,9 @@ class KernelTransferInteropTest {
 		}
 	}
 	/** TransferIssues.Issue's shape, which recordIssue reads by its accessors across the game loader boundary. */
-	record Issue(String code, String providerClass, String detail, Class<?> source) {
-		Issue(String code, String providerClass, String detail) { this(code, providerClass, detail, null); }
+	record Issue(String code, String providerClass, String detail, Class<?> source, String ownerModId) {
+		Issue(String code, String providerClass, String detail) { this(code, providerClass, detail, null, null); }
+		Issue(String code, String providerClass, String detail, Class<?> source) { this(code, providerClass, detail, source, null); }
 	}
 	@Test void aFindingWithNoProviderIsTheKernelsOwnAndLooksUpNoClass() {
 		// A finding with no provider object has no class to attribute (the code here is a live one; on the merged base
@@ -309,6 +310,35 @@ class KernelTransferInteropTest {
 		assertEquals("p.Storage", KernelTransferInterop.subject("p.Storage", null));
 		assertEquals("java.lang.String", KernelTransferInterop.subject("java.lang.String", String.class));
 		assertEquals("unknown", KernelTransferInterop.subject(null, null));
+	}
+	/**
+	 * When an item's owning mod is already known (its registry namespace), a shared library storage class (such as
+	 * Fabric's CombinedStorage or EmptyItemFluidStorage) is attributed to that mod, never to the library jar, and
+	 * two mods sharing the same library class each get their own finding.
+	 */
+	@Test void anExplicitOwnerModIdAttributesToThatModInsteadOfTheStorageClassJar() throws Exception {
+		Path library = directory.resolve("fabric-transfer-api.jar");
+		try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(library))) {
+			add(out, "lib/SharedCombinedStorage");
+		}
+		net.forbric.api.ModCatalog.publish(List.of(
+				new net.forbric.api.ModCatalog.Entry(net.forbric.api.Ecosystem.FABRIC, "fabric-transfer-api-v1", "Fabric Transfer API", "1", "", List.of(), "fabric-transfer-api.jar", "", ""),
+				new net.forbric.api.ModCatalog.Entry(net.forbric.api.Ecosystem.FABRIC, "cellmod", "Cell Mod", "1", "", List.of(), "cellmod.jar", "", ""),
+				new net.forbric.api.ModCatalog.Entry(net.forbric.api.Ecosystem.FABRIC, "tankmod", "Tank Mod", "1", "", List.of(), "tankmod.jar", "", "")));
+		try (var loader = new java.net.URLClassLoader(new java.net.URL[] { library.toUri().toURL() }, null)) {
+			Class<?> shared = loader.loadClass("lib.SharedCombinedStorage");
+			KernelTransferInterop.recordIssue(getClass().getClassLoader(),
+					new Issue("UNSLOTTED_STORAGE", shared.getName(), "detail", shared, "cellmod"));
+			KernelTransferInterop.recordIssue(getClass().getClassLoader(),
+					new Issue("UNSLOTTED_STORAGE", shared.getName(), "detail", shared, "tankmod"));
+			List<CompatibilityFinding> unslotted = CompatibilityFindings.all().stream()
+					.filter(f -> f.id().equals("transfer:UNSLOTTED_STORAGE:" + shared.getName())).toList();
+			assertEquals(List.of("cellmod", "tankmod"), unslotted.stream().map(CompatibilityFinding::modId).toList(),
+					unslotted::toString);
+			assertTrue(unslotted.stream().noneMatch(f -> "fabric-transfer-api-v1".equals(f.modId())));
+		} finally {
+			net.forbric.api.ModCatalog.publish(List.of());
+		}
 	}
 	/** Only a name that resolves to no class at all is a failure to attribute, and it still says so. */
 	@Test @net.forbric.kernel.ExpectCaught("could not tell which mod ships no.such.Provider")

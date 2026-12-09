@@ -93,5 +93,17 @@ class TransferIssuesTest {
 		assertEquals(2, issues.size(), issues::toString);
 		assertNull(issues.get(0).source());
 		assertNull(issues.get(1).source());
+		assertNull(issues.get(0).ownerModId());
+	}
+
+	@Test void reportForOwnerDeduplicatesPerOwnerWhenTwoModsShareOneStorageClass() {
+		capture();
+		TransferIssues.reportForOwner("UNSLOTTED_STORAGE", new StringBuilder(), "firstmod", "detail");
+		TransferIssues.reportForOwner("UNSLOTTED_STORAGE", new StringBuilder(), "secondmod", "detail");
+		TransferIssues.reportForOwner("UNSLOTTED_STORAGE", new StringBuilder(), "firstmod", "again");
+		assertEquals(2, issues.size(), issues::toString);
+		assertEquals("firstmod", issues.get(0).ownerModId());
+		assertEquals("secondmod", issues.get(1).ownerModId());
+		assertSame(StringBuilder.class, issues.get(0).source());
 	}
 }
