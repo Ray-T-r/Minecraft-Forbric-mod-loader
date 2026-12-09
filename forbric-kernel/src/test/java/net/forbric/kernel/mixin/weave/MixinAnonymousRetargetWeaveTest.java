@@ -24,6 +24,12 @@ import net.forbric.kernel.mixin.MixinAnonymousRetarget;
  * an INVOKE point that pins {@code $2} as the owner. With the stage on, both handlers run in {@code $1}; with
  * {@code -Dforbric.mixinAnonymousDrift=off} the RETURN handler binds cleanly to the unrelated {@code $2} — the
  * silent half of the bug — and the pinned point matches nothing, a confirmed loss.
+ *
+ * <p>The second fixture is laid out like the base for {@code ItemStack}, whose two codecs swapped numbers: both have one
+ * method of the same name and descriptor, and only where each was written and what it captures tells them apart. A
+ * mixin a Fabric mod compiled against vanilla's {@code $1} lands on {@code $2}, where that body is; one a NeoForge mod
+ * compiled against this base's {@code $1} stays there, because on its own platform that number already is the class
+ * it means.
  */
 class MixinAnonymousRetargetWeaveTest {
 	private static final Path SOURCES = Path.of("src/test/resources/weave/anonretarget");
@@ -38,6 +44,16 @@ class MixinAnonymousRetargetWeaveTest {
 	private static WeaveHarness.Result moved;
 	private static WeaveHarness.Result off;
 
+	private static final Path SWAP_SOURCES = Path.of("src/test/resources/weave/anonswap");
+	private static final String SWAP_VANILLA = "anonswap-vanilla.mixins.json";
+	private static final String SWAP_NEOFORGE = "anonswap-neoforge.mixins.json";
+	private static final String SWAP_MOD = "anonswap";
+	private static final String WRAPPER = "net/minecraft/world/item/ItemStack$1";
+	private static final String OPTIONAL = "net/minecraft/world/item/ItemStack$2";
+	private static Path swapFixture;
+	private static WeaveHarness.Result swapFabric;
+	private static WeaveHarness.Result swapNeoForge;
+
 	@BeforeAll static void weaveBoth() throws Exception {
 		fixture = WeaveHarness.fixture(work, MOD, List.of(
 				SOURCES.resolve("net/minecraft/util/BoundedFloatFunction.java"),
@@ -46,6 +62,40 @@ class MixinAnonymousRetargetWeaveTest {
 				Map.of(CONFIG, SOURCES.resolve(CONFIG)));
 		moved = run("moved", "on");
 		off = run("off", "off");
+		swapFixture = WeaveHarness.fixture(work, SWAP_MOD, List.of(
+				SWAP_SOURCES.resolve("net/minecraft/world/item/ItemStack.java"),
+				SWAP_SOURCES.resolve("fixture/anonswap/Probe.java"),
+				SWAP_SOURCES.resolve("fixture/anonswap/mixin/OptionalCodecMixin.java"),
+				SWAP_SOURCES.resolve("fixture/anonswap/mixin/WrapperCodecMixin.java")),
+				Map.of(SWAP_VANILLA, SWAP_SOURCES.resolve(SWAP_VANILLA), SWAP_NEOFORGE, SWAP_SOURCES.resolve(SWAP_NEOFORGE)));
+		swapFabric = WeaveHarness.run(work, "swap-fabric", swapFixture, SWAP_VANILLA, SWAP_MOD, Ecosystem.FABRIC,
+				EnvType.SERVER, "fixture.anonswap.Probe", "run", Map.of());
+		swapNeoForge = WeaveHarness.run(work, "swap-neoforge", swapFixture, SWAP_NEOFORGE, SWAP_MOD, Ecosystem.NEOFORGE,
+				EnvType.SERVER, "fixture.anonswap.Probe", "run", Map.of());
+	}
+
+	/**
+	 * The optional codec vanilla compiled at {@code $1} is at {@code $2} here. Moved there, the second call of the codec
+	 * it captures exists for {@code ordinal = 1} to change, and both handlers run in the optional codec — which the
+	 * wrapper also calls, so both paths see them, as they do on Fabric.
+	 */
+	@Test void aFabricMixinOnASwappedCodecLandsWhereVanillasBodyWent() throws Exception {
+		assertTrue(swapFabric.printed(WeaveHarnessMain.DONE
+				+ " wrapper(patch(item)+patch(x+guest-arg)+guest-return)|patch(item)+patch(x+guest-arg)+guest-return"),
+				swapFabric.describe());
+		assertEquals(List.of(), losses(swapFabric, SWAP_MOD), swapFabric.findings() + "\n" + swapFabric.describe());
+		assertTrue(WeaveHarness.hasMergedMethod(swapFabric.defined(OPTIONAL)), "$2 was not woven — " + swapFabric.describe());
+		assertFalse(WeaveHarness.hasMergedMethod(swapFabric.defined(WRAPPER)), "$1 was woven anyway — " + swapFabric.describe());
+		WeaveHarness.assertWovenAndVerified(swapFabric, OPTIONAL, swapFixture);
+	}
+
+	/** A NeoForge mod's mixin was compiled against this base: its {@code $1} is the wrapper it means, and it stays there. */
+	@Test void aNeoForgeMixinOnTheSameNumberKeepsTheClassItWasCompiledAgainst() throws Exception {
+		assertTrue(swapNeoForge.printed(WeaveHarnessMain.DONE + " wrapper(patch(item)+patch(x))+neo-return|patch(item)+patch(x)"),
+				swapNeoForge.describe());
+		assertEquals(List.of(), losses(swapNeoForge, SWAP_MOD), swapNeoForge.findings() + "\n" + swapNeoForge.describe());
+		assertTrue(WeaveHarness.hasMergedMethod(swapNeoForge.defined(WRAPPER)), "$1 was not woven — " + swapNeoForge.describe());
+		assertFalse(WeaveHarness.hasMergedMethod(swapNeoForge.defined(OPTIONAL)), "$2 was woven anyway — " + swapNeoForge.describe());
 	}
 
 	@Test void theMixinLandsOnTheBodyItWasCompiledAgainst() throws Exception {
@@ -98,7 +148,11 @@ class MixinAnonymousRetargetWeaveTest {
 	}
 
 	private static List<WeaveHarness.Finding> losses(WeaveHarness.Result run) {
-		return run.findings().stream().filter(f -> f.id().startsWith("mixin-injector:") && f.modId().equals(MOD)
+		return losses(run, MOD);
+	}
+
+	private static List<WeaveHarness.Finding> losses(WeaveHarness.Result run, String mod) {
+		return run.findings().stream().filter(f -> f.id().startsWith("mixin-injector:") && f.modId().equals(mod)
 				&& f.confirmedRequired()).toList();
 	}
 

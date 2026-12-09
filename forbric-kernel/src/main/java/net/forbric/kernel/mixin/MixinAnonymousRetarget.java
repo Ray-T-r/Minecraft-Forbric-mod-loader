@@ -25,6 +25,7 @@ import java.util.function.Predicate;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 
+import net.forbric.api.Ecosystem;
 import net.forbric.kernel.util.ForbricLog;
 
 /**
@@ -49,6 +50,12 @@ import net.forbric.kernel.util.ForbricLog;
  * duplicated across numbers — and it declines, because the mixin would then be moved somewhere by a coin flip,
  * and a wrong home is worse than the honest UNFIT report this replaces.
  *
+ * <p>Only a mixin compiled against VANILLA's numbers: a Fabric mod's. The table maps vanilla's numbers to the base's,
+ * and a NeoForge mod was compiled against NeoForge's game — this base — so the number it names is already the class it
+ * means: its {@code ItemStack$1} is the base's wrapper codec, and moving it to where vanilla's {@code $1} went would put
+ * it on the optional codec. A mixin whose mod's ecosystem is not known (an ambiguous config) is not moved either: which
+ * numbering it was compiled against is exactly what is not known, and a wrong home is worse than none.
+ *
  * <p>{@code -Dforbric.mixinAnonymousDrift=off} leaves every target as compiled.
  */
 public final class MixinAnonymousRetarget {
@@ -63,7 +70,26 @@ public final class MixinAnonymousRetarget {
 	}
 
 	/**
-	 * Where {@code internalName}'s body went, when the table names exactly one home and it is here.
+	 * Whether {@code mixinName} was compiled against vanilla's anonymous-class numbers, the ones
+	 * {@link MergedBaseAnonymousDrift} maps from: a Fabric mod's mixin. Read from the ecosystem of the mod whose config
+	 * declares it ({@link MixinStubRebind#ecosystemOf}).
+	 */
+	public static boolean compiledAgainstVanillaNumbers(String mixinName) {
+		return MixinStubRebind.ecosystemOf(mixinName) == Ecosystem.FABRIC;
+	}
+
+	/**
+	 * Whether {@code mixinName} was compiled against this base's own numbers: a NeoForge mod's mixin, built against
+	 * NeoForge's game. A drifted name is no finding about it — the class at that number is the class it means.
+	 */
+	public static boolean compiledAgainstThisBase(String mixinName) {
+		Ecosystem ecosystem = MixinStubRebind.ecosystemOf(mixinName);
+		return ecosystem != null && ecosystem.isForgeFamily();
+	}
+
+	/**
+	 * Where {@code internalName}'s body went, for the mixin {@code mixinName}: when that mixin was compiled against
+	 * vanilla's numbers, the table names exactly one home, and it is here.
 	 *
 	 * <p>Shared with {@link MixinFit} so the verdict and the rewrite can never disagree: judging the mixin against
 	 * the class it will NOT be applied to is how a mixin gets suppressed for anchors that do resolve, or kept for
@@ -71,9 +97,29 @@ public final class MixinAnonymousRetarget {
 	 *
 	 * @return the home's internal name, or {@code null} when this target is not moving
 	 */
-	public static String home(String internalName, Predicate<String> present) {
-		if (!enabled() || internalName == null || present == null) return null;
-		List<String> candidates = MergedBaseAnonymousDrift.RELOCATED.get(internalName);
+	public static String home(String mixinName, String internalName, Predicate<String> present) {
+		if (!enabled() || internalName == null || present == null || !compiledAgainstVanillaNumbers(mixinName)) return null;
+		return onlyHome(MergedBaseAnonymousDrift.RELOCATED.get(internalName), present);
+	}
+
+	/**
+	 * The class name vanilla compiled {@code baseTarget} at, for {@code mixinName}: when this stage moves that mixin's
+	 * targets off vanilla's numbers, the vanilla class whose body this base placed at {@code baseTarget}; otherwise
+	 * {@code baseTarget} itself.
+	 *
+	 * <p>Adapters that run after {@link #retarget} (or at weave time) read the moved target name ({@code ItemStack$2}, the
+	 * base's optional codec) and ask {@link NativeGameReferences} for how vanilla compiled it: asking by the moved name
+	 * would fetch vanilla's {@code $2} (the wrapper) instead of vanilla's {@code $1} (the optional codec), comparing two
+	 * different classes.
+	 */
+	public static String nativeOwner(String mixinName, String baseTarget) {
+		if (!enabled() || baseTarget == null || !compiledAgainstVanillaNumbers(mixinName)) return baseTarget;
+		String vanilla = MergedBaseAnonymousDrift.vanillaNameOf(baseTarget);
+		return vanilla != null ? vanilla : baseTarget;
+	}
+
+	/** The one candidate, when there is exactly one and it is here; several are a coin flip, and none is moved. */
+	static String onlyHome(List<String> candidates, Predicate<String> present) {
 		if (candidates == null || candidates.size() != 1) return null;
 		String home = candidates.get(0);
 		return present.test(home) ? home : null;
@@ -88,6 +134,7 @@ public final class MixinAnonymousRetarget {
 	 */
 	public static int retarget(ClassNode mixin, Predicate<String> present) {
 		if (!enabled() || mixin == null || present == null || mixin.invisibleAnnotations == null) return 0;
+		if (!compiledAgainstVanillaNumbers(mixin.name)) return 0;
 
 		int moved = 0;
 		Set<String> movedFrom = new LinkedHashSet<>();
@@ -187,7 +234,7 @@ public final class MixinAnonymousRetarget {
 		for (int i = 0; i < rewritten.size(); i++) {
 			String target = rewritten.get(i);
 			String internal = target.replace('.', '/');
-			String home = home(internal, name -> present.test(name.replace('/', '.')));
+			String home = home(mixinName, internal, name -> present.test(name.replace('/', '.')));
 			if (home == null) continue;
 			// Keep the spelling the mixin used; Mixin accepts either in `targets`.
 			rewritten.set(i, target.indexOf('/') >= 0 ? home : home.replace('/', '.'));

@@ -334,7 +334,7 @@ public final class MixinFit {
 			// The same move MixinAnonymousRetarget will make to the @Mixin annotation. Judged here too, because a
 			// verdict about the class the mixin will NOT be applied to is worse than no verdict: Polymer's two
 			// ByteBufCodecs mixins were suppressed as UNFIT for anchors that resolve perfectly in their real home.
-			String moved = MixinAnonymousRetarget.home(declared, name -> targetResolver.apply(name + ".class") != null);
+			String moved = MixinAnonymousRetarget.home(mixin.name, declared, name -> targetResolver.apply(name + ".class") != null);
 			String targetName = moved != null ? moved : declared;
 			byte[] targetBytes = targetResolver.apply(targetName + ".class");
 			// Not a class we can see (JDK, a mixin-generated type): nothing to prove, assume it fits.
@@ -358,8 +358,11 @@ public final class MixinFit {
 			List<Anchor> anchors = new ArrayList<>(anchorsOf(mixin, target, targetResolver,
 					added == null ? MixinAddedMembers.View.NONE : added, declared, asked));
 			// A renumbered anonymous class: every member anchor may resolve and still belong to a different class
-			// than the one vanilla compiled at that name. Soft — it forces PARTIAL, never UNFIT.
-			if (moved == null && gameOwned && MergedBaseAnonymousDrift.drifted(targetName)) {
+			// than the one vanilla compiled at that name. Soft — it forces PARTIAL, never UNFIT. Not for a mixin built
+			// against this base's own numbers (a NeoForge mod's), whose class that name is, nor for one that adds
+			// nothing: applied anywhere, it changes nothing, so nothing can bind to unrelated code.
+			if (moved == null && gameOwned && MergedBaseAnonymousDrift.drifted(targetName)
+					&& !MixinAnonymousRetarget.compiledAgainstThisBase(mixin.name) && contributes(mixinBytes)) {
 				anchors.add(new Anchor("@Mixin target", targetName.substring(targetName.lastIndexOf('/') + 1)
 						+ " is not the class vanilla compiled at that name (" + MergedBaseAnonymousDrift.describe(targetName)
 						+ ")", false, true));
@@ -396,6 +399,29 @@ public final class MixinFit {
 		boolean anyHardResolved = resolved > 0 || bound > 0 || unresolved.size() == softMisses;
 		return new Result(anyHardResolved ? Verdict.PARTIAL : Verdict.UNFIT, unresolved, resolved, total,
 				List.copyOf(foreign), absent, softMisses, rejections(rejectedIn, boundIn));
+	}
+
+	/**
+	 * Whether applying the mixin changes its target at all: a method besides its constructor and static initializer, a
+	 * field, an interface, a static initializer Mixin appends to the target's, or a constructor with code besides the
+	 * call to its superclass's (an instance initializer, which Mixin merges into the target's constructors). A mixin that
+	 * is only {@code super()} — what javac compiles an empty class to — is applied as nothing, wherever it lands.
+	 */
+	static boolean contributes(byte[] mixinBytes) {
+		ClassNode mixin = read(mixinBytes, true);
+		if (mixin.interfaces != null && !mixin.interfaces.isEmpty()) return true;
+		if (mixin.fields != null && !mixin.fields.isEmpty()) return true;
+		for (MethodNode method : mixin.methods) {
+			if ("<clinit>".equals(method.name)) return true;
+			if (!"<init>".equals(method.name)) return true;
+			for (AbstractInsnNode insn : method.instructions) {
+				if (insn.getOpcode() < 0 || insn.getOpcode() == Opcodes.ALOAD || insn.getOpcode() == Opcodes.RETURN) continue;
+				if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESPECIAL && "<init>".equals(call.name)
+						&& call.owner.equals(mixin.superName)) continue;
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** The rejections, in the mixin's own order: each handler once, with whether some target binds it where it fits. */

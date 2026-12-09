@@ -144,7 +144,10 @@ public final class NativeOccurrencePoint extends InjectionPoint {
 		if (target == null || target.method == null) return written;
 		Ecosystem ecosystem = MixinStubRebind.ecosystemOf(context.getMixin().getClassRef());
 		if (ecosystem == null) return written;
-		ClassNode nativeClass = nativeClass(ecosystem, target.classNode.name);
+		String nativeOwner = ecosystem == Ecosystem.FABRIC
+				? MixinAnonymousRetarget.nativeOwner(context.getMixin().getClassRef(), target.classNode.name)
+				: target.classNode.name;
+		ClassNode nativeClass = nativeClass(ecosystem, nativeOwner);
 		MethodNode cached = nativeClass == null ? null : declared(nativeClass, target.method.name, target.method.desc);
 		if (cached == null) return written;
 		// A copy per question: a point may expand instructions of the body it searches (MixinExtras' expressions do).

@@ -590,6 +590,8 @@ test	net.forbric.kernel.mixin.MergedBaseGuestScanStagedTest	anInvokerOfAnotherCl
 test	net.forbric.kernel.mixin.MergedBaseMixinCompatPinnedContractsTest	everyFabricApiPinThatImplementsAnInterfaceHasItsRowAndEveryRowIsTrue()	[fixture:third-party] run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar is not present beside this checkout or the staged one
 test	net.forbric.kernel.mixin.MergedBaseMixinCompatPinnedContractsTest	thePinnedContractPrefilterTurnsAwayOnlyWhatTheParseWould()	[fixture:third-party] run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar is not present beside this checkout or the staged one
 test	net.forbric.kernel.mixin.MixinAddedMembersTest	morecullingsShadowOfFabricRenderersMeshResolves()	[fixture:third-party] sweep90 pack absent
+test	net.forbric.kernel.mixin.MixinAnonymousRetargetStagedTest	polymersEmptyHolderSetMixinFits()	[fixture:staged] staged base absent
+test	net.forbric.kernel.mixin.MixinAnonymousRetargetStagedTest	polymersItemCodecMixinFitsTheCodecItWasCompiledAgainstAndIsMovedThere()	[fixture:staged] staged base absent
 test	net.forbric.kernel.mixin.MixinAtShapeTest	architecturysNaturalSpawnerRedirectIsUnwrapped()	[fixture:third-party] popular inputs absent
 test	net.forbric.kernel.mixin.MixinAtWidenedCallTest	aConstructorWrapIsNeverWidened()	[fixture:staged] actual Fabric API fixture required
 test	net.forbric.kernel.mixin.MixinAtWidenedCallTest	aNamedConstructorThatIsBuiltIsNotMoved()	[fixture:staged] actual Fabric API fixture required
@@ -1800,6 +1802,10 @@ test	net.forbric.kernel.transform.LootTableEventBridgeInjectorTest	aSecondPassCh
 test	net.forbric.kernel.transform.LootTableEventBridgeInjectorTest	bothSeamsAreRoutedOnceAndTheOriginalsAreGone()	[fixture:staged] staged base absent
 test	net.forbric.kernel.transform.LootTableEventBridgeInjectorTest	switchedOffItStandsDownAndDeclaresNoAnchor()	[fixture:staged] staged base absent
 test	net.forbric.kernel.transform.LootTableEventBridgeInjectorTest	theLootCallStillStoresItsResultInSlotFive()	[fixture:staged] staged base absent
+test	net.forbric.kernel.transform.MergedBaseAnonymousDriftTest	aClassWhoseOnlyTwinIsElsewhereIsSentThere()	[fixture:staged] staged base absent
+test	net.forbric.kernel.transform.MergedBaseAnonymousDriftTest	aRelocatedRowListsOnlyCandidatesNothingTellsApart()	[fixture:staged] staged base absent
+test	net.forbric.kernel.transform.MergedBaseAnonymousDriftTest	everyHomeWasWrittenWhereVanillasClassWasAndCapturesWhatItCaptured()	[fixture:staged] staged base absent
+test	net.forbric.kernel.transform.MergedBaseAnonymousDriftTest	noHomeIsGivenTwice()	[fixture:staged] staged base absent
 test	net.forbric.kernel.transform.MergedBaseAnonymousDriftTest	theThreeBucketsAreExactlyThePinnedConstants()	[fixture:staged] staged base absent
 test	net.forbric.kernel.transform.MergedBaseCalleeSwapTest	everyAdmittedSwapIsEitherRewrittenOrExplained()	[fixture:staged] staged base or carrier absent: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.transform.MergedBaseCalleeSwapTest	everyReplacementIsOneCallWhoseVanillaArgumentsAreReadOffTheReplacements()	[fixture:staged] $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar absent

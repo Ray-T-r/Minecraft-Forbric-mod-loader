@@ -115,27 +115,31 @@ public final class ForbricMixinService
 		ClassNode source=new ClassNode();new ClassReader(bytes).accept(source,ClassReader.EXPAND_FRAMES);
 		// The native shape first, as getClassNode does: a call put back into its method, a value kept in its local, a @Local
 		// pinned — so the transports below see a call that is there again and leave it to the mod's own injector.
-		java.util.function.Function<String,ClassNode> code=owner->{byte[] current=resource.apply(owner+".class");return current==null?null:MixinFit.parse(current);};
+		// Resolve relocated anonymous targets to where vanilla's body moved, without rewriting source's @Mixin annotation
+		// (MixinFit still calls home() once on the declared target).
+		java.util.function.Function<String,String> baseTarget=owner->{String moved=MixinAnonymousRetarget.home(source.name,owner,n->resource.apply(n+".class")!=null);return moved!=null?moved:owner;};
+		java.util.function.Function<String,ClassNode> code=owner->{byte[] current=resource.apply(baseTarget.apply(owner)+".class");return current==null?null:MixinFit.parse(current);};
+		java.util.function.Function<String,ClassNode> tablesCode=owner->{byte[] current=resource.apply(baseTarget.apply(owner)+".class");if(current==null)return null;ClassNode tables=new ClassNode();new ClassReader(current).accept(tables,0);return tables;};
 		int changed=NativeCallInlining.adapt(source,code,NativeGameReferences::reference,loader(),ForbricMixinService::registeredMixins,ForbricMixinService::registeredMixinApplies);
 		changed+=NativeLocalMaterialization.adapt(source,code,NativeGameReferences::reference,loader());
 		changed+=NativeLocalPins.adapt(source,code,NativeGameReferences::reference);
-		changed+=UncalledDecisionEntries.adapt(source,owner->{byte[] current=resource.apply(owner+".class");return current==null?null:MixinFit.parse(current);},NativeGameReferences::reference);
+		changed+=UncalledDecisionEntries.adapt(source,code,NativeGameReferences::reference);
 		changed+=NativeDecisionIsland.adapt(source,code,NativeGameReferences::reference,loader());
 		changed+=ReplacedDecisionValues.adapt(source,code,NativeGameReferences::reference);
 		// With the local variable tables: the decisions are matched by the locals their answers are kept in.
-		changed+=CarrierDecisions.adapt(source,owner->{byte[] current=resource.apply(owner+".class");if(current==null)return null;ClassNode tables=new ClassNode();new ClassReader(current).accept(tables,0);return tables;},NativeGameReferences::reference);
-		changed+=CarrierReturnedCalls.adapt(source,owner->{byte[] current=resource.apply(owner+".class");if(current==null)return null;ClassNode tables=new ClassNode();new ClassReader(current).accept(tables,0);return tables;},NativeGameReferences::reference);
-		changed+=CarrierDefaultChains.adapt(source,owner->{byte[] current=resource.apply(owner+".class");return current==null?null:MixinFit.parse(current);},NativeGameReferences::reference);
+		changed+=CarrierDecisions.adapt(source,tablesCode,NativeGameReferences::reference);
+		changed+=CarrierReturnedCalls.adapt(source,tablesCode,NativeGameReferences::reference);
+		changed+=CarrierDefaultChains.adapt(source,code,NativeGameReferences::reference);
 		// An injector these two move binds as moved, not as compiled: judged so, a mixin whose only injector they carry is not UNFIT.
-		changed+=CarrierHelperResults.adapt(source,owner->{byte[] current=resource.apply(owner+".class");if(current==null)return null;ClassNode tables=new ClassNode();new ClassReader(current).accept(tables,0);return tables;},NativeGameReferences::reference);
-		changed+=CarrierMethodReferences.adapt(source,owner->{byte[] current=resource.apply(owner+".class");if(current==null)return null;ClassNode tables=new ClassNode();new ClassReader(current).accept(tables,0);return tables;},NativeGameReferences::reference,loader());
+		changed+=CarrierHelperResults.adapt(source,tablesCode,NativeGameReferences::reference);
+		changed+=CarrierMethodReferences.adapt(source,tablesCode,NativeGameReferences::reference,loader());
 		changed+=NativeSliceOccurrences.adapt(source,code,NativeGameReferences::reference);
 		changed+=NativeConsumerStores.adapt(source,code,NativeGameReferences::reference);
 		changed+=NativeValueStores.adapt(source,code,NativeGameReferences::reference);
-		changed+=MixinAbsorbedCallbackTransport.adapt(source,owner->{byte[] current=resource.apply(owner+".class");return current==null?null:MixinFit.parse(current);},
+		changed+=MixinAbsorbedCallbackTransport.adapt(source,code,
 			owner->NativeGameReferences.reference(MixinStubRebind.ecosystemOf(source.name),owner),
 			owner->NativeGameReferences.peers(MixinStubRebind.ecosystemOf(source.name),owner),loader());
-		changed+=MixinOperationSeamTransport.adapt(source,owner->{byte[] current=resource.apply(owner+".class");return current==null?null:MixinFit.parse(current);},NativeGameReferences::reference,loader());
+		changed+=MixinOperationSeamTransport.adapt(source,code,NativeGameReferences::reference,loader());
 		if(changed==0)return bytes;org.objectweb.asm.ClassWriter out=new org.objectweb.asm.ClassWriter(0);source.accept(out);return out.toByteArray();
 	}
 
@@ -338,34 +342,40 @@ public final class ForbricMixinService
 		// …and a single-point injector compiled with an array-valued `at` (another Mixin fork's shape) is given the
 		// shape this Mixin declares, before MixinExtras' pre-apply transformer casts it.
 		MixinAtShape.normalise(node);
+		// …and a target whose NUMBER a carrier patch gave to another anonymous class is moved to where vanilla's
+		// body went, before any adapter below reads the target or compares it to its native counterpart.
+		MixinAnonymousRetarget.retarget(node, this::mergedBaseHas);
+		java.util.function.BiFunction<net.forbric.api.Ecosystem, String, ClassNode> nativeRef = (eco, owner) ->
+				NativeGameReferences.reference(eco, eco == net.forbric.api.Ecosystem.FABRIC
+						? MixinAnonymousRetarget.nativeOwner(node.name, owner) : owner);
 		// …and a call an injector anchors on, which the surviving carrier now makes inside a helper of its own, is made in the
 		// method again: the helper is inlined there before any adapter below, or Mixin, reads the target.
-		NativeCallInlining.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference, loader(), ForbricMixinService::registeredMixins,
+		NativeCallInlining.adapt(node, this::mergedBaseNodeWithCode, nativeRef, loader(), ForbricMixinService::registeredMixins,
 				ForbricMixinService::registeredMixinApplies);
 		// …and a value a @Local asks for at a call, which the current method hands that call straight from the stack, is also
 		// kept in the local the native method keeps it in.
-		NativeLocalMaterialization.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference, loader());
+		NativeLocalMaterialization.adapt(node, this::mergedBaseNodeWithCode, nativeRef, loader());
 		// …and a @Local that names one local at the native point but several at the current one reads the local its own loader
 		// hands it.
-		NativeLocalPins.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference);
+		NativeLocalPins.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		// …and a HEAD injector on a static decision the game no longer calls wraps the carrier's own decision at every place
 		// the native game asked it, handed the native arguments, its cancel the answer there.
-		UncalledDecisionEntries.adapt(node, this::mergedBaseGameCode, NativeGameReferences::reference);
+		UncalledDecisionEntries.adapt(node, this::mergedBaseGameCode, nativeRef);
 		// …and a stretch of native decisions the carrier replaced with a hook of its own is asked again ahead of the hook, so an
 		// injector on one of its calls binds there, and the hook is answered what the island answered.
-		NativeDecisionIsland.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference, loader());
+		NativeDecisionIsland.adapt(node, this::mergedBaseNodeWithCode, nativeRef, loader());
 		// …and a value modifier of a vanilla decision the carrier replaced with its own call, deciding the same branch, names
 		// that call.
-		ReplacedDecisionValues.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference);
+		ReplacedDecisionValues.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		// …and a sliced point whose one native call the carrier moved out of the slice names that call where the current method
 		// makes it, with the same operands under the same conditions.
-		NativeSliceOccurrences.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference);
+		NativeSliceOccurrences.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		// …and a value modifier written for a local's one native store, which the carrier stores again on its own paths before the
 		// native read of it, modifies that read instead: once per call, on the value the read sees.
-		NativeConsumerStores.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference);
+		NativeConsumerStores.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		// …and a value modifier at the store of a call's result, where a carrier first stores another value in the local its
 		// discriminator picks, names the local the current method stores that result in (straight, or through the carrier's hook).
-		NativeValueStores.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference);
+		NativeValueStores.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		// …and an expression definition naming a method that the class now references through the kernel's thunk names
 		// the thunk too, so a method-reference expression (this::m) still finds the reference.
 		MixinExpressionThunks.adapt(node, this::mergedBaseNodeWithCode);
@@ -385,10 +395,10 @@ public final class ForbricMixinService
 		ReplacedCallRedirects.adapt(node, this::mergedBaseNodeWithCode);
 		// …and a redirect or injector at a vanilla decision the carrier replaced with a decision of its own (the same branch,
 		// the same way or the opposite one, or the same local) moves onto the carrier's decision, its answer mapped.
-		CarrierDecisions.adapt(node, this::mergedBaseGameCode, NativeGameReferences::reference);
+		CarrierDecisions.adapt(node, this::mergedBaseGameCode, nativeRef);
 		// …and a wrap of a vanilla call whose answer was the method's answer, where the carrier answers its own way, moves to
 		// that answer on exactly the ways the call was made.
-		CarrierReturnedCalls.adapt(node, this::mergedBaseGameCode, NativeGameReferences::reference);
+		CarrierReturnedCalls.adapt(node, this::mergedBaseGameCode, nativeRef);
 		// …and a locals capture reads, as @Locals, the native locals where the current body keeps them (before the points are
 		// renumbered below: it reads the point as the native body counts it).
 		MixinCapturedLocals.adapt(node, this::mergedBaseGameCode);
@@ -443,9 +453,6 @@ public final class ForbricMixinService
 		// …and a Fabric mod's wrap of vanilla's is(Items.SHEARS) also answers the carrier's canPerformAction(SHEARS_*)
 		// that replaced it in six current bodies (BCLib's tag-based shears), with the carrier's answer as its original.
 		MixinShearsRelay.adapt(node, this::mergedBaseNodeWithCode);
-		// …and a target whose NUMBER a carrier patch gave to another anonymous class is moved to where vanilla's
-		// body went.
-		MixinAnonymousRetarget.retarget(node, this::mergedBaseHas);
 		// …and an @Inject handler written for the other ecosystem's shape of the one surviving target is wrapped,
 		// so it still receives the values it asked for rather than failing the whole mixin class — on the census of
 		// lambdas whose captures a carrier patch reordered (wover-events' WorldLoader hook).
@@ -458,22 +465,22 @@ public final class ForbricMixinService
 		MixinOverloadPin.pin(node, this::mergedBaseNode);
 		// …and an @Inject the carrier put behind a branch of its own moves ahead of that branch, where it runs on every way it
 		// runs natively. Before the rebind below: an injector on a stub that only forwards is read on the overload here.
-		CarrierGuardedPoints.adapt(node, this::mergedBaseGameCode, NativeGameReferences::reference);
+		CarrierGuardedPoints.adapt(node, this::mergedBaseGameCode, nativeRef);
 		// …and a redirect inside a native lambda the carrier replaced with a method reference whose inherited implementation folds in
 		// the lambda's leftover captured value moves onto the reference's call, made in a method the reference is pointed at, and
 		// runs the native lambda's body with the mod's handler at the call.
-		CarrierMethodReferences.adapt(node, this::mergedBaseGameCode, NativeGameReferences::reference, loader());
+		CarrierMethodReferences.adapt(node, this::mergedBaseGameCode, nativeRef, loader());
 		// …and an @Inject at a vanilla call the carrier now makes inside a helper of its own class, whose boolean answer is true
 		// exactly when it made the call, runs on that answer at each of the helper's calls, its @Locals read where the current
 		// method keeps the same values.
-		CarrierHelperResults.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference);
+		CarrierHelperResults.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		FabricClientMixinAnchors.adapt(node, this::mergedBaseNodeWithCode);
 		// …and a redirect of a vanilla call the carrier now makes through a method of its own (its inherited implementation
 		// makes the vanilla call) moves onto that method, running its implementation with the handler where it is inherited —
 		// one handler for every method it is bound to, when each of them lost the call to the same carrier call (a bed's
 		// occupancy write in the sleep start and in the wake-up lambda). After the client anchors: an empty redirect they turn
 		// into skipping the carrier's call keeps that meaning.
-		CarrierDefaultChains.adapt(node, this::mergedBaseGameCode, NativeGameReferences::reference);
+		CarrierDefaultChains.adapt(node, this::mergedBaseGameCode, nativeRef);
 		MixinSpriteLoaderCallbackAdapter.adapt(node, this::mergedBaseNodeWithCode);
 		MixinKeyActionAdapter.adapt(node, this::mergedBaseGameCode);
 		MixinStructurePlacementAdapter.adapt(node, this::mergedBaseNodeWithCode);
@@ -520,7 +527,7 @@ public final class ForbricMixinService
 		// …and a RETURN ordinal counted on the native body names the return of the current body that is the same way out
 		// (the last stays the last; an early one is the one the same test decides), when the base added or dropped exits.
 		// After the rebind: it reads the injector's final target. Before the native tail: that one reads a TAIL as written.
-		MixinReturnOrdinals.adapt(node, this::mergedBaseGameCode);
+		MixinReturnOrdinals.adapt(node, this::mergedBaseGameCode, nativeRef);
 		// …and a NeoForge mod's TAIL on a method whose early returns the kernel restored keeps every
 		// return its own loader's folded body sent there. After the rebind: it reads the injector's final target.
 		MixinNativeTail.adapt(node, this::mergedBaseNodeWithCode);

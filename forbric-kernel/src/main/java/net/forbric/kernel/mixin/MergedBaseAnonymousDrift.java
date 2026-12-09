@@ -27,71 +27,96 @@ import java.util.Set;
  * class before vanilla's renumbers every later one, and the base has one class per name — so
  * {@code ByteBufCodecs$13} on this base is a different codec from vanilla's, whose body now lives at
  * {@code $12}. A mixin targeting {@code ByteBufCodecs$13} applies cleanly, every anchor resolves, and its
- * injections bind to unrelated code. Nothing else can see that.
+ * injections bind to unrelated code. Nothing else can see that. A reordering can also SWAP two numbers:
+ * {@code ItemStack$1} is vanilla's optional item codec and the base's non-empty wrapper, {@code $2} the other way round.
  *
  * <p>Three buckets, derived from vanilla and the raw base (NeoForge's patched game) by
- * {@code MergedBaseAnonymousDriftTest}; the merged base of Forbric &le; 0.3.x gave the same RELOCATED and RESHAPED sets. The
- * identity of an anonymous class is its superclass plus its non-{@code <init>} method set, and a patch may ADD
- * methods to it (NeoForge gives {@code MappedRegistry$2} data-map accessors): {@code $N} still holds vanilla's
- * class while every vanilla method is there. Only a vanilla method that is GONE from {@code $N} says otherwise:
+ * {@code MergedBaseAnonymousDriftTest}, which says how in full. A superclass and a method set are not enough to tell
+ * which class a name holds: two codecs of one outer class that implement the same interface have the same erased
+ * methods. What javac recorded about where the class was written does tell them apart — the method that encloses it
+ * and the locals it captures — and, where those are the same too, the members its bodies reference. A class at its
+ * own number that still holds vanilla's (that enclosing method and those captures, every vanilla method, whatever a
+ * patch added) keeps the name, unless another vanilla class's exact copy is there:
  * <ul>
- *   <li>{@link #RELOCATED}: vanilla's method set exists at another {@code $M} of the same outer class — the
- *       candidates are listed, several when the body is duplicated.</li>
- *   <li>{@link #RESHAPED}: vanilla's method set exists nowhere in the outer class any more (a real method lost,
- *       or the superclass changed).</li>
- *   <li>{@link #CAPTURE_ONLY}: same methods, only the constructor descriptor or the captured {@code val$}
- *       fields differ. Pinned for the record, never flagged — chat_heads targets {@code ChatComponent$1} this way
- *       and its anchors are exactly where vanilla put them.</li>
+ *   <li>{@link #RELOCATED}: vanilla's class is at another {@code $M} of the same outer class — the candidates are
+ *       listed, several only when nothing javac recorded tells them apart (a body compiled twice).</li>
+ *   <li>{@link #RESHAPED}: no class of the outer class holds vanilla's any more (a vanilla method lost, or the
+ *       superclass changed).</li>
+ *   <li>{@link #CAPTURE_ONLY}: the same class at the same number, only the constructor descriptor or the captured
+ *       {@code val$} fields differ. Pinned for the record, never flagged — chat_heads targets {@code ChatComponent$1}
+ *       this way (NeoForge dropped one of its captures) and its anchors are exactly where vanilla put them.</li>
  * </ul>
- * {@link MixinFit} adds a SOFT unresolved anchor for a {@code @Mixin} target in the first two sets: listed in
- * the reason, PARTIAL at most, never UNFIT — so nothing that works today is dropped, and the adapter names the
- * mod and where vanilla's body went.
+ * The numbers are vanilla's, the ones a mod built against vanilla names. A mod built against NeoForge's game names the
+ * base's own numbers, and is never moved or flagged ({@link MixinAnonymousRetarget#compiledAgainstVanillaNumbers}).
+ * {@link MixinAnonymousRetarget} moves a vanilla-numbered mixin to a single home; {@link MixinFit} adds a SOFT unresolved
+ * anchor for one it cannot move off a target in the first two sets: listed in the reason, PARTIAL at most, never UNFIT
+ * — so nothing that works today is dropped, and the adapter names the mod and where vanilla's body went.
  */
 public final class MergedBaseAnonymousDrift {
 	public static final Map<String, List<String>> RELOCATED = Map.ofEntries(
-			Map.entry("net/minecraft/network/codec/ByteBufCodecs$12", List.of("net/minecraft/network/codec/ByteBufCodecs$11", "net/minecraft/network/codec/ByteBufCodecs$19")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$11", List.of("net/minecraft/network/codec/ByteBufCodecs$19")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$12", List.of("net/minecraft/network/codec/ByteBufCodecs$11")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$13", List.of("net/minecraft/network/codec/ByteBufCodecs$12")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$14", List.of("net/minecraft/network/codec/ByteBufCodecs$20")),
-			Map.entry("net/minecraft/network/codec/ByteBufCodecs$15", List.of("net/minecraft/network/codec/ByteBufCodecs$13", "net/minecraft/network/codec/ByteBufCodecs$21", "net/minecraft/network/codec/ByteBufCodecs$25")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$15", List.of("net/minecraft/network/codec/ByteBufCodecs$21")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$16", List.of("net/minecraft/network/codec/ByteBufCodecs$22")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$17", List.of("net/minecraft/network/codec/ByteBufCodecs$23")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$18", List.of("net/minecraft/network/codec/ByteBufCodecs$24")),
-			Map.entry("net/minecraft/network/codec/ByteBufCodecs$19", List.of("net/minecraft/network/codec/ByteBufCodecs$13", "net/minecraft/network/codec/ByteBufCodecs$21", "net/minecraft/network/codec/ByteBufCodecs$25")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$19", List.of("net/minecraft/network/codec/ByteBufCodecs$13")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$20", List.of("net/minecraft/network/codec/ByteBufCodecs$14")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$21", List.of("net/minecraft/network/codec/ByteBufCodecs$15")),
-			Map.entry("net/minecraft/network/codec/ByteBufCodecs$22", List.of("net/minecraft/network/codec/ByteBufCodecs$16", "net/minecraft/network/codec/ByteBufCodecs$18", "net/minecraft/network/codec/ByteBufCodecs$4", "net/minecraft/network/codec/ByteBufCodecs$5", "net/minecraft/network/codec/ByteBufCodecs$6")),
-			Map.entry("net/minecraft/network/codec/ByteBufCodecs$23", List.of("net/minecraft/network/codec/ByteBufCodecs$13", "net/minecraft/network/codec/ByteBufCodecs$21", "net/minecraft/network/codec/ByteBufCodecs$25")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$22", List.of("net/minecraft/network/codec/ByteBufCodecs$16")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$23", List.of("net/minecraft/network/codec/ByteBufCodecs$25")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$24", List.of("net/minecraft/network/codec/ByteBufCodecs$26")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$25", List.of("net/minecraft/network/codec/ByteBufCodecs$27")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$26", List.of("net/minecraft/network/codec/ByteBufCodecs$28")),
-			Map.entry("net/minecraft/network/codec/ByteBufCodecs$27", List.of("net/minecraft/network/codec/ByteBufCodecs$29", "net/minecraft/network/codec/ByteBufCodecs$30")),
-			Map.entry("net/minecraft/network/codec/ByteBufCodecs$28", List.of("net/minecraft/network/codec/ByteBufCodecs$29", "net/minecraft/network/codec/ByteBufCodecs$30")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$27", List.of("net/minecraft/network/codec/ByteBufCodecs$29")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$28", List.of("net/minecraft/network/codec/ByteBufCodecs$30")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$29", List.of("net/minecraft/network/codec/ByteBufCodecs$31")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$30", List.of("net/minecraft/network/codec/ByteBufCodecs$32")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$31", List.of("net/minecraft/network/codec/ByteBufCodecs$33")),
 			Map.entry("net/minecraft/network/codec/ByteBufCodecs$32", List.of("net/minecraft/network/codec/ByteBufCodecs$17")),
-			Map.entry("net/minecraft/network/codec/ByteBufCodecs$33", List.of("net/minecraft/network/codec/ByteBufCodecs$16", "net/minecraft/network/codec/ByteBufCodecs$18", "net/minecraft/network/codec/ByteBufCodecs$4", "net/minecraft/network/codec/ByteBufCodecs$5", "net/minecraft/network/codec/ByteBufCodecs$6")),
-			Map.entry("net/minecraft/server/commands/FunctionCommand$1", List.of("net/minecraft/server/commands/FunctionCommand$2", "net/minecraft/server/commands/FunctionCommand$3", "net/minecraft/server/commands/FunctionCommand$4", "net/minecraft/server/commands/FunctionCommand$5")),
+			Map.entry("net/minecraft/network/codec/ByteBufCodecs$33", List.of("net/minecraft/network/codec/ByteBufCodecs$18")),
+			Map.entry("net/minecraft/server/commands/FunctionCommand$1", List.of("net/minecraft/server/commands/FunctionCommand$2")),
+			Map.entry("net/minecraft/server/commands/FunctionCommand$2", List.of("net/minecraft/server/commands/FunctionCommand$3")),
+			Map.entry("net/minecraft/server/commands/FunctionCommand$3", List.of("net/minecraft/server/commands/FunctionCommand$4")),
+			Map.entry("net/minecraft/server/commands/FunctionCommand$4", List.of("net/minecraft/server/commands/FunctionCommand$5")),
 			Map.entry("net/minecraft/server/commands/FunctionCommand$5", List.of("net/minecraft/server/commands/FunctionCommand$1")),
-			Map.entry("net/minecraft/util/BoundedFloatFunction$2", List.of("net/minecraft/util/BoundedFloatFunction$1")));
+			Map.entry("net/minecraft/util/BoundedFloatFunction$1", List.of("net/minecraft/util/BoundedFloatFunction$2")),
+			Map.entry("net/minecraft/util/BoundedFloatFunction$2", List.of("net/minecraft/util/BoundedFloatFunction$1")),
+			Map.entry("net/minecraft/world/item/ItemStack$1", List.of("net/minecraft/world/item/ItemStack$2")),
+			Map.entry("net/minecraft/world/item/ItemStack$2", List.of("net/minecraft/world/item/ItemStack$1")));
 
 	public static final Set<String> RESHAPED = Set.of(
-			"net/minecraft/data/recipes/RecipeProvider$Runner$1",
-			"net/minecraft/network/codec/ByteBufCodecs$31");
+			"net/minecraft/data/recipes/RecipeProvider$Runner$1");
 
 	public static final Set<String> CAPTURE_ONLY = Set.of(
 			"net/minecraft/client/gui/components/ChatComponent$1",
 			"net/minecraft/locale/Language$1",
-			"net/minecraft/network/codec/ByteBufCodecs$11",
 			"net/minecraft/network/protocol/common/custom/CustomPacketPayload$1",
 			"net/minecraft/resources/RegistryDataLoader$1",
-			"net/minecraft/server/commands/FunctionCommand$3",
-			"net/minecraft/util/BoundedFloatFunction$1",
 			"net/minecraft/world/item/Item$TooltipContext$2",
-			"net/minecraft/world/item/ItemStack$1",
-			"net/minecraft/world/item/ItemStack$2",
 			"net/minecraft/world/level/block/entity/SpawnerBlockEntity$1");
 
+	private static final Map<String, String> VANILLA_BY_HOME = vanillaByHome();
+
+	private static Map<String, String> vanillaByHome() {
+		Map<String, String> out = new java.util.HashMap<>();
+		for (Map.Entry<String, List<String>> entry : RELOCATED.entrySet()) {
+			if (entry.getValue().size() == 1) out.put(entry.getValue().get(0), entry.getKey());
+		}
+		return Map.copyOf(out);
+	}
+
 	private MergedBaseAnonymousDrift() {
+	}
+
+	/**
+	 * The vanilla anonymous class whose body this base uniquely placed at {@code baseInternalName}, or {@code null} when
+	 * {@code baseInternalName} is not the single home of a relocated vanilla class.
+	 */
+	public static String vanillaNameOf(String baseInternalName) {
+		return baseInternalName == null ? null : VANILLA_BY_HOME.get(baseInternalName);
 	}
 
 	/** Whether {@code internalName} is a renumbered or reshaped anonymous class. */

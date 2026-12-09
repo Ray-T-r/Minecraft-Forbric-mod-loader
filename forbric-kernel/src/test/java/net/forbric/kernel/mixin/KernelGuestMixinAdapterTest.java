@@ -447,7 +447,8 @@ class KernelGuestMixinAdapterTest {
 	}
 
 	/**
-	 * A mixin on {@code ByteBufCodecs$15}, which the merge renumbered into three candidates, so nothing can move it.
+	 * A mixin on {@code ByteBufCodecs$15}, whose vanilla body this base renumbered to a class this resolver does not
+	 * carry, so nothing can move it.
 	 * Every handler then binds — to the unrelated class that now carries that name — and the final-class check
 	 * sees all of them attached. That is the evidence for "the anchors resolved", which is all it may discharge;
 	 * the drift is a question about WHICH class, and it has to survive the attachment.
