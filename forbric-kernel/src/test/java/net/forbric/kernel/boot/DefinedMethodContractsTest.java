@@ -146,6 +146,41 @@ class DefinedMethodContractsTest {
         assertFalse(DefinedMethodContracts.validatesTransparentDispatch(receiver,contract(bytes(ObjectIdentity.class),"self")),"the actual concrete callee is unobserved");DefinedMethodContracts.observe(loader,child,childBytes);assertTrue(DefinedMethodContracts.validatesTransparentDispatch(receiver,contract(bytes(ObjectIdentity.class),"self")));assertTrue(ObjectIdentity.class.getMethod("self").invoke(receiver)==receiver);
     }
 
+    @Test void observerBodyWithIntToFloatConversionAnalyzesWithoutError() {
+        String name = "fixture/contracts/IntToFloatObserver";
+        String ci = "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;";
+        ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+        writer.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+        constructor(writer, "java/lang/Object");
+        var host = writer.visitMethod(Opcodes.ACC_PUBLIC, "tick", "(I)V", null, null);
+        host.visitCode();
+        host.visitVarInsn(Opcodes.ALOAD, 0);
+        host.visitVarInsn(Opcodes.ILOAD, 1);
+        host.visitInsn(Opcodes.ACONST_NULL);
+        host.visitMethodInsn(Opcodes.INVOKESPECIAL, name, "handler$obs", "(I" + ci + ")V", false);
+        host.visitInsn(Opcodes.RETURN);
+        host.visitMaxs(0, 0);
+        host.visitEnd();
+        var obs = writer.visitMethod(Opcodes.ACC_PRIVATE, "handler$obs", "(I" + ci + ")V", null, null);
+        obs.visitAnnotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;", true).visit("mixin", "fixture.ObsMixin");
+        obs.visitCode();
+        obs.visitVarInsn(Opcodes.ILOAD, 1);
+        obs.visitInsn(Opcodes.I2F);
+        obs.visitLdcInsn(0.5f);
+        obs.visitInsn(Opcodes.FMUL);
+        obs.visitVarInsn(Opcodes.ILOAD, 1);
+        obs.visitInsn(Opcodes.I2F);
+        obs.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Math", "max", "(FF)F", false);
+        obs.visitInsn(Opcodes.POP);
+        obs.visitInsn(Opcodes.RETURN);
+        obs.visitMaxs(0, 0);
+        obs.visitEnd();
+        writer.visitEnd();
+        ClassNode node = parse(writer.toByteArray());
+        var woven = DefinedMethodContracts.woven(node, method(node, "tick"));
+        assertTrue(woven.observers().size() == 1, "observer using I2F must be analyzed and recognized");
+    }
+
     public static class IdentityRoot { public IdentityRoot self(){return this;} }
     public static class PrivateIdentity {private Object self(){return this;}}
     public static class ExposedIdentity extends PrivateIdentity {public Object self(){return this;}}

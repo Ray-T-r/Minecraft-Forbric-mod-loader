@@ -579,7 +579,7 @@ public final class DefinedMethodContracts {
         @Override public TypeSet unaryOperation(AbstractInsnNode insn, TypeSet value) {
             return switch (insn.getOpcode()) {
                 case Opcodes.LNEG, Opcodes.DNEG, Opcodes.I2L, Opcodes.I2D, Opcodes.F2L, Opcodes.F2D, Opcodes.L2D, Opcodes.D2L -> TypeSet.TWO;
-                case Opcodes.INEG, Opcodes.FNEG, Opcodes.IINC, Opcodes.L2I, Opcodes.L2F, Opcodes.F2I, Opcodes.D2I, Opcodes.D2F,
+                case Opcodes.INEG, Opcodes.FNEG, Opcodes.IINC, Opcodes.I2F, Opcodes.L2I, Opcodes.L2F, Opcodes.F2I, Opcodes.D2I, Opcodes.D2F,
                      Opcodes.I2B, Opcodes.I2C, Opcodes.I2S, Opcodes.NEWARRAY, Opcodes.ARRAYLENGTH, Opcodes.INSTANCEOF -> TypeSet.ONE;
                 case Opcodes.GETFIELD -> TypeSet.of(Type.getType(((FieldInsnNode) insn).desc));
                 case Opcodes.ANEWARRAY -> TypeSet.of(Type.getObjectType(((TypeInsnNode) insn).desc));
