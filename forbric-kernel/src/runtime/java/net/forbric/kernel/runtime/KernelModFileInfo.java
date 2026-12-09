@@ -49,8 +49,10 @@ import net.neoforged.neoforgespi.language.IModInfo;
  * the same key.
  *
  * <p>It is FML's own {@code ModFileInfo}, allocated without its constructor, for the reason {@link KernelModInfo} gives;
- * every public method {@code ModFileInfo} declares is answered here. {@link #getLicense()} and {@link #getIssueURL()}
- * answer the file's {@code license} and {@code issueTrackerURL}, as the constructor this skips would have read them.
+ * every public method {@code ModFileInfo} declares is answered here. {@link #getLicense()}, {@link #getIssueURL()},
+ * {@link #showAsResourcePack()} and {@link #showAsDataPack()} answer the file's {@code license},
+ * {@code issueTrackerURL}, {@code showAsResourcePack} and {@code showAsDataPack}, as the constructor this skips would
+ * have read them.
  */
 public final class KernelModFileInfo extends ModFileInfo {
 	private String modId;
@@ -61,6 +63,8 @@ public final class KernelModFileInfo extends ModFileInfo {
 	private boolean shared;
 	private String license;
 	private URL issueURL;
+	private boolean showAsResourcePack;
+	private boolean showAsDataPack;
 
 	/**
 	 * The owning file of the mod {@code owner} will hold.
@@ -103,6 +107,8 @@ public final class KernelModFileInfo extends ModFileInfo {
 		self.shared = shared;
 		self.license = self.<Object>getConfigElement("license").orElse(null) instanceof String declared ? declared : "";
 		self.issueURL = FmlDeclaredValues.url(self.getConfigElement("issueTrackerURL").orElse(null)).orElse(null);
+		self.showAsResourcePack = self.<Object>getConfigElement("showAsResourcePack").orElse(null) instanceof Boolean flag && flag;
+		self.showAsDataPack = self.<Object>getConfigElement("showAsDataPack").orElse(null) instanceof Boolean flag && flag;
 		file.setModFileInfo(self);
 		return self;
 	}
@@ -209,16 +215,24 @@ public final class KernelModFileInfo extends ModFileInfo {
 		return List.of();
 	}
 
-	/** False, as before. A kernel container is not a resource pack source in its own right. */
+	/**
+	 * Whether the file's top-level {@code neoforge.mods.toml} declares {@code showAsResourcePack = true}, defaulting to
+	 * {@code false} (and {@code false} for non-boolean values or with {@code -Dforbric.fileConfigElements=off}), as
+	 * {@code ModFileInfo}'s constructor reads it.
+	 */
 	@Override
 	public boolean showAsResourcePack() {
-		return false;
+		return showAsResourcePack;
 	}
 
-	/** False, as before. */
+	/**
+	 * Whether the file's top-level {@code neoforge.mods.toml} declares {@code showAsDataPack = true}, defaulting to
+	 * {@code false} (and {@code false} for non-boolean values or with {@code -Dforbric.fileConfigElements=off}), as
+	 * {@code ModFileInfo}'s constructor reads it.
+	 */
 	@Override
 	public boolean showAsDataPack() {
-		return false;
+		return showAsDataPack;
 	}
 
 	@Override

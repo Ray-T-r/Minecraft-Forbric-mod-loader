@@ -16,15 +16,26 @@
 
 package net.forbric.kernel.boot;
 
+import java.io.InputStream;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.jar.Attributes;
+import java.util.jar.Manifest;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 import net.forbric.api.Ecosystem;
+import net.forbric.kernel.discovery.ForbricModDiscoverer;
+import net.forbric.kernel.metadata.forge.ForgeModEntry;
+import net.forbric.kernel.metadata.forge.ForgeModsToml;
+import net.forbric.kernel.metadata.forge.ModsTomlParser;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
 
@@ -65,19 +76,50 @@ public final class KernelClientPacks {
 	public static void addTo(Object packRepository, ClassLoader cl, List<Path> jars, Collection<Path> carriers) {
 		if (packRepository == null || jars == null || jars.isEmpty()) return;
 		try {
-			List<Path> packJars = new ArrayList<>();
+			List<Path> groupedJars = new ArrayList<>();
+			List<Path> standaloneJars = new ArrayList<>();
+			List<StandalonePackSpec> standaloneSpecs = new ArrayList<>();
+			Set<String> seenStandaloneIds = new LinkedHashSet<>();
+
 			for (Path jar : jars) {
-				if (carriesClientAssets(jar)) packJars.add(jar);
+				if (!carriesClientAssets(jar)) continue;
+				boolean isCarrier = carriers != null && carriers.contains(jar);
+				StandalonePackSpec spec = standalonePackSpec(jar, isCarrier);
+				if (spec != null) {
+					if (seenStandaloneIds.add(spec.id())) {
+						standaloneJars.add(jar);
+						standaloneSpecs.add(spec);
+					} else {
+						ForbricLog.debug("[Forbric/ClientPacks] skipping duplicate standalone resource pack id %s from %s",
+								spec.id(), jar.getFileName());
+					}
+				} else {
+					groupedJars.add(jar);
+				}
 			}
-			if (packJars.isEmpty()) {
+			if (groupedJars.isEmpty() && standaloneJars.isEmpty()) {
 				ForbricLog.debug("[Forbric/ClientPacks] no ecosystem jar carries client resources — nothing to serve");
 				return;
 			}
 
-			// Decided once per jar: both the child pass and the flat fallback below build from the same answer.
+			// Jars declaring showAsResourcePack=true are emitted as standalone, visible, optional top-level packs
+			// (matching native ResourcePackLoader.packFinder) and never merged into forbric/mod_resources.
+			List<Object> standalonePacks = new ArrayList<>();
+			List<String> standaloneIds = new ArrayList<>();
+			for (int i = 0; i < standaloneJars.size(); i++) {
+				Path jar = standaloneJars.get(i);
+				StandalonePackSpec spec = standaloneSpecs.get(i);
+				Object pack = buildStandalonePack(cl, spec.id(), jar, spec.firstModId(), spec.versions());
+				if (pack != null) {
+					standalonePacks.add(pack);
+					standaloneIds.add(spec.id());
+				}
+			}
+
+			// Decided once per grouped jar: both the child pass and the flat fallback below build from the same answer.
 			List<Boolean> vanillaReader = new ArrayList<>();
 			int routedToVanilla = 0;
-			for (Path jar : packJars) {
+			for (Path jar : groupedJars) {
 				boolean vanilla = readsItsMetadataTheVanillaWay(jar, carriers != null && carriers.contains(jar));
 				vanillaReader.add(vanilla);
 				if (vanilla) routedToVanilla++;
@@ -85,8 +127,8 @@ public final class KernelClientPacks {
 
 			List<Object> packs = new ArrayList<>();
 			List<String> ids = new ArrayList<>();
-			for (int i = 0; i < packJars.size(); i++) {
-				Path jar = packJars.get(i);
+			for (int i = 0; i < groupedJars.size(); i++) {
+				Path jar = groupedJars.get(i);
 				String id = "forbric/" + stripExtension(jar.getFileName().toString());
 				Object pack = buildPack(cl, id, jar, true, vanillaReader.get(i));
 				if (pack != null) {
@@ -94,10 +136,10 @@ public final class KernelClientPacks {
 					ids.add(id);
 				}
 			}
-			if (packs.isEmpty()) return;
+			if (packs.isEmpty() && standalonePacks.isEmpty()) return;
 
-			// One VISIBLE parent holding the mod packs as hidden children, which is the shape a genuine instance
-			// has. Each mod pack used to be served on its own as required + fixed + TOP: applied always, listed
+			// One VISIBLE parent holding the non-standalone mod packs as hidden children, which is the shape a genuine
+			// instance has. Each mod pack used to be served on its own as required + fixed + TOP: applied always, listed
 			// never, and above everything — so a player's OWN resource pack could not override a mod's texture,
 			// at all, by any means. The parent is required (the assets still always apply) but NOT fixed, so it
 			// can be dragged below a pack the player added.
@@ -105,44 +147,113 @@ public final class KernelClientPacks {
 			// Its id is the kernel's own. The NeoForge carrier already publishes a "mod_resources" parent of its
 			// own — empty, because its mod-file list is not what the kernel loads from — and two packs sharing an
 			// id silently collapse into one inside PackRepository's map.
-			Object parent = buildParentPack(cl, packs);
-			List<Object> source;
-			// What the source EMITS and what the log REPORTS are different lists on the parent path: one pack goes
-			// to the repository, and `ids` stays the children it carries, which is what a reader needs to see.
-			String describedAs;
-			if (parent != null) {
-				source = List.of(parent);
-				describedAs = "ForbricKernelClientPackSource" + List.of(PARENT_ID);
-			} else {
-				// No parent, so nothing carries "required" for the set — and the children were built without it.
-				// Serving them as they stand would apply NONE of them. Rebuild them the old way instead: each one
-				// required and fixed, which costs the player the ability to override a mod texture but costs them
-				// no textures.
-				packs = new ArrayList<>();
-				ids = new ArrayList<>();
-				for (int i = 0; i < packJars.size(); i++) {
-					Path jar = packJars.get(i);
-					String id = "forbric/" + stripExtension(jar.getFileName().toString());
-					Object pack = buildPack(cl, id, jar, false, vanillaReader.get(i));
-					if (pack != null) {
-						packs.add(pack);
-						ids.add(id);
+			List<Object> source = new ArrayList<>();
+			List<String> emittedIds = new ArrayList<>();
+			if (!packs.isEmpty()) {
+				Object parent = buildParentPack(cl, packs);
+				if (parent != null) {
+					source.add(parent);
+					emittedIds.add(PARENT_ID);
+				} else {
+					// No parent, so nothing carries "required" for the grouped set — and the children were built without
+					// it. Serving them as they stand would apply NONE of them. Rebuild only the grouped jars flat instead;
+					// standalone showAsResourcePack packs remain standalone and optional.
+					packs = new ArrayList<>();
+					ids = new ArrayList<>();
+					for (int i = 0; i < groupedJars.size(); i++) {
+						Path jar = groupedJars.get(i);
+						String id = "forbric/" + stripExtension(jar.getFileName().toString());
+						Object pack = buildPack(cl, id, jar, false, vanillaReader.get(i));
+						if (pack != null) {
+							packs.add(pack);
+							ids.add(id);
+						}
 					}
+					source.addAll(packs);
+					emittedIds.addAll(ids);
 				}
-				source = packs;
-				describedAs = "ForbricKernelClientPackSource" + ids;
 			}
+			source.addAll(standalonePacks);
+			emittedIds.addAll(standaloneIds);
+			if (source.isEmpty()) return;
+
+			// What the source EMITS and what the log REPORTS differ on the grouped parent path: the parent pack goes
+			// to the repository, and `ids` stays the children it carries, which is what a reader needs to see.
+			String describedAs = "ForbricKernelClientPackSource" + emittedIds;
 			gameSide(cl).getMethod("addSource", Object.class, List.class, String.class)
 					.invoke(null, packRepository, source, describedAs);
 			// Read, not routed: a routed jar vanilla's reader returned nothing for is served through NeoForge's, and
 			// counting the routing would hide exactly the pack whose loader's hooks on that reader never ran.
-			ForbricLog.info("[Forbric/ClientPacks] served %d ecosystem asset pack(s) to the client PackRepository "
-					+ "(forced-compatible, %d of the %d routed to vanilla's Pack.readPackMetadata read by it), %d of them "
-					+ "declaring overlays: %s", ids.size(), readByVanilla(cl, packs), routedToVanilla,
-					withOverlays(cl, packs), ids);
+			if (standaloneIds.isEmpty()) {
+				ForbricLog.info("[Forbric/ClientPacks] served %d ecosystem asset pack(s) to the client PackRepository "
+						+ "(forced-compatible, %d of the %d routed to vanilla's Pack.readPackMetadata read by it), %d of them "
+						+ "declaring overlays: %s", ids.size(), readByVanilla(cl, packs), routedToVanilla,
+						withOverlays(cl, packs), ids);
+			} else {
+				ForbricLog.info("[Forbric/ClientPacks] served %d ecosystem asset pack(s) and %d standalone "
+						+ "showAsResourcePack pack(s) via %s (forced-compatible, %d of the %d routed to vanilla's "
+						+ "Pack.readPackMetadata read by it), %d of them declaring overlays: %s",
+						ids.size(), standaloneIds.size(), describedAs, readByVanilla(cl, packs), routedToVanilla,
+						withOverlays(cl, packs), ids);
+			}
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/ClientPacks] could not serve ecosystem assets to the client PackRepository "
 					+ "(ecosystem shaders/textures will be missing)");
+		}
+	}
+
+	/** Metadata for a NeoForge jar declaring top-level {@code showAsResourcePack = true}. */
+	record StandalonePackSpec(String id, String firstModId, String versions) {}
+
+	/**
+	 * Returns the NeoForge standalone pack identity ({@code mod/<modids>} per {@code ResourcePackLoader.getPackName})
+	 * when {@code jar} is owned by NeoForge and its {@code META-INF/neoforge.mods.toml} declares top-level
+	 * {@code showAsResourcePack = true}; otherwise {@code null}.
+	 */
+	static StandalonePackSpec standalonePackSpec(Path jar, boolean carrier) {
+		if (jar == null || !Files.isRegularFile(jar)) return null;
+		try (ZipFile zip = new ZipFile(jar.toFile())) {
+			ZipEntry tomlEntry = zip.getEntry(ForbricModDiscoverer.NEOFORGE_MANIFEST);
+			if (tomlEntry == null) return null;
+			ForgeModsToml toml;
+			try (InputStream in = zip.getInputStream(tomlEntry)) {
+				toml = ModsTomlParser.parse(in);
+			}
+			Object flag = toml.getConfigElements().get("showAsResourcePack");
+			if (!(flag instanceof Boolean show) || !show) return null;
+
+			// Only jars owned by NeoForge follow neoforge.mods.toml's showAsResourcePack (a universal jar arbitrated
+			// to Fabric is loaded by Fabric, and a carrier is never put to MultiLoaderArbiter).
+			if (!carrier && !MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE)) return null;
+
+			String jarVersion = readJarImplementationVersion(zip);
+			List<String> modIds = new ArrayList<>();
+			List<String> versions = new ArrayList<>();
+			for (ForgeModEntry mod : toml.getMods()) {
+				String modId = mod.getModId();
+				if (modId == null || modId.isBlank()) continue;
+				modIds.add(modId);
+				String resolved = ModsTomlParser.resolveVersion(mod.getVersion(), jarVersion);
+				versions.add(resolved == null || resolved.isBlank() ? "0.0NONE" : resolved);
+			}
+			if (modIds.isEmpty()) return null;
+			return new StandalonePackSpec("mod/" + String.join(",", modIds), modIds.getFirst(),
+					String.join(",", versions));
+		} catch (Throwable unreadable) {
+			Caught.warn(unreadable, "[Forbric/ClientPacks] could not inspect %s for showAsResourcePack; grouping it "
+					+ "under %s", jar.getFileName(), PARENT_ID);
+			return null;
+		}
+	}
+
+	private static String readJarImplementationVersion(ZipFile zip) {
+		ZipEntry manifestEntry = zip.getEntry("META-INF/MANIFEST.MF");
+		if (manifestEntry == null) return null;
+		try (InputStream in = zip.getInputStream(manifestEntry)) {
+			return new Manifest(in).getMainAttributes().getValue(Attributes.Name.IMPLEMENTATION_VERSION);
+		} catch (Throwable unreadable) {
+			Caught.expected(unreadable);
+			return null;
 		}
 	}
 
@@ -188,6 +299,14 @@ public final class KernelClientPacks {
 			throws Exception {
 		return gameSide(cl).getMethod("buildPack", String.class, Path.class, boolean.class, boolean.class)
 				.invoke(null, id, jar, asChild, vanillaReader);
+	}
+
+	/** One visible, optional top-level {@code Pack} over a {@code showAsResourcePack=true} jar. */
+	private static Object buildStandalonePack(ClassLoader cl, String id, Path jar, String firstModId, String versions)
+			throws Exception {
+		return gameSide(cl)
+				.getMethod("buildStandalonePack", String.class, Path.class, String.class, String.class)
+				.invoke(null, id, jar, firstModId, versions);
 	}
 
 	/** {@code -Dforbric.vanillaPackMetadata=off} reads every served jar's metadata with NeoForge's reader, as before. */

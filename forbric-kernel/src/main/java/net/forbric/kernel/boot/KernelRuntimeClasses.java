@@ -125,6 +125,7 @@ public final class KernelRuntimeClasses {
 		// policy stays boot-side in KernelClientPacks. See KernelClientPackSource.
 		CLASSES.put("net.forbric.kernel.runtime.KernelClientPackSource", new Entry(Origin.COMPILED, List.of(
 				new Call("buildPack", Object.class, String.class, Path.class, boolean.class, boolean.class),
+				new Call("buildStandalonePack", Object.class, String.class, Path.class, String.class, String.class),
 				new Call("buildParentPack", Object.class, String.class, List.class),
 				new Call("withOverlays", int.class, List.class),
 				new Call("addSource", void.class, Object.class, List.class, String.class))));

@@ -52,6 +52,8 @@ test	net.forbric.kernel.boot.KernelBundledMixinExtrasStagedTest	[1] true	[fixtur
 test	net.forbric.kernel.boot.KernelBundledMixinExtrasStagedTest	[2] false	[fixture:third-party] stage the popular compatibility pack and the boot jar (or set fixture overrides): $ROOT/forbric-kernel/build/compat-inputs/popular/mods/badpackets-forge-0.12.2.jar, $ROOT/forbric
 test	net.forbric.kernel.boot.KernelBusSupportTest	theCarrierStillOffersEveryBusBuilderCallMakeModBusMakes()	[fixture:staged] staged NeoForge carrier absent
 test	net.forbric.kernel.boot.KernelBusSupportTest	theModBusMarkerInterfaceStillExists()	[fixture:staged] staged NeoForge carrier absent
+test	net.forbric.kernel.boot.KernelClientPacksShowAsResourcePackTest	missingOrCorruptPackMcmetaOnShowAsResourcePackReportsBrokenResourcesAndOmitsPack()	[fixture:staged] staged game jars absent: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
+test	net.forbric.kernel.boot.KernelClientPacksShowAsResourcePackTest	realPackRepositoryReceivesVisibleOptionalStandalonePackAndExcludesItFromParent()	[fixture:staged] staged game jars absent: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.boot.KernelEventSubscribersGenuineBaseTest	theSubscriberClassIsInitialisedOnAModloadingWorker()	[fixture:staged] the genuine NeoForge base or its carrier is absent: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.boot.KernelEventSubscribersGenuineBaseTest	theSubscriberClassIsInitialisedWithItsOwnModActive()	[fixture:staged] the genuine NeoForge base or its carrier is absent: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.boot.KernelEventSubscribersGenuineBaseTest	theSummaryGateM4CanaryReadsIsPrintedWithoutMinecraftForge()	[fixture:staged] the genuine NeoForge base or its carrier is absent: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
@@ -1563,6 +1565,9 @@ test	net.forbric.kernel.runtime.KernelItemDamageTest	theValueTheHandlerWasHanded
 test	net.forbric.kernel.runtime.KernelKeyMappingMapTest	theViewGroupsTheMappingsByTheirCurrentKey()	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
 test	net.forbric.kernel.runtime.KernelLootModifiersTest	switchedOffTheOriginalManagerIsHandedBack()	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
 test	net.forbric.kernel.runtime.KernelLootModifiersTest	theViewHidesEveryLegacyIndexAndNothingElse()	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
+test	net.forbric.kernel.runtime.KernelModFileInfoShowAsTest	multiModSharedFileReportsTheFilesShowAsFlagsToEveryMod()	[fixture:staged] staged carrier absent
+test	net.forbric.kernel.runtime.KernelModFileInfoShowAsTest	showAsFlagsAnswerTrueWhenDeclaredTrueInTopLevelToml()	[fixture:staged] staged carrier absent
+test	net.forbric.kernel.runtime.KernelModFileInfoShowAsTest	showAsFlagsDefaultToFalseWhenOmittedFalseNonBooleanOrConfigElementsOff()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelModFileInfoVersionTest	aDeclaredVersionIsRetainedWithoutAManifestVersion()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelModFileInfoVersionTest	aPalReleaseVersionSupportsItsActualContainsCall()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelModFileInfoVersionTest	fileVersionUsesItsPublishedOwnerRatherThanLaterPresenceMetadata()	[fixture:staged] staged carrier absent
