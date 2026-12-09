@@ -126,15 +126,22 @@ class CarpetMixinAdapterTest {
 	}
 	static List<Integer> opcodes(MethodNode m){List<Integer> out=new java.util.ArrayList<>();for(var i:m.instructions)if(i.getOpcode()>=0)out.add(i.getOpcode());return out;}
 	static int at(MethodNode m,java.util.function.Predicate<MethodInsnNode> call){for(var i:m.instructions)if(i instanceof MethodInsnNode c&&call.test(c))return m.instructions.indexOf(i);return -1;}
-	@Test void blackstoneRunsOnlyAfterTheNativeRegistryDeclinesAnInteraction()throws Exception {
+	/** Exception-throwing test body. */
+	interface Body{void run()throws Exception;}
+	/** {@code body} with the adapter's replay off: the per-handler wraps ({@link MixinFluidReactionAdapter#REPLAY_PROPERTY}). */
+	static void perHandlerWraps(Body body)throws Exception {String old=System.setProperty(MixinFluidReactionAdapter.REPLAY_PROPERTY,"off");
+		try{body.run();}finally{if(old==null)System.clearProperty(MixinFluidReactionAdapter.REPLAY_PROPERTY);else System.setProperty(MixinFluidReactionAdapter.REPLAY_PROPERTY,old);}}
+	/** The per-handler TAIL wrap (the replay off; with it on, {@link MixinFluidReactionReplayTest#carpetsRulesAreReplayedToo}). */
+	@Test void blackstoneRunsOnlyAfterTheNativeRegistryDeclinesAnInteraction()throws Exception {perHandlerWraps(()->{
 		assertTheBaseSplitsPlacementFromANeighbourChange();
 		ClassNode c=mixin(NAMES.get(3));assertEquals(1,adapt(c));
 		MethodNode m=assertKeptAndCopied(c,"receiveFluidToBlackstone");int nativeCall=-1,callback=-1,guard=-1;
 		for(var i:m.instructions){int index=m.instructions.indexOf(i);if(i instanceof MethodInsnNode call){if(call.name.equals("call"))nativeCall=index;if(call.name.endsWith("$forbricOriginal"))callback=index;}if(i.getOpcode()==Opcodes.IFNE)guard=index;}
 		assertTrue(nativeCall<guard&&guard<callback,"the registry first, the rule only where it declined");
 		verify(c);assertEquals(0,adapt(c));
-	}
-	@Test void deepslateUsesTheSelectedWaterInteractionAndPreservesTheOriginalRuleBody()throws Exception {
+	});}
+	/** The per-handler reaction-point wrap (the replay off; with it on, {@link MixinFluidReactionReplayTest#carpetsRulesAreReplayedToo}). */
+	@Test void deepslateUsesTheSelectedWaterInteractionAndPreservesTheOriginalRuleBody()throws Exception {perHandlerWraps(()->{
 		assertTheBaseSplitsPlacementFromANeighbourChange();
 		ClassNode c=mixin(NAMES.get(4));assertEquals(1,adapt(c));
 		MethodNode m=assertKeptAndCopied(c,"receiveFluidToDeepslate");
@@ -144,7 +151,7 @@ class CarpetMixinAdapterTest {
 		assertTrue(0<=reaches&&reaches<rule&&rule<cancelled&&cancelled<registry,"vanilla's walk, the rule, its veto, then the registry: "+List.of(reaches,rule,cancelled,registry));
 		assertNotNull(method(c,"fizz"),"the shadow stays: the rule runs in the liquid block");
 		verify(c);assertEquals(0,adapt(c));
-	}
+	});}
 	/**
 	 * The neighbour-change wrap asks the registry as a whole and never reads its body: a registry whose neighbour local
 	 * moved is served the same. (On the merged base this rule moved into the registries' interaction and refused such a

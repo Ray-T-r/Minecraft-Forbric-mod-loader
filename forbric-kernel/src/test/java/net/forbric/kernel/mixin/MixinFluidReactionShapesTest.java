@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.objectweb.asm.Opcodes;
@@ -20,9 +22,25 @@ import org.objectweb.asm.tree.*;
  *
  * <p>(On the merged base these shapes moved whole to both families' registries, because placement asked MinecraftForge's;
  * that relocation needs MinecraftForge's registry and never runs on NeoForge's base.)
+ *
+ * <p>These are the per-handler wraps, which the adapter writes with its replay off
+ * ({@code -Dforbric.fluidReactionNeighbourChange.replay=off}); every test here runs so. With the replay on (the default)
+ * vanilla's method itself is asked again, and runs the rule at its point however it is written:
+ * {@link MixinFluidReactionReplayTest}.
  */
 @ResourceLock("system-properties")
 class MixinFluidReactionShapesTest {
+	private String replay;
+
+	@BeforeEach void perHandlerWraps() {
+		replay = System.setProperty(MixinFluidReactionAdapter.REPLAY_PROPERTY, "off");
+	}
+
+	@AfterEach void restoreTheReplay() {
+		if (replay == null) System.clearProperty(MixinFluidReactionAdapter.REPLAY_PROPERTY);
+		else System.setProperty(MixinFluidReactionAdapter.REPLAY_PROPERTY, replay);
+	}
+
 	private static final String DEEPSLATE = "LiquidBlock_renewableDeepslateMixin";
 	private static final String FIZZ = "fizz";
 

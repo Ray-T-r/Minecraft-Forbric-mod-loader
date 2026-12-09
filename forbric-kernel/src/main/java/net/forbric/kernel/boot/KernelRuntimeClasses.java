@@ -302,6 +302,9 @@ public final class KernelRuntimeClasses {
 		// Whether vanilla's shouldSpreadLiquid reaches its lava-meets-water reaction for a cell; asked by the neighbour-change
 		// wrap MixinFluidReactionAdapter writes into a guest mixin of LiquidBlock.
 		CLASSES.put("net.forbric.kernel.runtime.KernelFluidReactions", new Entry(Origin.COMPILED, List.of()));
+		// Which of the chained neighbour-change wraps MixinFluidReactionAdapter writes into the Fabric mixins of LiquidBlock
+		// asks vanilla's shouldSpreadLiquid again: the outermost, alone.
+		CLASSES.put("net.forbric.kernel.runtime.KernelFluidReplay", new Entry(Origin.COMPILED, List.of()));
 		// The vanilla-shaped player and Operation a Fabric damage wrap is handed at NeoForge's LivingEntity overload of
 		// ItemStack.hurtAndBreak; called from the outer handler FabricItemDamageMixinAdapter writes into the guest mixin.
 		CLASSES.put("net.forbric.kernel.runtime.KernelItemDamage", new Entry(Origin.COMPILED, List.of()));

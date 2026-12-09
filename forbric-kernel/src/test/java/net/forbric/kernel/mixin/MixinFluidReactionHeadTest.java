@@ -6,6 +6,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.objectweb.asm.ClassReader;
@@ -25,9 +27,24 @@ import net.forbric.kernel.TestFixtures.Fixture;
  * placement asks vanilla's method and whose neighbour change asks NeoForge's registry instead. On the merged base
  * {@code NativeEntryRelay} served these handlers; on NeoForge's base it planned nothing, so without this wrap both run on
  * placement alone.
+ *
+ * <p>These are the per-handler wraps, which the adapter writes with its replay off
+ * ({@code -Dforbric.fluidReactionNeighbourChange.replay=off}); every test here runs so. With the replay on (the default)
+ * the same handlers are served by asking vanilla's method again: {@link MixinFluidReactionReplayTest}.
  */
 @ResourceLock("system-properties")
 class MixinFluidReactionHeadTest {
+	private String replay;
+
+	@BeforeEach void perHandlerWraps() {
+		replay = System.setProperty(MixinFluidReactionAdapter.REPLAY_PROPERTY, "off");
+	}
+
+	@AfterEach void restoreTheReplay() {
+		if (replay == null) System.clearProperty(MixinFluidReactionAdapter.REPLAY_PROPERTY);
+		else System.setProperty(MixinFluidReactionAdapter.REPLAY_PROPERTY, replay);
+	}
+
 	static final Path CREATE_FLY = Path.of("build/compat-inputs/create-fly/create-fly.jar");
 	/** fabric-block-api 3.1.0, the first with the flow veto; the pinned fabric-api (0.155.2, block-api 3.0.3) predates it. */
 	static final Path FABRIC_API = Path.of("build/compat-inputs/sweep90-nowover/mods/fabric-api-0.161.0+26.2.jar");
