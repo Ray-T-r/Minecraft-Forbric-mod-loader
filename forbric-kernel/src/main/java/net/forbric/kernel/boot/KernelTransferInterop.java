@@ -19,18 +19,24 @@ import net.forbric.kernel.util.ForbricLog;
  * Fabric side of energy is Team Reborn Energy, an ordinary mod; only when its API is installed is the
  * Reborn half (RebornEnergyBridge) required and installed. Presence is read as a RESOURCE, so a pack without it never
  * loads a Reborn class, and no seam class names a Reborn type.
+ *
+ * <p>Item-held stores (tanks, cells, batteries, backpacks: ItemTransferBridge) are a half of their own on the same
+ * component, installed after the block half: a kernel or carrier that cannot connect them leaves placed blocks connected.
  */
 public final class KernelTransferInterop {
 	static final String BRIDGE = "net.forbric.kernel.runtime.transfer.BlockTransferBridge";
 	static final String ISSUES = "net.forbric.kernel.runtime.transfer.TransferIssues";
 	static final String TRANSACTIONS = "net.forbric.kernel.runtime.transfer.PairedTransactions";
 	static final String ENERGY = "net.forbric.kernel.runtime.transfer.RebornEnergyBridge";
+	/** Item-held stores: NeoForge's ItemCapability fallback and Fabric's ITEM lookups' fallbacks. */
+	static final String ITEMS = "net.forbric.kernel.runtime.transfer.ItemTransferBridge";
 	/** A hopper against Fabric storages NeoForge's cannot see; independent of the bridge switch, like Fabric's own mixin. */
 	static final String HOPPER = "net.forbric.kernel.runtime.transfer.KernelFabricHopperStorage";
 	/** Team Reborn Energy's public API, the one class every Fabric energy mod names. */
 	static final String REBORN_API = "team/reborn/energy/api/EnergyStorage.class";
 	private static volatile boolean active;
 	private static volatile boolean energy;
+	private static volatile boolean items;
 	private static volatile boolean hopper;
 	private static boolean installed;
 	private KernelTransferInterop() { }
@@ -61,6 +67,14 @@ public final class KernelTransferInterop {
 					false, "This kernel build is missing its hopper component; hoppers ignore Fabric storages NeoForge cannot see.",
 					List.of("fabric-transfer-api present", "kernel hopper runtime class absent")));
 		}
+		items = active && present(loader, ITEMS.replace('.', '/') + ".class");
+		if (active && !items) {
+			// Not a necessary loss: placed blocks stay connected, and item-held stores stay as each ecosystem alone sees them.
+			CompatibilityFindings.record(new CompatibilityFinding("transfer-item-component", "forbric",
+					"Cross-ecosystem item-held storage", "KernelTransferInterop", CompatibilityFinding.Confidence.CONFIRMED,
+					false, "This kernel build is missing its item transfer component; tanks, cells and batteries carried as items stay unconnected.",
+					List.of("transfer APIs present", "kernel item transfer runtime class absent")));
+		}
 		boolean reborn = active && present(loader, REBORN_API);
 		energy = reborn && present(loader, ENERGY.replace('.', '/') + ".class");
 		if (reborn && !energy) {
@@ -76,13 +90,18 @@ public final class KernelTransferInterop {
 	public static boolean active() { return active; }
 	/** Whether Team Reborn Energy is installed and its half of the bridge is required and will be installed. */
 	public static boolean energyActive() { return energy; }
+	/** Whether item-held stores are bridged too (TransferItemCapabilityFallback and ItemTransferBridge are required). */
+	public static boolean itemsActive() { return items; }
 	/** Whether hoppers ask Fabric's item storage lookup where NeoForge's found nothing (HopperFabricStorageInjector). */
 	public static boolean hopperActive() { return hopper; }
 	static boolean ownsOptionalRuntime(String name) {
-		return BRIDGE.equals(name) || ISSUES.equals(name) || TRANSACTIONS.equals(name) || ENERGY.equals(name) || HOPPER.equals(name);
+		return BRIDGE.equals(name) || ISSUES.equals(name) || TRANSACTIONS.equals(name) || ENERGY.equals(name) || HOPPER.equals(name)
+				|| ITEMS.equals(name);
 	}
 	/** For an optional runtime class: whether this boot needs it. */
-	static boolean optionalRuntimeActive(String name) { return ENERGY.equals(name) ? energy : HOPPER.equals(name) ? hopper : active; }
+	static boolean optionalRuntimeActive(String name) {
+		return ENERGY.equals(name) ? energy : HOPPER.equals(name) ? hopper : ITEMS.equals(name) ? items : active;
+	}
 	private static boolean present(ForbricClassLoader loader, String path) {
 		try (var stream = loader.getGameResourceAsStream(path)) { return stream != null; }
 		catch (java.io.IOException unreadable) {
@@ -109,6 +128,7 @@ public final class KernelTransferInterop {
 			Caught.error(failure, "[Forbric/Transfer] initialization failed; foreign storage will not be exposed");
 			return;
 		}
+		boolean itemsInstalled = items && installItems(loader);
 		if (!energy) return;
 		try {
 			Class.forName(ENERGY, true, loader).getMethod("install").invoke(null);
@@ -121,6 +141,38 @@ public final class KernelTransferInterop {
 					false, "Team Reborn Energy could not be connected; Fabric energy stays unconnected, NeoForge energy is unaffected.",
 					List.of(cause.toString())));
 			Caught.error(failure, "[Forbric/Transfer] Team Reborn Energy bridge failed; Fabric energy will not be exposed");
+			return;
+		}
+		if (!itemsInstalled) return;
+		try {
+			Class.forName(ENERGY, true, loader).getMethod("installItems").invoke(null);
+			CompatibilityFindings.resolve("transfer-item-energy-initialization", "forbric", "Team Reborn Energy item bridge initialized");
+			ForbricLog.info("[Forbric/Transfer] connected Team Reborn Energy to NeoForge item energy");
+		} catch (Throwable failure) {
+			Throwable cause = net.forbric.kernel.util.Reflect.unwrap(failure);
+			CompatibilityFindings.record(new CompatibilityFinding("transfer-item-energy-initialization", "forbric",
+					"Cross-ecosystem item energy (Team Reborn Energy)", "KernelTransferInterop", CompatibilityFinding.Confidence.CONFIRMED,
+					false, "Batteries and chargeable tools of one ecosystem stay invisible to the other; block energy is unaffected.",
+					List.of(cause.toString())));
+			Caught.error(failure, "[Forbric/Transfer] Team Reborn Energy item bridge failed; Fabric item energy will not be exposed");
+		}
+	}
+
+	/** The item half, after the block half connected; its failure is its own and costs placed blocks nothing. */
+	private static boolean installItems(ClassLoader loader) {
+		try {
+			Class.forName(ITEMS, true, loader).getMethod("install").invoke(null);
+			CompatibilityFindings.resolve("transfer-item-initialization", "forbric", "item transfer initialization completed");
+			ForbricLog.info("[Forbric/Transfer] initialized cross-ecosystem item-held storage (tanks, cells, batteries carried as items)");
+			return true;
+		} catch (Throwable failure) {
+			Throwable cause = net.forbric.kernel.util.Reflect.unwrap(failure);
+			CompatibilityFindings.record(new CompatibilityFinding("transfer-item-initialization", "forbric",
+					"Cross-ecosystem item-held storage", "KernelTransferInterop", CompatibilityFinding.Confidence.CONFIRMED,
+					false, "Tanks, cells and batteries carried as items stay invisible to the other ecosystem; placed blocks are unaffected.",
+					List.of(cause.toString())));
+			Caught.error(failure, "[Forbric/Transfer] item transfer initialization failed; item-held foreign storage will not be exposed");
+			return false;
 		}
 	}
 
@@ -131,16 +183,30 @@ public final class KernelTransferInterop {
 			String provider = (String) issue.getClass().getMethod("providerClass").invoke(issue);
 			String detail = (String) issue.getClass().getMethod("detail").invoke(issue);
 			Class<?> source = (Class<?>) issue.getClass().getMethod("source").invoke(issue);
+			String explicitOwner = optionalOwnerModId(issue);
 			// A finding with no provider object has no class to look up: it is the kernel's own, attributed to forbric
-			// without asking a class loader for a class that does not exist.
+			// without asking a class loader for a class that does not exist. When the runtime already knows the owning
+			// mod (e.g. an item's registry namespace), attribute to it rather than the storage class's jar.
 			String shown = subject(provider, source);
+			String modId = explicitOwner != null && !explicitOwner.isBlank()
+					? explicitOwner
+					: (provider == null ? "forbric" : owner(loader, provider, source));
 			CompatibilityFindings.record(new CompatibilityFinding("transfer:" + code + ":" + shown,
-					provider == null ? "forbric" : owner(loader, provider, source),
+					modId,
 					"Cross-ecosystem storage", "transfer:" + shown, CompatibilityFinding.Confidence.CONFIRMED,
 					false, detail, List.of(code, shown)));
 			ForbricLog.warn("[Forbric/Transfer] %s: %s — %s", code, shown, detail);
 		} catch (ReflectiveOperationException unreadable) {
 			Caught.warn(unreadable, "[Forbric/Transfer] could not attribute transfer finding: %s", String.valueOf(issue));
+		}
+	}
+
+	private static String optionalOwnerModId(Object issue) throws ReflectiveOperationException {
+		try {
+			return (String) issue.getClass().getMethod("ownerModId").invoke(issue);
+		} catch (NoSuchMethodException legacy) {
+			Caught.expected(legacy);
+			return null;
 		}
 	}
 

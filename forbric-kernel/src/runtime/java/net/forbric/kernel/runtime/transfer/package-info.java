@@ -1,8 +1,8 @@
 /**
- * Cross-ecosystem block-entity item/fluid/energy transfer, compiled against Fabric transfer 8.0.11, NeoForge
- * 26.2.0.88 and Team Reborn Energy 5.0.0. Every built game side carries this package: without the Fabric API or Reborn
- * compile input the build fails rather than shipping a runtime jar without it. It is never a Fabric mod, and neither
- * Fabric API nor Reborn is bundled.
+ * Cross-ecosystem item/fluid/energy transfer for placed block entities and item-held stores, compiled against Fabric
+ * transfer 8.0.11, NeoForge 26.2.0.88 and Team Reborn Energy 5.0.0. Every built game side carries this package:
+ * without the Fabric API or Reborn compile input the build fails rather than shipping a runtime jar without it. It is
+ * never a Fabric mod, and neither Fabric API nor Reborn is bundled.
  *
  * <p>Boot integration: install TransferTransactionHooks and TransferCapabilityFallback in the pre-Mixin chain
  * only when both selected APIs exist. After native capability registration, invoke BlockTransferBridge.install
@@ -29,14 +29,20 @@
  * and become empty after removal or unload. Capability invalidation during a transfer aborts its nested operation.
  * Recursive fallback lookup returns absent instead of wrapping itself. No level is force-loaded by this bridge.
  *
- * <p>Unslotted Fabric storage and entity/item capabilities remain outside scope. Hoppers are the exception: they
+ * <p>Item-held stores (tanks, cells, batteries, backpacks) cross through ItemTransferBridge under the same rules:
+ * TransferItemCapabilityFallback hooks the one "every provider declined" result of NeoForge's ItemCapability (the
+ * empty-stack guard stays), Fabric's ITEM lookups get the same two fallbacks as the SIDED ones, the item's owner (its
+ * registry namespace) decides precedence, and the consumer's container context crosses with the query (ItemContexts),
+ * so a store writes its updated item back through the consumer's own holder and transaction.
+ *
+ * <p>Unslotted Fabric storage and entity capabilities remain outside scope. Hoppers are the exception: they
  * reach unslotted and block-only Fabric storages through Fabric's own lookup on NeoForge's found-nothing branches
  * (KernelFabricHopperStorage), independently of the bridge switch.
  *
- * <p>Energy (placed block entities only; item energy is not bridged) uses the same seams, endpoints, precedence,
- * invalidation and recursion guard. 1 FE = 1 E; see EnergyUnits for the int/long rule. Fabric's side is Team Reborn
- * Energy's EnergyStorage.SIDED, through RebornEnergyAdapters (PairedTransactions) and RebornEnergyBridge, the only two
- * classes that name a Reborn type and the only ones the boot seam loads when Reborn is installed. Without Reborn,
- * NeoForge energy is not bridged.
+ * <p>Energy (placed block entities, and item-held through ItemTransferBridge) uses the same seams, endpoints,
+ * precedence, invalidation and recursion guard. 1 FE = 1 E; see EnergyUnits for the int/long rule. Fabric's side is
+ * Team Reborn Energy's EnergyStorage.SIDED and EnergyStorage.ITEM, through RebornEnergyAdapters (PairedTransactions) and
+ * RebornEnergyBridge, the only two classes that name a Reborn type and the only ones the boot seam loads when Reborn
+ * is installed. Without Reborn, NeoForge energy is not bridged.
  */
 package net.forbric.kernel.runtime.transfer;

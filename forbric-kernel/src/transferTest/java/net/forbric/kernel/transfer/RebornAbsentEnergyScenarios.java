@@ -17,8 +17,9 @@ public final class RebornAbsentEnergyScenarios {
 	 * Every class on the energy path of a NeoForge query, linked and initialised (so verified) with their
 	 * nested classes. BlockTransferBridge is where a stray Reborn reference would have to live; it must link without one.
 	 */
-	static final List<String> ENERGY_PATH = List.of("BlockTransferBridge", "LiveTransferEndpoints", "EnergyAbilities",
-			"EnergyUnits", "TransferPrecedence", "NativeTransferAdapters", "PairedTransactions", "TransferIssues");
+	static final List<String> ENERGY_PATH = List.of("BlockTransferBridge", "ItemTransferBridge", "ItemContexts",
+			"LiveTransferEndpoints", "EnergyAbilities", "EnergyUnits", "TransferPrecedence", "NativeTransferAdapters",
+			"PairedTransactions", "TransferIssues");
 
 	public static void theEnergyPathLinksWithoutReborn() throws Exception {
 		ClassLoader loader = RebornAbsentEnergyScenarios.class.getClassLoader();

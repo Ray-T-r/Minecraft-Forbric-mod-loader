@@ -160,7 +160,10 @@ public final class KernelRuntimeClasses {
 				List.of(new Call("setReporter", void.class, java.util.function.Consumer.class))));
 		// Only required, loaded and verified when Team Reborn Energy is installed: its signatures stay free of Reborn
 		// types, but its body is the one place that links against them.
-		CLASSES.put(KernelTransferInterop.ENERGY, new Entry(Origin.COMPILED, List.of(new Call("install", void.class))));
+		CLASSES.put(KernelTransferInterop.ENERGY, new Entry(Origin.COMPILED, List.of(new Call("install", void.class),
+				new Call("installItems", void.class))));
+		// Item-held stores; also called by NeoForge's ItemCapability bytecode (TransferItemCapabilityFallback).
+		CLASSES.put(KernelTransferInterop.ITEMS, new Entry(Origin.COMPILED, List.of(new Call("install", void.class))));
 		// Called by NeoForge's HopperBlockEntity's bytecode (HopperFabricStorageInjector); required whenever
 		// fabric-transfer-api and NeoForge's hopper are both present, with or without the bridge.
 		CLASSES.put(KernelTransferInterop.HOPPER, new Entry(Origin.COMPILED, List.of()));
