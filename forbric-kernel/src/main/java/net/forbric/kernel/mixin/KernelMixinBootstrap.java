@@ -111,6 +111,8 @@ public final class KernelMixinBootstrap {
 		}
 		nameTheModsBehindTheConfigs();
 		giveFabricConfigsTheirCompatibilityLevel();
+		REGISTERED_CONFIGS.clear();
+		REGISTERED_CONFIGS.addAll(Mixins.getConfigs());
 		configsRegistered = true;
 		// A mixin that fails to prepare or apply names its mod on the Mods screen and in load-report.txt. Mixin
 		// instantiates the handler by name through the service's class provider when the first error happens.
@@ -268,6 +270,15 @@ public final class KernelMixinBootstrap {
 
 	/** Whether {@link #init} has registered and decorated every config with Mixin. */
 	private static volatile boolean configsRegistered;
+	/** Snapshot of every {@link Config} registered before {@code MixinProcessor.select()} drains {@code Mixins.getConfigs()}. */
+	private static final java.util.List<Config> REGISTERED_CONFIGS = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+	private static java.util.List<Config> allRegisteredConfigs() {
+		java.util.Map<String, Config> byName = new java.util.LinkedHashMap<>();
+		for (Config c : REGISTERED_CONFIGS) byName.putIfAbsent(c.getName(), c);
+		for (Config c : Mixins.getConfigs()) byName.putIfAbsent(c.getName(), c);
+		return java.util.List.copyOf(byName.values());
+	}
 
 	/**
 	 * The Mixin compatibility level {@code configName}'s mixins are woven at: its decoration when Mixin has the config
@@ -352,6 +363,199 @@ public final class KernelMixinBootstrap {
 		if (!levels.isEmpty()) {
 			ForbricLog.info("[Forbric/Mixin] Fabric mixin configs by compatibility level, Fabric Loader's per mod "
 					+ "(level=configs): %s (-D%s=latest puts them all on Mixin's newest)", levels, COMPATIBILITY_PROPERTY);
+		}
+	}
+
+	/**
+	 * Audits every prepared {@code MixinConfig} against its declared mixins and the prepare/validate errors captured by
+	 * {@link ForbricMixinLogger}. Relaxed guest configs ({@code required=false}) and {@code MixinConfig.postInitialise}'s
+	 * validation pass swallow prepare exceptions into the logger without invoking {@code IMixinErrorHandler}, so those
+	 * dropped mixins otherwise left no finding in the compatibility ledger.
+	 *
+	 * <p>Idempotent and safe to call at every {@code KernelLoadReport} boundary ({@code writeEvidence} and {@code write}).
+	 */
+	public static void auditPreparedMixins() {
+		if (!configsRegistered) return;
+		try {
+			java.util.Map<String, java.util.Set<String>> preparedByConfig = new java.util.LinkedHashMap<>();
+			java.util.Set<String> allPrepared = new java.util.HashSet<>();
+			record DeclaredConfig(String name, String pkg, java.util.List<String> entries, Object pluginHandle) { }
+			java.util.List<DeclaredConfig> declared = new java.util.ArrayList<>();
+
+			for (Config registered : allRegisteredConfigs()) {
+				IMixinConfig iface = registered.getConfig();
+				if (iface == null) continue;
+				if (!Boolean.TRUE.equals(readField(iface, "prepared"))) continue;
+				String configName = registered.getName();
+				java.util.Set<String> prepared = new java.util.HashSet<>();
+				Object mixinsObj = readField(iface, "mixins");
+				if (mixinsObj instanceof java.util.Collection<?> infos) {
+					for (Object item : infos) {
+						if (item instanceof org.spongepowered.asm.mixin.extensibility.IMixinInfo info && info.getClassName() != null) {
+							prepared.add(info.getClassName());
+							allPrepared.add(info.getClassName());
+						}
+					}
+				}
+				preparedByConfig.put(configName, prepared);
+
+				Object pkgObj = readField(iface, "mixinPackage");
+				String pkg = pkgObj instanceof String s ? s : "";
+				java.util.List<String> entries = new java.util.ArrayList<>();
+				collectStrings(readField(iface, "mixinClasses"), entries);
+				Object envObj = readField(iface, "env");
+				if (envObj instanceof MixinEnvironment env) {
+					if (env.getSide() == MixinEnvironment.Side.CLIENT) {
+						collectStrings(readField(iface, "mixinClassesClient"), entries);
+					} else if (env.getSide() == MixinEnvironment.Side.SERVER) {
+						collectStrings(readField(iface, "mixinClassesServer"), entries);
+					}
+				}
+				declared.add(new DeclaredConfig(configName, pkg, entries, readField(iface, "plugin")));
+			}
+
+			// First: every prepare/validation failure captured directly from an InvalidMixinException (covers both JSON-
+			// declared mixins and plugin-added getMixins() entries without re-invoking getMixins()).
+			for (ForbricMixinLogger.PrepareError err : ForbricMixinLogger.prepareErrors()) {
+				java.util.Set<String> prepared = preparedByConfig.get(err.config());
+				if (prepared != null && prepared.contains(err.mixin())) continue;
+				if (alreadySettled(err.config(), err.mixin())) continue;
+				KernelMixinErrorHandler.recordPrepareAudit(err.config(), err.mixin(), err.exceptionType(), err.detail(), true);
+			}
+
+			// Second: set difference between each prepared config's declared list (JSON minus kernel drops) and its
+			// prepared MixinInfo set, excluding plugin-declined, @Pseudo, absent-target and duplicate entries.
+			var resources = ForbricMixinService.adapterResource();
+			for (DeclaredConfig cfg : declared) {
+				if (cfg.pkg().isEmpty() || cfg.entries().isEmpty()) continue;
+				String prefix = cfg.pkg().endsWith(".") ? cfg.pkg() : cfg.pkg() + ".";
+				for (String entry : cfg.entries()) {
+					if (entry == null || entry.isBlank()) continue;
+					String fqName = (prefix + entry).replace('/', '.');
+					if (allPrepared.contains(fqName) || alreadySettled(cfg.name(), fqName)) continue;
+
+					ForbricMixinLogger.PrepareError exact = ForbricMixinLogger.prepareError(cfg.name(), fqName);
+					if (exact != null) {
+						KernelMixinErrorHandler.recordPrepareAudit(cfg.name(), fqName, exact.exceptionType(), exact.detail(), true);
+						continue;
+					}
+					ForbricMixinLogger.GenericError generic = ForbricMixinLogger.genericErrorFor(cfg.name(), fqName);
+					if (generic != null) {
+						KernelMixinErrorHandler.recordPrepareAudit(cfg.name(), fqName, generic.exceptionType(), generic.detail(), true);
+						continue;
+					}
+					if (legitimatelySkipped(cfg.name(), fqName, cfg.pluginHandle(), resources)) continue;
+					KernelMixinErrorHandler.recordPrepareAudit(cfg.name(), fqName, null,
+							"mixin declared in config did not enter prepared set", false);
+				}
+			}
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/Mixin] could not audit prepared mixin configs");
+		}
+	}
+
+	/** Whether {@code configName}'s live Mixin config plugin declines {@code mixinClass} for every target in {@code targets}. */
+	static boolean pluginDeclinesAll(String configName, String mixinClass, List<String> targets) {
+		if (PluginDeclinedMixins.declinesAll(configName, mixinClass, targets)) return true;
+		if (!configsRegistered || configName == null || mixinClass == null || targets == null || targets.isEmpty()) return false;
+		try {
+			for (Config registered : allRegisteredConfigs()) {
+				if (!configName.equals(registered.getName())) continue;
+				IMixinConfig iface = registered.getConfig();
+				if (iface == null) return false;
+				Object handle = readField(iface, "plugin");
+				return handle != null && pluginHandleDeclinesAll(handle, mixinClass, targets);
+			}
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/Mixin] could not query config plugin of %s for %s", configName, mixinClass);
+		}
+		return false;
+	}
+
+	private static boolean alreadySettled(String configName, String mixinClass) {
+		String id = MixinCompatibility.id(configName, mixinClass);
+		for (net.forbric.api.CompatibilityFinding f : net.forbric.api.CompatibilityFindings.all()) {
+			if (id.equals(f.id()) && (f.confidence() == net.forbric.api.CompatibilityFinding.Confidence.CONFIRMED
+					|| f.confidence() == net.forbric.api.CompatibilityFinding.Confidence.RESOLVED)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean legitimatelySkipped(String configName, String fqName, Object pluginHandle,
+			java.util.function.Function<String, byte[]> resources) {
+		if (resources == null) return true;
+		byte[] bytes = resources.apply(fqName.replace('.', '/') + ".class");
+		if (bytes == null) return false; // missing mixin class is a real prepare failure
+		org.objectweb.asm.tree.ClassNode node = new org.objectweb.asm.tree.ClassNode();
+		try {
+			new org.objectweb.asm.ClassReader(bytes).accept(node, org.objectweb.asm.ClassReader.SKIP_CODE | org.objectweb.asm.ClassReader.SKIP_DEBUG);
+		} catch (RuntimeException unreadable) {
+			Caught.expected(unreadable);
+			return false;
+		}
+		if (hasAnnotation(node, "Lorg/spongepowered/asm/mixin/Pseudo;")) return true;
+		List<String> targets = MixinFit.mixinTargets(node).stream().map(n -> n.replace('/', '.')).toList();
+		if (targets.isEmpty()) return true;
+		boolean anyTargetPresent = false;
+		for (String target : targets) {
+			if (resources.apply(target.replace('.', '/') + ".class") != null) {
+				anyTargetPresent = true;
+				break;
+			}
+		}
+		if (!anyTargetPresent) return true; // optional compat target class not installed
+		if (PluginDeclinedMixins.declinesAll(configName, fqName, targets)) return true;
+		return pluginHandle != null && pluginHandleDeclinesAll(pluginHandle, fqName, targets);
+	}
+
+	private static boolean pluginHandleDeclinesAll(Object pluginHandle, String mixinClass, List<String> targets) {
+		try {
+			Method m = pluginHandle.getClass().getDeclaredMethod("shouldApplyMixin", String.class, String.class);
+			m.setAccessible(true);
+			for (String target : targets) {
+				Object result = m.invoke(pluginHandle, target, mixinClass);
+				if (!Boolean.FALSE.equals(result)) return false;
+			}
+			return true;
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/Mixin] could not check PluginHandle.shouldApplyMixin for %s", mixinClass);
+			return false;
+		}
+	}
+
+	private static boolean hasAnnotation(org.objectweb.asm.tree.ClassNode node, String desc) {
+		if (node.visibleAnnotations != null) {
+			for (org.objectweb.asm.tree.AnnotationNode a : node.visibleAnnotations) if (desc.equals(a.desc)) return true;
+		}
+		if (node.invisibleAnnotations != null) {
+			for (org.objectweb.asm.tree.AnnotationNode a : node.invisibleAnnotations) if (desc.equals(a.desc)) return true;
+		}
+		return false;
+	}
+
+	private static Object readField(Object instance, String fieldName) {
+		Class<?> c = instance.getClass();
+		while (c != null) {
+			try {
+				java.lang.reflect.Field f = c.getDeclaredField(fieldName);
+				f.setAccessible(true);
+				return f.get(instance);
+			} catch (NoSuchFieldException ignored) {
+				Caught.expected(ignored);
+				c = c.getSuperclass();
+			} catch (IllegalAccessException unreadable) {
+				Caught.warn(unreadable, "[Forbric/Mixin] could not read field %s on %s", fieldName, instance.getClass().getName());
+				return null;
+			}
+		}
+		return null;
+	}
+
+	private static void collectStrings(Object value, java.util.List<String> out) {
+		if (value instanceof java.util.Collection<?> items) {
+			for (Object item : items) if (item instanceof String s) out.add(s);
 		}
 	}
 

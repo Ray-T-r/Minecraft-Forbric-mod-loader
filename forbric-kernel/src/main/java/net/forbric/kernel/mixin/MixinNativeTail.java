@@ -103,7 +103,10 @@ public final class MixinNativeTail {
 						+ "name; its TAIL keeps vanilla's meaning rather than ordinals that could land on the other", where);
 				continue;
 			}
-			if (rewrite(injector, ats, split, where)) rewritten++;
+			if (rewrite(injector, ats, split, where)) {
+				CurrentBodyOrdinals.mark(handler);
+				rewritten++;
+			}
 		}
 		return rewritten;
 	}

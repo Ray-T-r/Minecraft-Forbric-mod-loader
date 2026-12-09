@@ -34,11 +34,16 @@ public final class FinalMixinApplications {
    EXTRAS+"injector/WrapWithCondition;", EXTRAS+"injector/v2/WrapWithCondition;",
    EXTRAS+"injector/wrapoperation/WrapOperation;", EXTRAS+"injector/wrapmethod/WrapMethod;");
  private static final String MERGED = "Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;";
+ private static final String OVERWRITE = "Lorg/spongepowered/asm/mixin/Overwrite;";
  private record Config(String name, boolean required, int minimum) { }
- private record Injector(String name, String desc, int minimum, boolean understood, boolean grouped, boolean audited, String bodyHash) {
+ private record PointSpec(List<String> selectors, boolean staticHandler, String atValue, String atTarget, int ordinal, int opcode, boolean shifted) { }
+ private record Injector(String name, String desc, int minimum, boolean understood, boolean grouped, boolean audited, String bodyHash, PointSpec point) {
   String symbol() { return name+desc; }
  }
- private record Plan(String mixin, Config config, List<String> targets, List<Injector> injectors, boolean complete) { }
+ private record Overwrite(String name, String desc) {
+  String symbol() { return name+desc; }
+ }
+ private record Plan(String mixin, Config config, List<String> targets, List<Injector> injectors, List<Overwrite> overwrites, boolean complete) { }
  record Renamed(String name, String desc) { }
  interface Renames { List<Renamed> find(String mixin, String name, String desc); }
  /** NEVER_RUNS: attached, but only in methods nothing in the game calls (MergedBaseUncalledMethods). */
@@ -47,12 +52,14 @@ public final class FinalMixinApplications {
  private static final Map<String, Plan> PLANS = new ConcurrentHashMap<>();
  private static final Map<String, Set<String>> TARGETS = new ConcurrentHashMap<>();
  private static final Map<String, Map<String, Outcome>> OUTCOMES = new ConcurrentHashMap<>();
+ private static final Map<String, Set<String>> OBSERVED_TARGETS = new ConcurrentHashMap<>();
+ private static final Set<String> MERGED_SEEN = ConcurrentHashMap.newKeySet();
  /** Mixins whose every modelled injector was seen attached, optional or replaced on every target. Kept because a
   * plugin config's preflight row is only written when the load report settles it, often after the definition. */
  private static final Set<String> DISCHARGED = ConcurrentHashMap.newKeySet();
  static final String DISCHARGE = "all modelled injectors are attached, originally optional or verified as replaced across all observed targets";
  private FinalMixinApplications() { }
- public static void reset() { CONFIGS.clear(); PLANS.clear(); TARGETS.clear(); OUTCOMES.clear(); DISCHARGED.clear(); MixinNativeEquivalence.reset();MixinDelegationEquivalence.reset();MixinWidenedRedirectEquivalence.reset(); }
+ public static void reset() { CONFIGS.clear(); PLANS.clear(); TARGETS.clear(); OUTCOMES.clear(); OBSERVED_TARGETS.clear(); MERGED_SEEN.clear(); DISCHARGED.clear(); MixinNativeEquivalence.reset();MixinDelegationEquivalence.reset();MixinWidenedRedirectEquivalence.reset();NativeHookOverrides.reset();NativeOccurrencePoint.reset(); }
 
  /** Whether the final classes already discharged a whole-mixin preflight suspicion about {@code mixin}. */
  static boolean discharged(String mixin) { return DISCHARGED.contains(mixin); }
@@ -91,13 +98,18 @@ public final class FinalMixinApplications {
   MixinNativeEquivalence.remember(mixin);
   MixinDelegationEquivalence.remember(mixin);
   MixinWidenedRedirectEquivalence.remember(mixin);
+  NativeHookOverrides.remember(mixin);
   String binary=mixin.name.replace('/','.');Set<Config> configs=CONFIGS.get(binary);
   if(configs==null || configs.size()!=1)return; // Dynamic/ambiguous ownership is not a proved contract.
   Config config=configs.iterator().next();List<String> targets=MixinFit.mixinTargets(mixin).stream().map(n->n.replace('/','.')).toList();
   if(targets.isEmpty())return;
-  List<Injector> injectors=new ArrayList<>();boolean complete=true;
+  List<Injector> injectors=new ArrayList<>();List<Overwrite> overwrites=new ArrayList<>();boolean complete=true;
   for(MethodNode method:mixin.methods) {
    List<AnnotationNode> annotations=annotations(method);
+   if(annotations.stream().anyMatch(a->a.desc.equals(OVERWRITE))) {
+    overwrites.add(new Overwrite(method.name,method.desc));
+    continue;
+   }
    boolean grouped=annotations.stream().anyMatch(a->a.desc.equals(PREFIX+"Group;"));
    boolean sugar=hasSugar(method.visibleParameterAnnotations)||hasSugar(method.invisibleParameterAnnotations);
    List<AnnotationNode> injecting=annotations.stream().filter(a->STANDARD.contains(a.desc)||EXTRAS_INJECTORS.contains(a.desc)).toList();
@@ -111,13 +123,15 @@ public final class FinalMixinApplications {
     // outside a named @Group, whose members are counted by the group and individually require nothing.
     Object declared=value(annotation,"require");int minimum=declared instanceof Number n?n.intValue():-1;
     if(minimum<0)minimum=grouped?0:config.minimum();
-    injectors.add(new Injector(method.name,method.desc,minimum,!grouped&&!sugar&&injecting.size()==1,grouped,STANDARD.contains(annotation.desc),
-      MixinEquivalentImplementations.needsFingerprint(binary,method)?MixinInstructionFingerprint.hash(method):""));
+    boolean understood=!grouped&&!sugar&&injecting.size()==1;
+    PointSpec spec=understood&&!CurrentBodyOrdinals.counted(method)?pointSpec(method,annotation):null;
+    injectors.add(new Injector(method.name,method.desc,minimum,understood,grouped,STANDARD.contains(annotation.desc),
+      MixinEquivalentImplementations.needsFingerprint(binary,method)?MixinInstructionFingerprint.hash(method):"",spec));
    if(grouped||extension||injecting.size()!=1)complete=false;
    }
   }
-  if(injectors.isEmpty())return;
-  Plan plan=new Plan(binary,config,List.copyOf(targets),List.copyOf(injectors),complete);
+  if(injectors.isEmpty()&&overwrites.isEmpty())return;
+  Plan plan=new Plan(binary,config,List.copyOf(targets),List.copyOf(injectors),List.copyOf(overwrites),complete);
   PLANS.put(binary,plan);
   for(String target:targets)TARGETS.computeIfAbsent(target,k->ConcurrentHashMap.newKeySet()).add(binary);
  }
@@ -142,16 +156,34 @@ public final class FinalMixinApplications {
    Object owner=value(annotation,"mixin");if(owner instanceof String mixin)merged.computeIfAbsent(mixin.replace('/','.'),k->new ArrayList<>()).add(method);
   }
   for(String mixin:TARGETS.get(binary)) {
-   Plan plan=PLANS.get(mixin);if(plan==null||!merged.containsKey(mixin))continue;
+   Plan plan=PLANS.get(mixin);if(plan==null)continue;
+   Set<String> seenTargets=OBSERVED_TARGETS.computeIfAbsent(mixin,k->ConcurrentHashMap.newKeySet());
+   seenTargets.add(binary);
+   if(!merged.containsKey(mixin)) {
+    if(!plan.overwrites().isEmpty()&&!wholeSettled(plan)
+      &&!KernelMixinBootstrap.pluginDeclinesAll(plan.config().name(),mixin,List.of(binary))) {
+     boolean superseded=plan.overwrites().stream().anyMatch(ow->mergedOwnerOf(target,ow.name(),ow.desc(),mixin)!=null);
+     if(superseded||MERGED_SEEN.contains(mixin)||plan.injectors().isEmpty()||plan.targets().size()>1) {
+      Map<String,Outcome> observed=OUTCOMES.computeIfAbsent(mixin,k->new ConcurrentHashMap<>());
+      observeOverwrites(plan,binary,target,merged,names,observed);
+      DISCHARGED.remove(mixin);
+      continue;
+     }
+    }
+    if(!MERGED_SEEN.contains(mixin)&&seenTargets.containsAll(plan.targets())) recordNeverMerged(plan);
+    continue;
+   }
+   MERGED_SEEN.add(mixin);
    Map<String,Outcome> observed=OUTCOMES.computeIfAbsent(mixin,k->new ConcurrentHashMap<>());
    for(Injector injector:plan.injectors()) {
     List<Renamed> rename=names.find(mixin,injector.name(),injector.desc());
     List<MethodNode> candidates=merged.get(mixin).stream().filter(m->rename.stream().anyMatch(n->n.name().equals(m.name)&&n.desc().equals(m.desc))).toList();
     Outcome state=Outcome.UNKNOWN;
-    int references=candidates.size()==1?references(target,candidates.getFirst()):-1;
+    Map<MethodNode,Integer> hosts=candidates.size()==1?attachmentHosts(target,candidates.getFirst()):Map.of();
+    int references=candidates.size()==1?hosts.values().stream().mapToInt(Integer::intValue).sum():-1;
     // Attached is not run: every call of the handler in a method nothing in the game calls. Judged whatever the
     // injector's shape, because a call in dead code is dead however it is counted; a mandatory one is then a loss.
-    String dead=references>0?neverRuns(plan,target,candidates.getFirst()):null;
+    String dead=references>0?neverRuns(plan,target,hosts):null;
     if(dead!=null)
      state=injector.minimum()==0?Outcome.OPTIONAL:Outcome.NEVER_RUNS;
     else if(references>0&&references>=injector.minimum())state=Outcome.ATTACHED;
@@ -170,7 +202,12 @@ public final class FinalMixinApplications {
     // longer only forwards there (FuelValues.vanillaBurnTimes, which NativeConstructorFacadeRestorer gives back its
     // native body), the handler sits where the mod's own platform runs it, and is attached like any other.
     String stub=references>0?stubOnlyHost(target,candidates.getFirst(),plan.config().name()):null;
-    observed.put(binary+"#"+injector.symbol(),stub!=null?Outcome.UNKNOWN:state);
+    String pointDivergence=state==Outcome.ATTACHED&&stub==null&&injector.point()!=null
+      ?pointSetDivergence(plan,injector,target,candidates.getFirst(),references):null;
+    String nativeHook=state==Outcome.NEVER_RUNS&&hosts.size()==1
+      ?NativeHookOverrides.evidence(plan.mixin(),injector.name(),injector.desc(),target,hosts.keySet().iterator().next(),
+        candidates.getFirst(),MixinConfigOwners.ecosystemOf(plan.config().name())):null;
+    observed.put(binary+"#"+injector.symbol(),stub!=null||pointDivergence!=null?Outcome.UNKNOWN:state);
     String id=id(plan,injector,binary),mod=owner(plan.config().name());
     // A mixin the kernel does the whole job of: its injector's miss is that job moving, not a loss, once the
     // replacement is seen; until then it is recorded as usual and resolved when SupersededMixins proves it.
@@ -187,12 +224,15 @@ public final class FinalMixinApplications {
     // Proved from the final class and the game's census, not observed: a guest mod calling the dead method itself
     // is outside both. So it marks the mod's row and never asks the player to quit or stops a STRICT server; the author's
     // requirement stays in the evidence. MixinExtras kinds stay SUSPECTED, as for MISSING (a kernel bridge serves some).
-    else if(state==Outcome.NEVER_RUNS)CompatibilityFindings.record(new CompatibilityFinding(id,mod,
-      "Mixin injection "+injector.name(),"mixin-application:"+plan.config().name(),
-      injector.audited()&&injector.understood()?CompatibilityFinding.Confidence.CONFIRMED:CompatibilityFinding.Confidence.SUSPECTED,
-      false,"injector "+injector.name()+" is attached only in "+dead+", so it never runs",
-      List.of("target="+binary,"mixin="+mixin,"handler="+injector.symbol(),"attached only in "+dead,"original minimum="+injector.minimum(),
-        "config required="+plan.config().required(),"-D"+MixinFit.LIVENESS_PROPERTY+"=off counts it as attached")));
+    else if(state==Outcome.NEVER_RUNS) {
+     List<String> ev=new ArrayList<>(List.of("target="+binary,"mixin="+mixin,"handler="+injector.symbol(),"attached only in "+dead,
+       "original minimum="+injector.minimum(),"config required="+plan.config().required(),"-D"+MixinFit.LIVENESS_PROPERTY+"=off counts it as attached"));
+     if(nativeHook!=null)ev.add(nativeHook);
+     CompatibilityFindings.record(new CompatibilityFinding(id,mod,
+       "Mixin injection "+injector.name(),"mixin-application:"+plan.config().name(),
+       injector.audited()&&injector.understood()?CompatibilityFinding.Confidence.CONFIRMED:CompatibilityFinding.Confidence.SUSPECTED,
+       false,"injector "+injector.name()+" is attached only in "+dead+", so it never runs",List.copyOf(ev)));
+    }
     else if(state==Outcome.MISSING&&!injector.audited())CompatibilityFindings.record(new CompatibilityFinding(id,mod,
       "Mixin injection "+injector.name(),"mixin-application:"+plan.config().name(),CompatibilityFinding.Confidence.SUSPECTED,
       required,"A required MixinExtras injector has no attachment in the actual defined class; no audited replacement says whether its feature is lost",
@@ -210,6 +250,10 @@ public final class FinalMixinApplications {
       "Mixin injection "+injector.name(),"mixin-application:"+plan.config().name(),CompatibilityFinding.Confidence.SUSPECTED,
       required,"Attached only inside a forwarding stub the base keeps for the old signature; it runs only when something still calls that signature",
       List.of("target="+binary,"mixin="+mixin,"handler="+injector.symbol(),"stub="+stub,"final handler references="+references)));
+    else if(pointDivergence!=null)CompatibilityFindings.record(new CompatibilityFinding(id,mod,
+      "Mixin injection "+injector.name(),"mixin-application:"+plan.config().name(),CompatibilityFinding.Confidence.SUSPECTED,
+      false,pointDivergence,
+      List.of("target="+binary,"mixin="+mixin,"handler="+injector.symbol(),pointDivergence,"final handler references="+references)));
     else if(state==Outcome.ATTACHED||state==Outcome.OPTIONAL)CompatibilityFindings.resolve(id,mod,
       state==Outcome.ATTACHED?"final defined class contains a reference to the exact merged handler":"original injector explicitly permits zero attachments");
     // Unproved either way, but an author-mandated count that the final class does not visibly meet is worth a
@@ -227,7 +271,7 @@ public final class FinalMixinApplications {
     if(unattached&&SupersededMixins.replacementFor(mixin)!=null)SupersededMixins.awaitProof(plan.config().name(),mixin);
     if(SupersededMixins.provedReplacement(mixin)==null&&replacement==null
       &&(lost||optionalMiss||state==Outcome.UNKNOWN&&injector.minimum()>=1&&references<injector.minimum())) {
-     String reason=dead!=null?"attached only in "+dead+", so the injector never runs"
+     String reason=dead!=null?"attached only in "+dead+", so the injector never runs"+(nativeHook!=null?"; "+nativeHook:"")
        :references==0?"did not attach (final handler references=0)"
        :references<0?"attachment could not be verified (merged handler candidates="+candidates.size()+")"
        :"only "+references+" final handler reference(s), below the original minimum";
@@ -236,11 +280,12 @@ public final class FinalMixinApplications {
          :state==Outcome.UNKNOWN?"; required injection could not be verified":"; required injection unavailable"));
     }
    }
+   observeOverwrites(plan,binary,target,merged,names,observed);
    // An old whole-mixin suspicion may concern another handler or target. Discharge it only after every
    // understood declaration has been observed on every target, and never erase a confirmed apply failure.
    boolean all=plan.complete()&&plan.targets().stream().allMatch(t->plan.injectors().stream().allMatch(i->{
     Outcome o=observed.get(t+"#"+i.symbol());return o==Outcome.ATTACHED||o==Outcome.OPTIONAL||o==Outcome.EQUIVALENT;
-   }));
+   })&&plan.overwrites().stream().allMatch(ow->observed.get(t+"#@Overwrite:"+ow.symbol())==Outcome.ATTACHED));
    if(all)DISCHARGED.add(mixin);else DISCHARGED.remove(mixin);
    if(all&&CompatibilityFindings.all().stream().anyMatch(f->f.id().equals(MixinCompatibility.id(plan.config().name(),mixin))
       && f.modId().equals(owner(plan.config().name()))&&f.confidence()==CompatibilityFinding.Confidence.SUSPECTED))
@@ -280,17 +325,205 @@ public final class FinalMixinApplications {
   * calls {@code handler} is one MergedBaseUncalledMethods lists for the config's ecosystem, or a body a carrier renamed
   * that nothing in the game calls (CarrierRenames: malilib's tooltip hook, which R3 moves where vanilla's
   * tooltip body is); null when any may run. */
- private static String neverRuns(Plan plan,ClassNode target,MethodNode handler) {
+ private static String neverRuns(Plan plan,ClassNode target,Map<MethodNode,Integer> hostMap) {
   if(!MixinFit.asksLiveness()||!MergedBaseUncalledMethods.lists(target.name)&&!CarrierRenames.listsUncalled(target.name))return null;
   net.forbric.api.Ecosystem ecosystem=MixinConfigOwners.ecosystemOf(plan.config().name());if(ecosystem==null)return null;
   List<String> hosts=new ArrayList<>();
-  for(MethodNode method:attachmentHosts(target,handler).keySet()) {
+  for(MethodNode method:hostMap.keySet()) {
    String why=MergedBaseUncalledMethods.neverRuns(target,method,ecosystem);
    if(why==null)why=CarrierRenames.neverRuns(target,method,ecosystem);
    if(why==null)return null;
    hosts.add(target.name.substring(target.name.lastIndexOf('/')+1)+"."+method.name+" ("+why+")");
   }
   return hosts.isEmpty()?null:String.join("; ",hosts);
+ }
+ /** Single-method liveness check for an {@code @Overwrite} method merged directly into {@code target}. */
+ private static String neverRunsMethod(Plan plan,ClassNode target,MethodNode method) {
+  if(!MixinFit.asksLiveness()||!MergedBaseUncalledMethods.lists(target.name)&&!CarrierRenames.listsUncalled(target.name))return null;
+  net.forbric.api.Ecosystem ecosystem=MixinConfigOwners.ecosystemOf(plan.config().name());if(ecosystem==null)return null;
+  String why=MergedBaseUncalledMethods.neverRuns(target,method,ecosystem);
+  if(why==null)why=CarrierRenames.neverRuns(target,method,ecosystem);
+  return why==null?null:target.name.substring(target.name.lastIndexOf('/')+1)+"."+method.name+" ("+why+")";
+ }
+ /** Whether the whole-mixin identity for {@code plan} is already settled as CONFIRMED or RESOLVED. */
+ private static boolean wholeSettled(Plan plan) {
+  String id=MixinCompatibility.id(plan.config().name(),plan.mixin());
+  String mod=owner(plan.config().name());
+  for(CompatibilityFinding f:CompatibilityFindings.all()) {
+   if(f.id().equals(id)&&f.modId().equals(mod)&&(f.confidence()==CompatibilityFinding.Confidence.RESOLVED
+     ||f.confidence()==CompatibilityFinding.Confidence.CONFIRMED))return true;
+  }
+  return false;
+ }
+ /** Part B: every declared target of {@code plan} has been defined without any {@code @MixinMerged} from this mixin. */
+ private static void recordNeverMerged(Plan plan) {
+  if(wholeSettled(plan))return;
+  if(KernelMixinBootstrap.pluginDeclinesAll(plan.config().name(),plan.mixin(),plan.targets()))return;
+  MixinCompatibility.record(plan.config().name(),plan.mixin(),
+    "mixin did not apply to any observed target (no @MixinMerged found)",
+    CompatibilityFinding.Confidence.SUSPECTED,false,
+    List.of("did not apply","targets="+plan.targets(),"config required="+plan.config().required()));
+ }
+ /** Part C: verify each {@code @Overwrite} has a matching {@code @MixinMerged(mixin=...)} method that runs. */
+ private static void observeOverwrites(Plan plan,String binary,ClassNode target,Map<String,List<MethodNode>> merged,
+   Renames names,Map<String,Outcome> observed) {
+  if(plan.overwrites().isEmpty())return;
+  String mixin=plan.mixin(),mod=owner(plan.config().name());
+  List<MethodNode> mine=merged.getOrDefault(mixin,List.of());
+  for(Overwrite ow:plan.overwrites()) {
+   List<Renamed> rename=names.find(mixin,ow.name(),ow.desc());
+   MethodNode matched=mine.stream().filter(m->(m.name.equals(ow.name())&&m.desc.equals(ow.desc()))
+     ||rename.stream().anyMatch(n->n.name().equals(m.name)&&n.desc().equals(m.desc))).findFirst().orElse(null);
+   String id="mixin-overwrite:"+plan.config().name()+":"+mixin+"#"+ow.symbol()+"@"+binary;
+   if(matched==null) {
+    observed.put(binary+"#@Overwrite:"+ow.symbol(),Outcome.MISSING);
+    String otherOwner=mergedOwnerOf(target,ow.name(),ow.desc(),mixin);
+    List<String> ev=new ArrayList<>(List.of("target="+binary,"mixin="+mixin,"overwrite="+ow.symbol(),
+      "config required="+plan.config().required()));
+    if(otherOwner!=null)ev.add("overwritten instead by "+otherOwner);
+    CompatibilityFindings.record(new CompatibilityFinding(id,mod,"Mixin @Overwrite "+ow.name(),
+      "mixin-application:"+plan.config().name(),CompatibilityFinding.Confidence.SUSPECTED,false,
+      otherOwner!=null?"@Overwrite "+ow.name()+" was superseded by "+otherOwner
+        :"@Overwrite "+ow.name()+" did not replace the target method in the defined class",List.copyOf(ev)));
+   } else {
+    String dead=neverRunsMethod(plan,target,matched);
+    if(dead!=null) {
+     observed.put(binary+"#@Overwrite:"+ow.symbol(),Outcome.NEVER_RUNS);
+     CompatibilityFindings.record(new CompatibilityFinding(id,mod,"Mixin @Overwrite "+ow.name(),
+       "mixin-application:"+plan.config().name(),CompatibilityFinding.Confidence.SUSPECTED,false,
+       "@Overwrite "+ow.name()+" is applied to "+dead+", so it never runs",
+       List.of("target="+binary,"mixin="+mixin,"overwrite="+ow.symbol(),"applied to "+dead,
+         "config required="+plan.config().required(),"-D"+MixinFit.LIVENESS_PROPERTY+"=off counts it as attached")));
+    } else {
+     observed.put(binary+"#@Overwrite:"+ow.symbol(),Outcome.ATTACHED);
+     CompatibilityFindings.resolve(id,mod,"final defined class carries @MixinMerged @Overwrite from this mixin");
+    }
+   }
+  }
+ }
+ private static String mergedOwnerOf(ClassNode target,String name,String desc,String selfMixin) {
+  for(MethodNode m:target.methods) {
+   if(!m.name.equals(name)||!m.desc.equals(desc))continue;
+   for(AnnotationNode a:annotations(m))if(a.desc.equals(MERGED)&&value(a,"mixin") instanceof String s) {
+    String dotted=s.replace('/','.');if(!dotted.equals(selfMixin))return dotted;
+   }
+  }
+  return null;
+ }
+ /** Extracts an understood single-@At specification for native-vs-current point-set auditing; null if unmodelled. */
+ private static PointSpec pointSpec(MethodNode method,AnnotationNode injector) {
+  if(value(injector,"slice")!=null)return null;
+  List<String> selectors=MixinFit.stringList(value(injector,"method"));
+  if(selectors.isEmpty())return null;
+  for(String s:selectors)if(MixinTargetSelectors.unmodelled(s))return null;
+  List<AnnotationNode> ats=MixinFit.atNodes(injector);
+  if(ats.size()!=1)return null;
+  AnnotationNode at=ats.getFirst();
+  if(value(at,"slice")!=null)return null;
+  String atValue=MixinFit.asString(value(at,"value"));
+  if(atValue==null)return null;
+  String atTarget=MixinFit.asString(value(at,"target"));
+  int ordinal=value(at,"ordinal") instanceof Number n?n.intValue():-1;
+  int opcode=value(at,"opcode") instanceof Number n?n.intValue():-1;
+  String shift=MixinFit.asString(value(at,"shift"));
+  boolean shifted=shift!=null&&!"NONE".equals(shift);
+  return new PointSpec(List.copyOf(selectors),(method.access&org.objectweb.asm.Opcodes.ACC_STATIC)!=0,
+    atValue,atTarget,ordinal,opcode,shifted);
+ }
+ /** Part D: compares the selector and @At point set on native vs current pre-Mixin bytes for an attached injector. */
+ private static String pointSetDivergence(Plan plan,Injector injector,ClassNode target,MethodNode mergedHandler,int references) {
+  PointSpec spec=injector.point();if(spec==null)return null;
+  net.forbric.api.Ecosystem ecosystem=MixinConfigOwners.ecosystemOf(plan.config().name());if(ecosystem==null)return null;
+  ClassNode nativeClass=NativeGameReferences.reference(ecosystem,target.name);
+  ClassNode currentClass=NativeGameReferences.current(target.name);
+  if(nativeClass==null||currentClass==null)return null;
+  List<MethodNode> nativeBound=MixinTargetSelectors.bound(spec.selectors(),nativeClass,spec.staticHandler());
+  List<MethodNode> currentBound=MixinTargetSelectors.bound(spec.selectors(),currentClass,spec.staticHandler());
+  if(nativeBound==null||currentBound==null||nativeBound.size()!=1||currentBound.size()!=1)return null;
+  MethodNode nat=nativeBound.getFirst(),cur=currentBound.getFirst();
+  if(spec.selectors().size()==1&&MixinTargetSelectors.byNameAlone(spec.selectors().getFirst(),currentClass)
+    &&!nat.desc.equals(cur.desc)) {
+   // A single method whose descriptor changed is not an overload misbind, nor is a live carrier method sitting
+   // beside a dead VANILLA_BODY twin that VanillaMemberTwinInjector appended to the base.
+   boolean nativeExistsInBase=hasMethod(currentClass,cur.name,nat.desc)
+     &&!net.forbric.kernel.transform.VanillaMemberTwinInjector.isVanillaBodyTwin(target.name,cur.name,nat.desc);
+   if(nativeExistsInBase||hasMethod(nativeClass,cur.name,cur.desc)) {
+    return "name-only selector binds another overload ("+cur.name+cur.desc+" here, "+nat.name+nat.desc+" natively)";
+   }
+   return null;
+  }
+  if(!nat.desc.equals(cur.desc)||spec.shifted())return null;
+  int nativeSites=MixinFit.pointCount(nat,spec.atValue(),spec.atTarget(),spec.opcode());
+  int currentSites=MixinFit.pointCount(cur,spec.atValue(),spec.atTarget(),spec.opcode());
+  if(nativeSites<=0||currentSites<=0||nativeSites==currentSites)return null;
+  // Points aligned by NativeOccurrencePoint against the native body (including ordinal >= 0 and exclusive branches) are consistent.
+  if(NativeOccurrencePoint.isAligned(plan.mixin(),injector.name(),injector.desc(),target.name)
+    ||(mergedHandler!=null&&NativeOccurrencePoint.isAligned(plan.mixin(),mergedHandler.name,mergedHandler.desc,target.name)))return null;
+  // Returns added by VanillaEarlyReturns (restoring equivalent early returns folded into the tail) and kernel guard
+  // early returns (e.g. DeferredStateCacheInjector) are kernel-owned splits, not carrier point-set divergence.
+  if("RETURN".equals(spec.atValue())||"TAIL".equals(spec.atValue())) {
+   var split=net.forbric.kernel.transform.VanillaEarlyReturns.splitOf(target.name,cur.name,cur.desc);
+   int splitBlocks=split!=null&&split.blocks()>0?split.blocks():0;
+   int kernelGuards=kernelGuardReturns(cur);
+   if(splitBlocks+kernelGuards>0&&currentSites==nativeSites+splitBlocks+kernelGuards) {
+    if(spec.ordinal()<0||(kernelGuards==0&&split!=null&&spec.ordinal()<split.inlineReturns()))return null;
+   }
+  }
+  // Unnumbered point aligned to the exact native site count is consistent.
+  if(spec.ordinal()<0&&references==nativeSites)return null;
+  return "binds "+nativeSites+" sites natively, "+currentSites+" here";
+ }
+ private static boolean hasMethod(ClassNode owner,String name,String desc) {
+  if(owner==null||owner.methods==null)return false;
+  for(MethodNode m:owner.methods)if(m.name.equals(name)&&m.desc.equals(desc))return true;
+  return false;
+ }
+ /** Counts return instructions in {@code method} immediately guarded by a conditional branch on a {@code net/forbric/kernel/} call. */
+ private static int kernelGuardReturns(MethodNode method) {
+  if(method==null||method.instructions==null)return 0;
+  int retOpcode=org.objectweb.asm.Type.getReturnType(method.desc).getOpcode(org.objectweb.asm.Opcodes.IRETURN);
+  int count=0;
+  for(AbstractInsnNode insn=method.instructions.getFirst();insn!=null;insn=insn.getNext()) {
+   if(insn.getOpcode()!=retOpcode)continue;
+   if(isKernelGuardReturn(insn))count++;
+  }
+  return count;
+ }
+ private static boolean isKernelGuardReturn(AbstractInsnNode ret) {
+  AbstractInsnNode prev=ret.getPrevious();
+  int pushes=0;
+  while(prev!=null) {
+   int op=prev.getOpcode();
+   if(op<0||op==org.objectweb.asm.Opcodes.NOP) { prev=prev.getPrevious();continue; }
+   if(prev instanceof JumpInsnNode jump&&op!=org.objectweb.asm.Opcodes.GOTO&&op!=org.objectweb.asm.Opcodes.JSR) {
+    return followsKernelStaticCall(jump);
+   }
+   if(pushes<2&&isPureValuePush(prev)) { pushes++;prev=prev.getPrevious();continue; }
+   return false;
+  }
+  return false;
+ }
+ private static boolean followsKernelStaticCall(JumpInsnNode jump) {
+  AbstractInsnNode prev=jump.getPrevious();
+  int shuffles=0;
+  while(prev!=null) {
+   int op=prev.getOpcode();
+   if(op<0||op==org.objectweb.asm.Opcodes.NOP) { prev=prev.getPrevious();continue; }
+   if(prev instanceof MethodInsnNode call) {
+    return op==org.objectweb.asm.Opcodes.INVOKESTATIC&&call.owner.startsWith("net/forbric/kernel/");
+   }
+   if(shuffles<2&&(op==org.objectweb.asm.Opcodes.DUP||(op>=org.objectweb.asm.Opcodes.ISTORE&&op<=org.objectweb.asm.Opcodes.ASTORE)
+     ||(op>=org.objectweb.asm.Opcodes.ILOAD&&op<=org.objectweb.asm.Opcodes.ALOAD))) {
+    shuffles++;prev=prev.getPrevious();continue;
+   }
+   return false;
+  }
+  return false;
+ }
+ private static boolean isPureValuePush(AbstractInsnNode insn) {
+  int op=insn.getOpcode();
+  return (op>=org.objectweb.asm.Opcodes.ACONST_NULL&&op<=org.objectweb.asm.Opcodes.LDC)
+    ||(op>=org.objectweb.asm.Opcodes.ILOAD&&op<=org.objectweb.asm.Opcodes.ALOAD);
  }
  /** {@code -Dforbric.mixinStubHostReport=off}: a handler attached only inside a carrier stub reads ATTACHED, as before. */
  static final String STUB_HOST_PROPERTY="forbric.mixinStubHostReport";

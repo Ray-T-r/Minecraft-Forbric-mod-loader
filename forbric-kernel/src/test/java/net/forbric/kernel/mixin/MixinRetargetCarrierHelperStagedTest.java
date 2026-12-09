@@ -72,7 +72,7 @@ class MixinRetargetCarrierHelperStagedTest {
 		MixinFit.Result after = MixinFit.evaluate(MixinRetarget.rewritten(mixin, plan), resolver);
 		assertEquals(MixinFit.Verdict.PARTIAL, after.verdict(), "after: " + after.unresolved());
 		assertEquals(1, after.unresolved().size(), "after: " + after.unresolved());
-		assertTrue(after.unresolved().get(0).startsWith("@Inject target Hud.extractHotbarAndDecorations never runs"), "after: " + after.unresolved());
+		assertTrue(after.unresolved().get(0).startsWith("@Redirect target Hud.extractHotbarAndDecorations never runs"), "after: " + after.unresolved());
 		System.setProperty(MixinFit.LIVENESS_PROPERTY, "off");
 		try {
 			MixinFit.Result bound = MixinFit.evaluate(MixinRetarget.rewritten(mixin, plan), resolver);

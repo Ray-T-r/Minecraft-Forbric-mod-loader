@@ -479,6 +479,15 @@ public final class MergedBaseUncalledMethods {
 		superclasses = lookup;
 	}
 
+	/** Test seam: clears the cached uncalled-methods table so {@value #EXTRA_PROPERTY} changes take effect in-process. */
+	static void reloadForTest() {
+		rows = null;
+		keys = null;
+		dead = null;
+		silenced = null;
+		owners = null;
+	}
+
 	/** Test and census seam: forgets what the installed mods reference. */
 	static void forgetGuests() {
 		GUEST_CALLED.clear();

@@ -11,6 +11,7 @@ import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
 @ResourceLock("ModCatalog") @ResourceLock("system-properties") @ResourceLock("native-game-references")
+@org.junit.jupiter.api.extension.ExtendWith(net.forbric.kernel.mixin.VanillaLambdaReference.class)
 class FinalMixinApplicationsTest {
  private static final String CONFIG="application-test.json", MIXIN="example.ProbeMixin", TARGET="game.Target";
  @BeforeEach @AfterEach void reset() {MixinCompatibility.reset();CompatibilityFindings.reset();MixinConfigOwners.publish(List.of(new MixinConfigOwners.Owned(CONFIG,"probe",Ecosystem.FABRIC)));}
@@ -190,6 +191,391 @@ class FinalMixinApplicationsTest {
   setup(2,-1,false,List.of(TARGET));suspect();observe(target(true,true,"handler$000$probe","()V"));
   assertEquals(CompatibilityFinding.Confidence.SUSPECTED,whole().confidence());assertTrue(CompatibilityFindings.confirmedRequired().isEmpty());
  }
+ /** Part B: when every target of a remembered Plan has been defined and none carries any @MixinMerged from that mixin,
+  * the ledger records a SUSPECTED 'did not apply' row rather than staying silent. */
+ @Test void aRememberedMixinThatNeverMergedIntoItsObservedTargetsIsSuspected() {
+  setup(1,-1,false,List.of(TARGET));
+  observe(target(false,false,"handler$000$probe","()V"));
+  CompatibilityFinding row=CompatibilityFindings.all().stream()
+    .filter(f->f.id().equals(MixinCompatibility.id(CONFIG,MIXIN))).findFirst()
+    .orElseThrow(()->new AssertionError("expected did-not-apply finding; got "+CompatibilityFindings.all()));
+  assertEquals(CompatibilityFinding.Confidence.SUSPECTED,row.confidence(),row.toString());
+  assertTrue(row.detail().contains("did not apply"),row.detail());
+  assertTrue(CompatibilityFindings.confirmedRequired().isEmpty());
+ }
+ /** Part C: an @Overwrite whose target method does not carry @MixinMerged from this mixin is reported as SUSPECTED,
+  * including pure @Overwrite mixins (no fake helper), superseded @Overwrites, multi-target misses, and uncalled @Overwrites. */
+ @Test void anUnappliedOrUncalledOverwriteIsRecordedInTheLedger() {
+  config(1);ClassNode m=new ClassNode();m.name=MIXIN.replace('.','/');
+  m.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",List.of(TARGET)));
+  MethodNode ow=new MethodNode(Opcodes.ACC_PUBLIC,"compute","()I",null,null);
+  ow.visibleAnnotations=new ArrayList<>(List.of(new AnnotationNode("Lorg/spongepowered/asm/mixin/Overwrite;")));
+  ow.instructions.add(new InsnNode(Opcodes.ICONST_1));ow.instructions.add(new InsnNode(Opcodes.IRETURN));
+  m.methods.add(ow);
+  FinalMixinApplications.remember(m);
+  // Pure @Overwrite failure: target has NO @MixinMerged at all (no fake helper$000).
+  ClassNode t=new ClassNode();t.version=Opcodes.V21;t.access=Opcodes.ACC_PUBLIC;t.name=TARGET.replace('.','/');t.superName="java/lang/Object";
+  MethodNode plain=new MethodNode(Opcodes.ACC_PUBLIC,"compute","()I",null,null);
+  plain.instructions.add(new InsnNode(Opcodes.ICONST_0));plain.instructions.add(new InsnNode(Opcodes.IRETURN));
+  t.methods.add(plain);
+  observe(t);
+  CompatibilityFinding row=CompatibilityFindings.all().stream()
+    .filter(f->f.id().startsWith("mixin-overwrite:")).findFirst()
+    .orElseThrow(()->new AssertionError("expected pure @Overwrite finding; got "+CompatibilityFindings.all()));
+  assertEquals(CompatibilityFinding.Confidence.SUSPECTED,row.confidence(),row.toString());
+  assertFalse(row.required());
+  assertTrue(row.detail().contains("did not replace"),row.detail());
+  assertTrue(CompatibilityFindings.confirmedRequired().isEmpty());
+
+  // Pure @Overwrite superseded by another mixin (still no fake helper$000).
+  reset();config(1);FinalMixinApplications.remember(m);
+  ClassNode superseded=new ClassNode();superseded.version=Opcodes.V21;superseded.access=Opcodes.ACC_PUBLIC;superseded.name=TARGET.replace('.','/');superseded.superName="java/lang/Object";
+  MethodNode otherOw=new MethodNode(Opcodes.ACC_PUBLIC,"compute","()I",null,null);
+  otherOw.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;","mixin","other.WinnerMixin"));
+  otherOw.instructions.add(new InsnNode(Opcodes.ICONST_2));otherOw.instructions.add(new InsnNode(Opcodes.IRETURN));
+  superseded.methods.add(otherOw);
+  observe(superseded);
+  CompatibilityFinding supRow=CompatibilityFindings.all().stream()
+    .filter(f->f.id().startsWith("mixin-overwrite:")).findFirst()
+    .orElseThrow(()->new AssertionError("expected superseded @Overwrite finding; got "+CompatibilityFindings.all()));
+  assertEquals(CompatibilityFinding.Confidence.SUSPECTED,supRow.confidence(),supRow.toString());
+  assertTrue(supRow.detail().contains("superseded by other.WinnerMixin"),supRow.detail());
+  assertTrue(supRow.evidence().contains("overwritten instead by other.WinnerMixin"),supRow.evidence().toString());
+
+  // Multi-target @Overwrite [TARGET, game.SecondTarget]: merges on TARGET first, then superseded on game.SecondTarget.
+  reset();config(1);
+  String secondTarget="game.SecondTarget";
+  ClassNode multi=new ClassNode();multi.name=MIXIN.replace('.','/');
+  multi.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",List.of(TARGET,secondTarget)));
+  multi.methods.add(ow);
+  FinalMixinApplications.remember(multi);
+  ClassNode firstMerged=new ClassNode();firstMerged.version=Opcodes.V21;firstMerged.access=Opcodes.ACC_PUBLIC;firstMerged.name=TARGET.replace('.','/');firstMerged.superName="java/lang/Object";
+  MethodNode firstOw=new MethodNode(Opcodes.ACC_PUBLIC,"compute","()I",null,null);
+  firstOw.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;","mixin",MIXIN));
+  firstOw.instructions.add(new InsnNode(Opcodes.ICONST_1));firstOw.instructions.add(new InsnNode(Opcodes.IRETURN));
+  firstMerged.methods.add(firstOw);
+  observe(firstMerged);
+  ClassNode secondLost=new ClassNode();secondLost.version=Opcodes.V21;secondLost.access=Opcodes.ACC_PUBLIC;secondLost.name=secondTarget.replace('.','/');secondLost.superName="java/lang/Object";
+  MethodNode secondOther=new MethodNode(Opcodes.ACC_PUBLIC,"compute","()I",null,null);
+  secondOther.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;","mixin","other.WinnerMixin"));
+  secondOther.instructions.add(new InsnNode(Opcodes.ICONST_3));secondOther.instructions.add(new InsnNode(Opcodes.IRETURN));
+  secondLost.methods.add(secondOther);
+  ClassWriter sw=new ClassWriter(0);secondLost.accept(sw);
+  FinalMixinApplications.observe(secondTarget,sw.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed(name,desc)));
+  CompatibilityFinding secondRow=CompatibilityFindings.all().stream()
+    .filter(f->f.id().startsWith("mixin-overwrite:")&&f.id().endsWith("@"+secondTarget)).findFirst()
+    .orElseThrow(()->new AssertionError("expected multi-target @Overwrite finding on "+secondTarget+"; got "+CompatibilityFindings.all()));
+  assertEquals(CompatibilityFinding.Confidence.SUSPECTED,secondRow.confidence(),secondRow.toString());
+  assertTrue(secondRow.detail().contains("superseded by other.WinnerMixin"),secondRow.detail());
+
+  // Positive control: compute()I carries @MixinMerged(mixin=MIXIN) -> no overwrite finding.
+  reset();config(1);FinalMixinApplications.remember(m);suspect();
+  ClassNode replaced=target(false,false,"helper$000","()V");replaced.methods.clear();
+  MethodNode mergedOw=new MethodNode(Opcodes.ACC_PUBLIC,"compute","()I",null,null);
+  mergedOw.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;","mixin",MIXIN));
+  mergedOw.instructions.add(new InsnNode(Opcodes.ICONST_1));mergedOw.instructions.add(new InsnNode(Opcodes.IRETURN));
+  replaced.methods.add(mergedOw);
+  observe(replaced);
+  assertTrue(CompatibilityFindings.all().stream().noneMatch(f->f.id().startsWith("mixin-overwrite:")),CompatibilityFindings.all().toString());
+  assertEquals(CompatibilityFinding.Confidence.RESOLVED,whole().confidence());
+
+  // Uncalled @Overwrite: Hud.extractHotbarAndDecorations overwritten by this mixin, nothing calls it.
+  reset();
+  String hud="net.minecraft.client.gui.Hud",hudDesc="(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/DeltaTracker;)V";
+  config(1);ClassNode hudMixin=new ClassNode();hudMixin.name=MIXIN.replace('.','/');
+  hudMixin.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",List.of(hud)));
+  MethodNode hudOw=new MethodNode(Opcodes.ACC_PUBLIC,"extractHotbarAndDecorations",hudDesc,null,null);
+  hudOw.visibleAnnotations=new ArrayList<>(List.of(new AnnotationNode("Lorg/spongepowered/asm/mixin/Overwrite;")));
+  hudOw.instructions.add(new InsnNode(Opcodes.RETURN));
+  hudMixin.methods.add(hudOw);
+  FinalMixinApplications.remember(hudMixin);
+  ClassNode hudNode=new ClassNode();hudNode.version=Opcodes.V21;hudNode.access=Opcodes.ACC_PUBLIC;hudNode.name=hud.replace('.','/');hudNode.superName="java/lang/Object";
+  MethodNode hudMerged=new MethodNode(Opcodes.ACC_PUBLIC,"extractHotbarAndDecorations",hudDesc,null,null);
+  hudMerged.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;","mixin",MIXIN));
+  hudMerged.instructions.add(new InsnNode(Opcodes.RETURN));
+  hudNode.methods.add(hudMerged);
+  ClassWriter hw=new ClassWriter(0);hudNode.accept(hw);
+  FinalMixinApplications.observe(hud,hw.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed(name,desc)));
+  CompatibilityFinding deadOw=CompatibilityFindings.all().stream()
+    .filter(f->f.id().startsWith("mixin-overwrite:")).findFirst()
+    .orElseThrow(()->new AssertionError("expected uncalled @Overwrite finding; got "+CompatibilityFindings.all()));
+  assertEquals(CompatibilityFinding.Confidence.SUSPECTED,deadOw.confidence(),deadOw.toString());
+  assertTrue(deadOw.detail().contains("never runs"),deadOw.detail());
+ }
+ /** Part D: an understood injector whose @At finds 2 INVOKE sites natively and only 1 here is reported as SUSPECTED
+  * even though its handler attached once; and a name-only selector binding a different overload is reported too. */
+ @Test void pointSetCardinalityAndOverloadMismatchAreReportedAsSuspected(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temporary) throws Exception {
+  String targetInternal=TARGET.replace('.','/');
+  ClassNode nativeClass=pingTarget(targetInternal,2);
+  byte[] currentBytes=classBytes(pingTarget(targetInternal,1));
+  java.nio.file.Path jar=temporary.resolve("current-point.jar");
+  try(var out=new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(jar))){
+   out.putNextEntry(new java.util.zip.ZipEntry(targetInternal+".class"));out.write(currentBytes);out.closeEntry();
+  }
+  try(var loader=new net.forbric.kernel.classloading.ForbricClassLoader(new java.net.URL[]{jar.toUri().toURL()},getClass().getClassLoader())){
+   NativeGameReferences.bind(loader);
+   NativeGameReferences.referenceForTest((eco,owner)->targetInternal.equals(owner)?nativeClass:null);
+   config(1);
+   ClassNode m=new ClassNode();m.name=MIXIN.replace('.','/');
+   m.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",List.of(TARGET)));
+   MethodNode h=new MethodNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_STATIC,"probe","(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",null,null);
+   AnnotationNode at=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+   at.values=new ArrayList<>(List.of("value","INVOKE","target","Lgame/Helper;ping()V","ordinal",0));
+   AnnotationNode inj=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Inject;");
+   inj.values=new ArrayList<>(List.of("method",List.of("run()V"),"at",List.of(at)));
+   h.visibleAnnotations=new ArrayList<>(List.of(inj));
+   m.methods.add(h);
+   FinalMixinApplications.remember(m);
+   ClassNode woven=target(true,true,"handler$000$probe",h.desc);
+   ClassWriter w=new ClassWriter(0);woven.accept(w);
+   FinalMixinApplications.observe(TARGET,w.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed("handler$000$probe",desc)));
+   CompatibilityFinding row=CompatibilityFindings.all().stream()
+     .filter(f->f.id().startsWith("mixin-injector:")).findFirst()
+     .orElseThrow(()->new AssertionError("expected point-set divergence finding; got "+CompatibilityFindings.all()));
+   assertEquals(CompatibilityFinding.Confidence.SUSPECTED,row.confidence(),row.toString());
+   assertFalse(row.required());
+   assertTrue(row.detail().contains("binds 2 sites natively, 1 here"),row.detail());
+
+   // Name-only selector binding another overload: native has work(I)V first, current has work(Ljava/lang/String;)V first.
+   reset();
+   ClassNode nativeOverload=overloadTarget(targetInternal,"(I)V","(Ljava/lang/String;)V");
+   byte[] currentOverload=classBytes(overloadTarget(targetInternal,"(Ljava/lang/String;)V","(I)V"));
+   java.nio.file.Path jar2=temporary.resolve("current-overload.jar");
+   try(var out=new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(jar2))){
+    out.putNextEntry(new java.util.zip.ZipEntry(targetInternal+".class"));out.write(currentOverload);out.closeEntry();
+   }
+   try(var loader2=new net.forbric.kernel.classloading.ForbricClassLoader(new java.net.URL[]{jar2.toUri().toURL()},getClass().getClassLoader())){
+    NativeGameReferences.bind(loader2);
+    NativeGameReferences.referenceForTest((eco,owner)->targetInternal.equals(owner)?nativeOverload:null);
+    config(1);
+    ClassNode m2=new ClassNode();m2.name=MIXIN.replace('.','/');
+    m2.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",List.of(TARGET)));
+    MethodNode h2=new MethodNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_STATIC,"probe","(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",null,null);
+    AnnotationNode at2=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+    at2.values=new ArrayList<>(List.of("value","HEAD"));
+    AnnotationNode inj2=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Inject;");
+    inj2.values=new ArrayList<>(List.of("method",List.of("work"),"at",List.of(at2)));
+    h2.visibleAnnotations=new ArrayList<>(List.of(inj2));
+    m2.methods.add(h2);
+    FinalMixinApplications.remember(m2);
+    ClassNode woven2=target(true,true,"handler$000$probe",h2.desc);
+    ClassWriter w2=new ClassWriter(0);woven2.accept(w2);
+    FinalMixinApplications.observe(TARGET,w2.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed("handler$000$probe",desc)));
+    CompatibilityFinding row2=CompatibilityFindings.all().stream()
+      .filter(f->f.id().startsWith("mixin-injector:")).findFirst()
+      .orElseThrow(()->new AssertionError("expected overload-mismatch finding; got "+CompatibilityFindings.all()));
+    assertEquals(CompatibilityFinding.Confidence.SUSPECTED,row2.confidence(),row2.toString());
+    assertTrue(row2.detail().contains("name-only selector binds another overload"),row2.detail());
+   }
+
+   // Positive controls: (a) matching native/current counts (2 vs 2) -> ATTACHED, zero findings;
+   // (b) a point already marked by CurrentBodyOrdinals -> treated as consistent, zero findings.
+   reset();
+   byte[] matchingBytes=classBytes(pingTarget(targetInternal,2));
+   java.nio.file.Path jar3=temporary.resolve("current-match.jar");
+   try(var out=new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(jar3))){
+    out.putNextEntry(new java.util.zip.ZipEntry(targetInternal+".class"));out.write(matchingBytes);out.closeEntry();
+   }
+   try(var loader3=new net.forbric.kernel.classloading.ForbricClassLoader(new java.net.URL[]{jar3.toUri().toURL()},getClass().getClassLoader())){
+    NativeGameReferences.bind(loader3);
+    NativeGameReferences.referenceForTest((eco,owner)->targetInternal.equals(owner)?nativeClass:null);
+    config(1);FinalMixinApplications.remember(m);
+    FinalMixinApplications.observe(TARGET,w.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed("handler$000$probe",desc)));
+    assertTrue(CompatibilityFindings.all().isEmpty(),"matching 2-vs-2 site count must stay ATTACHED: "+CompatibilityFindings.all());
+   }
+   reset();
+   NativeGameReferences.bind(loader);
+   NativeGameReferences.referenceForTest((eco,owner)->targetInternal.equals(owner)?nativeClass:null);
+   config(1);CurrentBodyOrdinals.mark(h);FinalMixinApplications.remember(m);
+   FinalMixinApplications.observe(TARGET,w.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed("handler$000$probe",desc)));
+   assertTrue(CompatibilityFindings.all().isEmpty(),"CurrentBodyOrdinals-repaired point must stay ATTACHED: "+CompatibilityFindings.all());
+  } finally {
+   NativeGameReferences.referenceForTest(null);
+   NativeGameReferences.bind(null);
+  }
+ }
+ /** Major #1a: a single method whose descriptor changed (e.g., NeoForge added a parameter to a lambda) is NOT an
+  * overload misbind, whereas prepending a second overload while the native descriptor still exists IS one. */
+ @Test void singleMethodWithChangedDescriptorIsNotAnOverloadMismatch(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temporary) throws Exception {
+  String targetInternal=TARGET.replace('.','/');
+  ClassNode nativeSingle=singleMethodTarget(targetInternal,"lambda$addMainPass$0","(I)V");
+  byte[] currentSingle=classBytes(singleMethodTarget(targetInternal,"lambda$addMainPass$0","(IZ)V"));
+  java.nio.file.Path jar=temporary.resolve("single-desc-change.jar");
+  try(var out=new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(jar))){
+   out.putNextEntry(new java.util.zip.ZipEntry(targetInternal+".class"));out.write(currentSingle);out.closeEntry();
+  }
+  try(var loader=new net.forbric.kernel.classloading.ForbricClassLoader(new java.net.URL[]{jar.toUri().toURL()},getClass().getClassLoader())){
+   NativeGameReferences.bind(loader);
+   NativeGameReferences.referenceForTest((eco,owner)->targetInternal.equals(owner)?nativeSingle:null);
+   config(1);
+   ClassNode m=new ClassNode();m.name=MIXIN.replace('.','/');
+   m.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",List.of(TARGET)));
+   MethodNode h=new MethodNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_STATIC,"probe","(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",null,null);
+   AnnotationNode at=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");at.values=new ArrayList<>(List.of("value","HEAD"));
+   AnnotationNode inj=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Inject;");inj.values=new ArrayList<>(List.of("method",List.of("lambda$addMainPass$0"),"at",List.of(at)));
+   h.visibleAnnotations=new ArrayList<>(List.of(inj));m.methods.add(h);
+   FinalMixinApplications.remember(m);
+   ClassNode woven=target(true,true,"handler$000$probe",h.desc);
+   ClassWriter w=new ClassWriter(0);woven.accept(w);
+   FinalMixinApplications.observe(TARGET,w.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed("handler$000$probe",desc)));
+   assertTrue(CompatibilityFindings.all().isEmpty(),"single method with changed descriptor must not be reported as overload misbind: "+CompatibilityFindings.all());
+  } finally {
+   NativeGameReferences.referenceForTest(null);
+   NativeGameReferences.bind(null);
+  }
+
+  // VANILLA_BODY twin appended by VanillaMemberTwinInjector beside NeoForge's live method (GuiRenderer.preparePictureInPictureState).
+  reset();
+  String guiInternal="net/minecraft/client/gui/render/GuiRenderer",guiDotted=guiInternal.replace('/','.');
+  String pipNat="(Lnet/minecraft/client/renderer/state/gui/pip/PictureInPictureRenderState;I)V";
+  String pipLive="(Lnet/minecraft/client/renderer/state/gui/pip/PictureInPictureRenderState;IZ)Z";
+  ClassNode guiNative=singleMethodTarget(guiInternal,"preparePictureInPictureState",pipNat);
+  ClassNode guiCurrent=singleMethodTarget(guiInternal,"preparePictureInPictureState",pipLive);
+  MethodNode twinCopy=new MethodNode(Opcodes.ACC_PRIVATE,"preparePictureInPictureState",pipNat,null,null);
+  twinCopy.instructions.add(new InsnNode(Opcodes.RETURN));guiCurrent.methods.add(twinCopy);
+  java.nio.file.Path jarTwin=temporary.resolve("gui-twin.jar");
+  try(var out=new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(jarTwin))){
+   out.putNextEntry(new java.util.zip.ZipEntry(guiInternal+".class"));out.write(classBytes(guiCurrent));out.closeEntry();
+  }
+  try(var loaderTwin=new net.forbric.kernel.classloading.ForbricClassLoader(new java.net.URL[]{jarTwin.toUri().toURL()},getClass().getClassLoader())){
+   NativeGameReferences.bind(loaderTwin);
+   NativeGameReferences.referenceForTest((eco,owner)->guiInternal.equals(owner)?guiNative:null);
+   config(1);
+   ClassNode mGui=new ClassNode();mGui.name=MIXIN.replace('.','/');
+   mGui.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",List.of(guiDotted)));
+   MethodNode hGui=new MethodNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_STATIC,"probe","(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",null,null);
+   AnnotationNode atGui=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");atGui.values=new ArrayList<>(List.of("value","HEAD"));
+   AnnotationNode injGui=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Inject;");injGui.values=new ArrayList<>(List.of("method",List.of("preparePictureInPictureState"),"at",List.of(atGui)));
+   hGui.visibleAnnotations=new ArrayList<>(List.of(injGui));mGui.methods.add(hGui);
+   FinalMixinApplications.remember(mGui);
+   ClassNode wovenGui=targetFor(guiInternal,true,true,"handler$000$probe",hGui.desc);
+   ClassWriter wg=new ClassWriter(0);wovenGui.accept(wg);
+   FinalMixinApplications.observe(guiDotted,wg.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed("handler$000$probe",desc)));
+   assertTrue(CompatibilityFindings.all().isEmpty(),"live method beside VanillaMemberTwinInjector VANILLA_BODY twin must not be flagged as overload misbind: "+CompatibilityFindings.all());
+  } finally {
+   NativeGameReferences.referenceForTest(null);
+   NativeGameReferences.bind(null);
+  }
+ }
+ /** Major #1b: VanillaEarlyReturns splits (with or without MixinNativeTail) and kernel guard returns produce no Part D false positives. */
+ @Test void vanillaEarlyReturnsAndKernelGuardReturnProduceNoPointSetDivergence(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temporary) throws Exception {
+  String foldedInternal="net/forbric/kernel/transform/VanillaEarlyReturnsTest$Folded";
+  String foldedDotted=foldedInternal.replace('/','.');
+  ClassNode nativeFolded=readClassResource(foldedInternal);
+  ClassNode splitCurrent=readClassResource(foldedInternal);
+  ClassNode vanillaRef=readClassResource("net/forbric/kernel/transform/VanillaEarlyReturnsTest$Vanilla");
+  Map<String,Map<String,List<String>>> rows=new HashMap<>();
+  var labelsMethod=net.forbric.kernel.transform.VanillaEarlyReturns.class.getDeclaredMethod("labels",MethodNode.class);
+  labelsMethod.setAccessible(true);
+  for(MethodNode vm:vanillaRef.methods) {
+   if("<init>".equals(vm.name)&&"()V".equals(vm.desc))continue;
+   @SuppressWarnings("unchecked") Map<String,List<String>> l=(Map<String,List<String>>)labelsMethod.invoke(null,vm);
+   rows.put(vm.name+vm.desc,l);
+  }
+  var restoreMethod=net.forbric.kernel.transform.VanillaEarlyReturns.class.getDeclaredMethod("restore",ClassNode.class,Map.class);
+  restoreMethod.setAccessible(true);
+  restoreMethod.invoke(null,splitCurrent,rows);
+
+  byte[] splitBytes=classBytes(splitCurrent);
+  // Also build a class with a kernel guard early return (like DeferredStateCacheInjector on initCache()V).
+  String guardInternal="game/GuardTarget";
+  ClassNode nativeGuard=singleMethodTarget(guardInternal,"initCache","()V");
+  ClassNode currentGuard=new ClassNode();currentGuard.visit(Opcodes.V21,Opcodes.ACC_PUBLIC,guardInternal,null,"java/lang/Object",null);
+  MethodNode gm=new MethodNode(Opcodes.ACC_PUBLIC,"initCache","()V",null,null);
+  LabelNode compute=new LabelNode();
+  gm.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));
+  gm.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC,"net/forbric/kernel/util/KernelDeferredStateCaches","defer","(Ljava/lang/Object;)Z",false));
+  gm.instructions.add(new JumpInsnNode(Opcodes.IFEQ,compute));
+  gm.instructions.add(new InsnNode(Opcodes.RETURN));
+  gm.instructions.add(compute);
+  gm.instructions.add(new InsnNode(Opcodes.RETURN));
+  currentGuard.methods.add(gm);
+
+  java.nio.file.Path jar=temporary.resolve("early-returns.jar");
+  try(var out=new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(jar))){
+   out.putNextEntry(new java.util.zip.ZipEntry(foldedInternal+".class"));out.write(splitBytes);out.closeEntry();
+   out.putNextEntry(new java.util.zip.ZipEntry(guardInternal+".class"));out.write(classBytes(currentGuard));out.closeEntry();
+  }
+  try(var loader=new net.forbric.kernel.classloading.ForbricClassLoader(new java.net.URL[]{jar.toUri().toURL()},getClass().getClassLoader())){
+   NativeGameReferences.bind(loader);
+   NativeGameReferences.referenceForTest((eco,owner)->foldedInternal.equals(owner)?nativeFolded:guardInternal.equals(owner)?nativeGuard:null);
+   MixinConfigOwners.publish(List.of(new MixinConfigOwners.Owned(CONFIG,"probe",Ecosystem.NEOFORGE)));
+   config(1);
+   // Plain @At("RETURN") on a VanillaEarlyReturns-split NeoForge target (e.g., lambdynlights / lithium / balm).
+   ClassNode m=new ClassNode();m.name=MIXIN.replace('.','/');
+   m.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",List.of(foldedDotted)));
+   MethodNode h=new MethodNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_STATIC,"probe","(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",null,null);
+   AnnotationNode at=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");at.values=new ArrayList<>(List.of("value","RETURN"));
+   AnnotationNode inj=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Inject;");inj.values=new ArrayList<>(List.of("method",List.of("guard"),"at",List.of(at)));
+   h.visibleAnnotations=new ArrayList<>(List.of(inj));m.methods.add(h);
+   FinalMixinApplications.remember(m);
+   ClassNode woven=targetFor(foldedInternal,true,true,"handler$000$probe",h.desc);
+   woven.methods.getLast().instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC,foldedInternal,"handler$000$probe",h.desc,false));
+   ClassWriter w=new ClassWriter(0);woven.accept(w);
+   FinalMixinApplications.observe(foldedDotted,w.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed("handler$000$probe",desc)));
+   assertTrue(CompatibilityFindings.all().isEmpty(),"VanillaEarlyReturns split must not produce Part D finding: "+CompatibilityFindings.all());
+
+   // Kernel guard early return (DeferredStateCacheInjector shape) with plain @At("RETURN").
+   reset();
+   MixinConfigOwners.publish(List.of(new MixinConfigOwners.Owned(CONFIG,"probe",Ecosystem.NEOFORGE)));
+   config(1);
+   ClassNode mGuard=new ClassNode();mGuard.name=MIXIN.replace('.','/');
+   mGuard.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",List.of("game.GuardTarget")));
+   MethodNode hGuard=new MethodNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_STATIC,"probe","(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",null,null);
+   AnnotationNode atGuard=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");atGuard.values=new ArrayList<>(List.of("value","RETURN"));
+   AnnotationNode injGuard=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Inject;");injGuard.values=new ArrayList<>(List.of("method",List.of("initCache()V"),"at",List.of(atGuard)));
+   hGuard.visibleAnnotations=new ArrayList<>(List.of(injGuard));mGuard.methods.add(hGuard);
+   FinalMixinApplications.remember(mGuard);
+   ClassNode wovenGuard=targetFor(guardInternal,true,true,"handler$000$probe",hGuard.desc);
+   wovenGuard.methods.getLast().instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC,guardInternal,"handler$000$probe",hGuard.desc,false));
+   ClassWriter wg=new ClassWriter(0);wovenGuard.accept(wg);
+   FinalMixinApplications.observe("game.GuardTarget",wg.toByteArray(),(mx,name,desc)->List.of(new FinalMixinApplications.Renamed("handler$000$probe",desc)));
+   assertTrue(CompatibilityFindings.all().isEmpty(),"kernel guard early return must not produce Part D finding: "+CompatibilityFindings.all());
+  } finally {
+   NativeGameReferences.referenceForTest(null);
+   NativeGameReferences.bind(null);
+  }
+ }
+ /** Minor #1 & #3: MixinCompatibility.reset() clears PluginDeclinedMixins config plugins, and MixinFit.pointCount rejects regex/quantified targets. */
+ @Test void resetClearsPluginDeclinedConfigMappingAndPointCountRejectsPatternTargets() {
+  Object declining=new Object(){ @SuppressWarnings("unused") public boolean shouldApplyMixin(String t,String m){return false;} };
+  String pluginName=declining.getClass().getName();
+  String json="{\"required\":true,\"package\":\"example\",\"plugin\":\""+pluginName+"\",\"mixins\":[\"ProbeMixin\"]}";
+  MixinCompatibility.rememberOriginalConfig(CONFIG,json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  PluginDeclinedMixins.rememberPlugin(declining);
+  assertTrue(PluginDeclinedMixins.declinesAll(CONFIG,MIXIN,List.of(TARGET)));
+  MixinCompatibility.reset();
+  // Even if the plugin instance is re-registered in a new session, the old config->plugin mapping must be gone.
+  PluginDeclinedMixins.rememberPlugin(declining);
+  assertFalse(PluginDeclinedMixins.declinesAll(CONFIG,MIXIN,List.of(TARGET)),"MixinCompatibility.reset() must clear PluginDeclinedMixins");
+  PluginDeclinedMixins.reset();
+
+  MethodNode m=pingTarget(TARGET.replace('.','/'),2).methods.getFirst();
+  assertEquals(2,MixinFit.pointCount(m,"INVOKE","Lgame/Helper;ping()V",-1));
+  assertEquals(-1,MixinFit.pointCount(m,"INVOKE","/ping/",-1),"regex @At target is unmodelled");
+  assertEquals(-1,MixinFit.pointCount(m,"INVOKE","Lgame/Helper;ping{2}()V",-1),"quantified @At target is unmodelled");
+ }
+ private static ClassNode singleMethodTarget(String internal,String name,String desc){
+  ClassNode n=new ClassNode();n.visit(Opcodes.V21,Opcodes.ACC_PUBLIC,internal,null,"java/lang/Object",null);
+  MethodNode m=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,name,desc,null,null);m.instructions.add(new InsnNode(Opcodes.RETURN));n.methods.add(m);return n;
+ }
+ private static ClassNode readClassResource(String internal) throws Exception {
+  try(var in=FinalMixinApplicationsTest.class.getResourceAsStream("/"+internal+".class")){
+   assertNotNull(in,internal);ClassNode n=new ClassNode();new ClassReader(in.readAllBytes()).accept(n,0);return n;
+  }
+ }
+ private static ClassNode pingTarget(String internal,int pings){
+  ClassNode n=new ClassNode();n.visit(Opcodes.V21,Opcodes.ACC_PUBLIC,internal,null,"java/lang/Object",null);
+  MethodNode run=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"run","()V",null,null);
+  for(int i=0;i<pings;i++)run.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC,"game/Helper","ping","()V",false));
+  run.instructions.add(new InsnNode(Opcodes.RETURN));n.methods.add(run);return n;
+ }
+ private static ClassNode overloadTarget(String internal,String firstDesc,String secondDesc){
+  ClassNode n=new ClassNode();n.visit(Opcodes.V21,Opcodes.ACC_PUBLIC,internal,null,"java/lang/Object",null);
+  for(String d:List.of(firstDesc,secondDesc)){MethodNode m=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"work",d,null,null);m.instructions.add(new InsnNode(Opcodes.RETURN));n.methods.add(m);}
+  return n;
+ }
+ private static byte[] classBytes(ClassNode n){ClassWriter w=new ClassWriter(ClassWriter.COMPUTE_MAXS);n.accept(w);return w.toByteArray();}
  private static final String FUEL="net.minecraft.world.level.block.entity.FuelValues",
    BURN_STUB="(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/world/flag/FeatureFlagSet;I)Lnet/minecraft/world/level/block/entity/FuelValues;",
    BURN_BODY="(Lnet/minecraft/world/level/block/entity/FuelValues$Builder;I)Lnet/minecraft/world/level/block/entity/FuelValues;";
@@ -261,7 +647,8 @@ class FinalMixinApplicationsTest {
   m.invisibleParameterAnnotations=new List[]{new ArrayList<>(List.of(new AnnotationNode("Lcom/llamalad7/mixinextras/sugar/Local;")))};return n;}
  private ClassNode mixin(int require,boolean group,List<String> targets){ClassNode n=new ClassNode();n.name=MIXIN.replace('.','/');n.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/Mixin;","targets",targets));n.methods.add(injector("probe",require,group));return n;}
  private MethodNode injector(String name,int require,boolean group){MethodNode m=new MethodNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_STATIC,name,"()V",null,null);m.visibleAnnotations=new ArrayList<>(List.of(annotation("Lorg/spongepowered/asm/mixin/injection/Inject;","require",require)));if(group)m.visibleAnnotations.add(annotation("Lorg/spongepowered/asm/mixin/injection/Group;","name","alternatives"));return m;}
- private ClassNode target(boolean call,boolean merged,String name,String desc){ClassNode n=new ClassNode();n.version=Opcodes.V21;n.name=TARGET.replace('.','/');n.superName="java/lang/Object";n.access=Opcodes.ACC_PUBLIC;MethodNode h=new MethodNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_STATIC,name,desc,null,null);h.instructions.add(new InsnNode(Opcodes.RETURN));if(merged)h.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;","mixin",MIXIN));n.methods.add(h);if(call){MethodNode m=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"caller","()V",null,null);m.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC,n.name,name,desc,false));m.instructions.add(new InsnNode(Opcodes.RETURN));n.methods.add(m);}return n;}
+ private ClassNode target(boolean call,boolean merged,String name,String desc){return targetFor(TARGET.replace('.','/'),call,merged,name,desc);}
+ private ClassNode targetFor(String owner,boolean call,boolean merged,String name,String desc){ClassNode n=new ClassNode();n.version=Opcodes.V21;n.name=owner;n.superName="java/lang/Object";n.access=Opcodes.ACC_PUBLIC;MethodNode h=new MethodNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_STATIC,name,desc,null,null);h.instructions.add(new InsnNode(Opcodes.RETURN));if(merged)h.visibleAnnotations=List.of(annotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;","mixin",MIXIN));n.methods.add(h);if(call){MethodNode m=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"caller","()V",null,null);m.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC,n.name,name,desc,false));m.instructions.add(new InsnNode(Opcodes.RETURN));n.methods.add(m);}return n;}
  private void observe(ClassNode n){ClassWriter w=new ClassWriter(0);n.accept(w);FinalMixinApplications.observe(TARGET,w.toByteArray(),(mixin,name,desc)->List.of(new FinalMixinApplications.Renamed(name.equals("second")?"handler$001$second":"handler$000$probe",desc)));}
  private void suspect(){MixinCompatibility.record(CONFIG,MIXIN,"preflight unresolved anchors",CompatibilityFinding.Confidence.SUSPECTED,true,List.of("probe"));}
  private CompatibilityFinding whole(){return CompatibilityFindings.all().stream().filter(f->f.id().equals(MixinCompatibility.id(CONFIG,MIXIN))).findFirst().orElseThrow();}
