@@ -53,6 +53,7 @@ import net.forbric.kernel.fabric.KernelModMetadata;
 import net.forbric.kernel.mixin.MergedBaseMixinCompat;
 import net.forbric.kernel.mixin.MixinConfigPolicy;
 import net.forbric.kernel.util.Caught;
+import net.forbric.kernel.util.CodeRoots;
 import net.forbric.kernel.util.ForbricLog;
 import net.forbric.api.UnifiedDependency;
 import net.forbric.kernel.fabric.KernelMetadataSupport;
@@ -194,12 +195,14 @@ public final class KernelFabricEcosystem {
 
 		fabric.register(new KernelModContainer(
 				KernelModMetadata.builtin("minecraft", gameVersion, "Minecraft"), gameJar, null));
-		fabric.register(new KernelModContainer(
-				KernelModMetadata.builtin("java", String.valueOf(Runtime.version().feature()), "Java"), null, null));
-		KernelModContainer fabricLoader = new KernelModContainer(
+		// The other two built-ins own no mod jar, but each still came from a place on disk, as on Fabric: Fabric Loader
+		// roots java at java.home and fabricloader at its own jar. A mod listing every mod's first root needs one for each.
+		fabric.register(KernelModContainer.builtin(
+				KernelModMetadata.builtin("java", String.valueOf(Runtime.version().feature()), "Java"), javaHome()));
+		KernelModContainer fabricLoader = KernelModContainer.builtin(
 				KernelModMetadata.builtin("fabricloader", FABRIC_LOADER_API_LEVEL, "Fabric Loader (Forbric kernel)", Map.of(),
 						loaderEntrypoints(envType)),
-				null, null);
+				CodeRoots.of(KernelFabricLoader.class));
 		fabric.register(fabricLoader);
 		List<KernelModContainer> inLoader = registerLoaderNested(fabric, fabricLoader, platformJars, envType,
 				orderByDependency(discovery.getContainers()), dupes);
@@ -283,10 +286,17 @@ public final class KernelFabricEcosystem {
 			// Shown as its own Fabric build shows itself: that build's fabric.mod.json is how the mod presents itself to
 			// a Fabric mod list, and the bare id made it a nameless, iconless row on Mod Menu.
 			LosingBuild shown = losingBuildOf(discovery, dupes, alias.modId());
+			// Where its files are read from, which is also where it says it came from: the jar that won the id. An id
+			// only the losing Fabric half declares has no winner of its own -- a universal jar whose fabric.mod.json
+			// names a different id than its neoforge.mods.toml -- and then the jar that declared it is the one place
+			// it is on disk. Without one the identity had no root and an UNKNOWN origin, and a mod mapping every
+			// container to its first root stopped the game on it.
+			Path source = presenceSource(alias.modId(), dupes);
+			if (source == null && shown != null) source = shown.jar();
 			fabric.register(KernelModContainer.presence(KernelModMetadata.presenceShownAs(
 					shown == null ? null : shown.metadata(), alias.modId(), alias.version(),
 					foreignCustomValues(alias.modId()), entrypoints),
-					presenceSource(alias.modId(), dupes), shown == null ? null : shown.jar()));
+					source, shown == null ? null : shown.jar()));
 			ForbricLog.info("[Forbric/Fabric] presence alias '%s' %s — its Fabric jar lost arbitration, but the "
 					+ "winning jar supplies the classes; isModLoaded now answers", alias.modId(), alias.version());
 		}
@@ -1365,6 +1375,12 @@ public final class KernelFabricEcosystem {
 			if (id.equals(mod.getId())) return loadedFrom(mod);
 		}
 		return null;
+	}
+
+	/** Where the {@code java} built-in comes from, as Fabric Loader has it: the running Java's {@code java.home}. */
+	private static Path javaHome() {
+		String home = System.getProperty("java.home");
+		return home == null || home.isBlank() ? null : Path.of(home);
 	}
 
 	/** The jar a Forge-family mod was discovered in, when it is one this machine can read. */
