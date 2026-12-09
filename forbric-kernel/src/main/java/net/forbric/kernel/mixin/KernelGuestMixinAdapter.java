@@ -567,7 +567,7 @@ public final class KernelGuestMixinAdapter {
 		// The mixins the kernel leaves out by name (MergedBaseMixinCompat's hand list, -Dforbric.suppressMixins) never reach
 		// Mixin, and reportNamedSuppressions has their row: a verdict line about one, or a place in the PARTIAL count, would
 		// describe a mixin that is not there (fabric-loot-api's ReloadableServerRegistriesMixin read PARTIAL, then suppressed).
-		MergedBaseMixinCompat.discover(configName, configJson, resource);
+		MergedBaseMixinCompat.discover(configName, configJson, resource, side);
 		List<String> named = ForbricMixinService.suppressedMixinsFor(configName);
 		Object defaultRequire = config.get(List.of("injectors", "defaultRequire"));
 		int configMinimum = defaultRequire instanceof Number n ? Math.max(0, n.intValue()) : 0;

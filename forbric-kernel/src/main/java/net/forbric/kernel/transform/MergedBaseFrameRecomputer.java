@@ -34,6 +34,10 @@ public final class MergedBaseFrameRecomputer implements ClassTransformer {
         try {
             ClassNode original = node(input);
             if (original.methods.stream().noneMatch(MergedBaseFrameRecomputer::hasReferenceFrame)) return input;
+            // A mixin class is read, never defined: Mixin refuses to let one load (an accessor or invoker interface aside),
+            // and the code it merges into a target has its frames computed anew there. Its own frames are never verified,
+            // so there is nothing to repair, and a repair that cannot be proved is nothing to report.
+            if (neverVerified(original)) return input;
             // The current definition wins over a raw resource for this class while it is being transformed.
             hierarchy.put(original.name, new String[] {original.superName, (original.access & Opcodes.ACC_INTERFACE) != 0 ? "1" : "0"});
             // What this one judgment asked for and no class file gave. Local on purpose: absence is not a hierarchy fact,
@@ -105,6 +109,15 @@ public final class MergedBaseFrameRecomputer implements ClassTransformer {
     private static List<Integer> opcodes(MethodNode method) {
         List<Integer> out = new ArrayList<>(); for (AbstractInsnNode instruction : method.instructions) if (instruction.getOpcode() >= 0) out.add(instruction.getOpcode()); return out;
     }
+    /** A class carrying {@code @Mixin} that is not an interface: Mixin merges it into its targets and never defines it. */
+    private static boolean neverVerified(ClassNode node) {
+        if ((node.access & Opcodes.ACC_INTERFACE) != 0) return false;
+        for (List<AnnotationNode> annotations : Arrays.asList(node.invisibleAnnotations, node.visibleAnnotations)) {
+            if (annotations != null && annotations.stream().anyMatch(a -> MIXIN.equals(a.desc))) return true;
+        }
+        return false;
+    }
+    private static final String MIXIN = "Lorg/spongepowered/asm/mixin/Mixin;";
     private static boolean hasReferenceFrame(MethodNode method) {
         for (AbstractInsnNode instruction : method.instructions) if (instruction instanceof FrameNode frame && referenceFrame(frame)) return true;
         return false;

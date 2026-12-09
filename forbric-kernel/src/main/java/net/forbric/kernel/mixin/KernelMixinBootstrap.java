@@ -163,9 +163,10 @@ public final class KernelMixinBootstrap {
 		// the bytes Mixin was handed, to tell what was woven.
 		//
 		// One step per line, in the order they run.
+		MixinWeaveFailures failures = new MixinWeaveFailures();
 		loader.setMixinTransformer((name, bytes) -> {
-			byte[] woven = net.forbric.kernel.transform.NativeCoremodParity.apply(name,
-					MixinWeaverSlot.currentOr(transformer).transformClassBytes(name, name, bytes));
+			byte[] woven = net.forbric.kernel.transform.NativeCoremodParity.apply(name, failures.weave(name, bytes,
+					(className, input) -> MixinWeaverSlot.currentOr(transformer).transformClassBytes(className, className, input)));
 			woven = PostMixinFixups.apply(name, woven);
 			// After every mixin on NeoForge's GameData.postRegisterEvents has bound to the calls it names: the kernel's needs
 			// at those calls (RegisterEventsSeam). Not behind PostMixinFixups' switch: without it the method's dispatch is

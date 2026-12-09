@@ -43,7 +43,8 @@ class MergedBaseMixinCompatPinnedContractsTest {
         for(byte[] module:modules.values()) {
             Map<String,byte[]> content=entries(module);
             java.util.function.Function<String,byte[]> resources=name->content.containsKey(name)?content.get(name):gameEntry(game,name);
-            for(var entry:content.entrySet())if(entry.getKey().endsWith("mixins.json"))MergedBaseMixinCompat.discover(entry.getKey(),entry.getValue(),resources);
+            // Every array, whichever side the service was last bound to in this JVM: the pins of both sides are read back.
+            for(var entry:content.entrySet())if(entry.getKey().endsWith("mixins.json"))MergedBaseMixinCompat.discover(entry.getKey(),entry.getValue(),resources,null);
         }
         }
         System.clearProperty(FabricRegistryInitializationMixinAdapter.PROPERTY);

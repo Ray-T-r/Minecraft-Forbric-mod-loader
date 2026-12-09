@@ -97,9 +97,24 @@ public final class KernelFabricConditions {
 		boolean keep(JsonObject json, RegistryOps.RegistryInfoLookup lookup) throws Throwable;
 	}
 
+	/** Why there is no evaluator to ask. */
+	enum Absence {
+		/**
+		 * No fabric-api resource-condition API is installed. Nothing to warn about: native Fabric without fabric-api judges
+		 * the key no more than this does, native NeoForge never reads it, and NeoForge's decoder still judges the
+		 * {@code neoforge:conditions} the same element may carry.
+		 */
+		NOT_INSTALLED,
+		/** The API is installed and could not be read: reported, with what could not be read, where it was read. */
+		UNREADABLE
+	}
+
+	/** The evaluator, or null and why there is none. */
+	record Resolution(Evaluator evaluator, Absence absence) {
+	}
+
 	/** Resolved once, lazily: the first decode can happen before fabric-api's own classes are reachable. */
-	private static volatile Evaluator evaluator;
-	private static volatile boolean evaluatorResolved;
+	private static volatile Resolution resolution;
 
 	private KernelFabricConditions() {
 	}
@@ -146,13 +161,15 @@ public final class KernelFabricConditions {
 	 * policy on a condition that fails to PARSE is "keep the element", and so is this.
 	 */
 	private static Boolean ask(JsonObject json, DynamicOps<?> ops) {
-		Evaluator handle = evaluator();
+		Resolution resolved = resolution();
+		Evaluator handle = resolved.evaluator();
 		if (handle == null) {
-			if (!reportedAbsent) {
+			// An unreadable API was reported where it was read (resolve), with what could not be read.
+			if (!reportedAbsent && resolved.absence() == Absence.NOT_INSTALLED) {
 				reportedAbsent = true;
-				ForbricLog.warn("[Forbric/Conditions] fabric-api's resource-condition evaluator is not installed, so "
-						+ "element(s) carrying %s are kept unjudged — a Fabric mod's config toggle over its own "
-						+ "data files does nothing", KEY);
+				ForbricLog.info("[Forbric/Conditions] %s is not judged: no fabric-api resource-condition API is installed, "
+						+ "as on Fabric without fabric-api; neoforge:conditions on the same element are still judged by "
+						+ "NeoForge", KEY);
 			}
 			return null;
 		}
@@ -180,28 +197,41 @@ public final class KernelFabricConditions {
 		}
 	}
 
-	private static Evaluator evaluator() {
-		if (evaluatorResolved) return evaluator;
+	private static Resolution resolution() {
+		Resolution resolved = resolution;
+		if (resolved != null) return resolved;
 		synchronized (KernelFabricConditions.class) {
-			if (evaluatorResolved) return evaluator;
-			evaluator = publicApiEvaluator(KernelFabricConditions.class.getClassLoader());
-			evaluatorResolved = true;
-			return evaluator;
+			if (resolution == null) resolution = resolve(KernelFabricConditions.class.getClassLoader());
+			return resolution;
 		}
 	}
 
 	/**
 	 * fabric-api's own judgement through its public API: the key's value parsed by {@code ResourceCondition.CONDITION_CODEC}
 	 * and asked {@code test(lookup)}; a value that does not parse keeps the element, as fabric-api's own evaluator does.
-	 * Null when the API is not there.
+	 * Null when the API is not there or cannot be read.
 	 */
 	static Evaluator publicApiEvaluator(ClassLoader loader) {
+		return resolve(loader).evaluator();
+	}
+
+	/**
+	 * {@link #publicApiEvaluator}'s evaluator, or why there is none: {@link Absence#NOT_INSTALLED} where the API's class
+	 * file is not there to load, {@link Absence#UNREADABLE} (reported here) where it is there and could not be loaded or
+	 * read.
+	 */
+	static Resolution resolve(ClassLoader loader) {
 		try {
 			Class<?> api = Class.forName(CONDITION_API, false, loader);
 			Object codec = api.getField("CONDITION_CODEC").get(null);
 			java.lang.reflect.Method test = api.getMethod("test", RegistryOps.RegistryInfoLookup.class);
-			if (!(codec instanceof Codec<?> conditions)) return null;
-			return (json, lookup) -> {
+			if (!(codec instanceof Codec<?> conditions)) {
+				ForbricLog.warn("[Forbric/Conditions] fabric-api's public condition API is there but its CONDITION_CODEC is "
+						+ "not a Codec (%s); elements carrying %s are decided only by the neoforge:conditions they may also "
+						+ "carry", codec == null ? "null" : codec.getClass().getName(), KEY);
+				return new Resolution(null, Absence.UNREADABLE);
+			}
+			return new Resolution((json, lookup) -> {
 				DataResult<?> parsed = conditions.parse(com.mojang.serialization.JsonOps.INSTANCE, json.get(KEY));
 				if (parsed.result().isEmpty()) {
 					ForbricLog.debug("[Forbric/Conditions] %s did not parse (%s) — the element is kept, as fabric-api keeps it",
@@ -213,14 +243,20 @@ public final class KernelFabricConditions {
 				} catch (java.lang.reflect.InvocationTargetException thrown) {
 					throw thrown.getCause() != null ? thrown.getCause() : thrown;
 				}
-			};
+			}, null);
 		} catch (ClassNotFoundException absent) {
-			Caught.expected(absent);
-			return null;
+			// Not there to load is not installed. There but not loadable (the file is visible, the class is not) is unreadable.
+			if (loader == null || loader.getResource(CONDITION_API.replace('.', '/') + ".class") == null) {
+				Caught.expected(absent);
+				return new Resolution(null, Absence.NOT_INSTALLED);
+			}
+			Caught.warn(absent, "[Forbric/Conditions] fabric-api's public condition API is there but could not be loaded; "
+					+ "elements carrying %s are decided only by the neoforge:conditions they may also carry", KEY);
+			return new Resolution(null, Absence.UNREADABLE);
 		} catch (Throwable t) {
-			Caught.warn(t, "[Forbric/Conditions] fabric-api's public condition API is there but could not be read; %s is "
-					+ "not judged", KEY);
-			return null;
+			Caught.warn(t, "[Forbric/Conditions] fabric-api's public condition API is there but could not be read; elements "
+					+ "carrying %s are decided only by the neoforge:conditions they may also carry", KEY);
+			return new Resolution(null, Absence.UNREADABLE);
 		}
 	}
 
@@ -230,8 +266,8 @@ public final class KernelFabricConditions {
 	 */
 	static void bindForTest(MethodHandle handle) {
 		synchronized (KernelFabricConditions.class) {
-			evaluator = handle == null ? null : (json, lookup) -> (boolean) handle.invoke(json, KEY, (Identifier) null, lookup);
-			evaluatorResolved = true;
+			resolution = handle == null ? new Resolution(null, Absence.NOT_INSTALLED)
+					: new Resolution((json, lookup) -> (boolean) handle.invoke(json, KEY, (Identifier) null, lookup), null);
 			announced = false;
 			reportedAbsent = false;
 			JUDGED.set(0);

@@ -30,7 +30,17 @@ public final class MergedBaseMixinCompat {
         if(indexed)return;indexed=true;
         for(String config:ForbricMixinService.registeredConfigNames())discover(config,resources.apply(config),resources);
     }
+    /** {@link #discover(String,byte[],Function,net.fabricmc.api.EnvType)} on the side the Mixin service is bound to. */
     static synchronized void discover(String configName,byte[] configBytes,Function<String,byte[]> resources) {
+        discover(configName,configBytes,resources,ForbricMixinService.side());
+    }
+    /**
+     * Reads the entries of the config Mixin prepares on {@code side} ({@link KernelGuestMixinAdapter#appliedEntries}: the
+     * {@code mixins} array, and {@code client} or {@code server} for that side; every array where the side is not known).
+     * The other side's entries are never applied here, and reading one runs it through this side's class pipeline, where
+     * a class marked for the other environment is reported as loaded on the wrong side although nothing loads it.
+     */
+    static synchronized void discover(String configName,byte[] configBytes,Function<String,byte[]> resources,net.fabricmc.api.EnvType side) {
         if(configName==null||configBytes==null||resources==null)return;
         SUPPRESSED_MIXINS.removeIf(entry->entry.startsWith(configName+":"));
         FabricRegistryInitializationMixinAdapter.forgetDeferredFreezes(configName);
@@ -46,26 +56,23 @@ public final class MergedBaseMixinCompat {
             // noted only after this runs.
             net.forbric.api.Ecosystem family=MixinConfigOwners.ecosystemOf(configName);
             BiFunction<net.forbric.api.Ecosystem,String,ClassNode> natives=(asked,owner)->NativeGameReferences.reference(asked!=null?asked:family,owner);
-            for(String section:List.of("mixins","client","server")) {
-                Object entries=config.get(List.of(section));if(!(entries instanceof List<?> list))continue;
-                for(Object value:list)if(value instanceof String entry) {
-                    byte[] bytes=resources.apply(pkg.replace('.','/')+"/"+entry.replace('.','/')+".class");if(bytes==null)continue;
-                    ClassNode node=new ClassNode();new org.objectweb.asm.ClassReader(bytes).accept(node,org.objectweb.asm.ClassReader.EXPAND_FRAMES);
-                    String identity=configName+":"+entry;SOURCES.put(identity,node.name.replace('/','.'));
-                    FabricRegistryInitializationMixinAdapter.noteDeferredFreeze(configName,node,family,natives);
-                    net.forbric.kernel.transform.RegistryRemapContracts.noteMixin(configName,node,resources);
-                    FabricCreativePagerMixinAdapter.noteSelectionHooks(node);
-                    if(FabricCreativePagerMixinAdapter.matches(node))FabricCreativePagerMixinAdapter.noteGuestControls(node,
-                            withCode(resources.apply(FabricCreativePagerMixinAdapter.TARGET+".class")),
-                            net.forbric.api.ModPresence.forgeFamilyMods().size());
-                    SupersededMixins.noteMixin(node,resources);
-                    if(!enabled()||explicitlyKept(identity))continue;
-                    String reason=refusal(node,resources,natives);
-                    if(reason==null)continue;
-                    SUPPRESSED_MIXINS.add(identity);REASONS.put(identity,reason);
-                    for(String target:MixinFit.mixinTargets(node))for(String contract:MixinFit.contributedInterfaces(node)) {
-                        PinnedContract row=new PinnedContract(identity,target,contract);if(!PINNED_CONTRACTS.contains(row))PINNED_CONTRACTS.add(row);
-                    }
+            for(String entry:KernelGuestMixinAdapter.appliedEntries(config,side)) {
+                byte[] bytes=resources.apply(pkg.replace('.','/')+"/"+entry.replace('.','/')+".class");if(bytes==null)continue;
+                ClassNode node=new ClassNode();new org.objectweb.asm.ClassReader(bytes).accept(node,org.objectweb.asm.ClassReader.EXPAND_FRAMES);
+                String identity=configName+":"+entry;SOURCES.put(identity,node.name.replace('/','.'));
+                FabricRegistryInitializationMixinAdapter.noteDeferredFreeze(configName,node,family,natives);
+                net.forbric.kernel.transform.RegistryRemapContracts.noteMixin(configName,node,resources);
+                FabricCreativePagerMixinAdapter.noteSelectionHooks(node);
+                if(FabricCreativePagerMixinAdapter.matches(node))FabricCreativePagerMixinAdapter.noteGuestControls(node,
+                        withCode(resources.apply(FabricCreativePagerMixinAdapter.TARGET+".class")),
+                        net.forbric.api.ModPresence.forgeFamilyMods().size());
+                SupersededMixins.noteMixin(node,resources);
+                if(!enabled()||explicitlyKept(identity))continue;
+                String reason=refusal(node,resources,natives);
+                if(reason==null)continue;
+                SUPPRESSED_MIXINS.add(identity);REASONS.put(identity,reason);
+                for(String target:MixinFit.mixinTargets(node))for(String contract:MixinFit.contributedInterfaces(node)) {
+                    PinnedContract row=new PinnedContract(identity,target,contract);if(!PINNED_CONTRACTS.contains(row))PINNED_CONTRACTS.add(row);
                 }
             }
         }catch(Exception unreadable){net.forbric.kernel.util.Caught.warn(unreadable,"[Forbric/Mixin] cannot inspect source protocols in %s; its remaining mixins are not checked",configName);}

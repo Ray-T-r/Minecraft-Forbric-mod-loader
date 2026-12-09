@@ -26,7 +26,10 @@
 #      storage, refused faces, locked hoppers and vanilla chests hold.
 #   4. bridge-off — -Dforbric.transferBridge=off, STRICT: every case passes, the slotted one now through Fabric too.
 #   5. lithium — positive with lithium-neoforge from client-merged-pack, whose own hopper mixins land on the same methods
-#      and redirect the lookup: every case passes and nothing fails to verify.
+#      and redirect the lookup: every case passes and nothing fails to verify. The extract callback, refused because
+#      lithium changed its helper body, is reported as handed to the fallback (INFO, naming the helper) rather than a
+#      changed-contract warning; the insert callback, whose host method lithium also rewrote so it is not certified,
+#      retains its uncertified-caller warning while its un-stood-down fallback still runs.
 # GATE-PARALLEL: rundirs=server-hopper-m52 mem=2000
 set -uo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/lib.sh"
@@ -106,7 +109,7 @@ resolved positive
 check "positive: the hopper's fallback seam is in place" 'Hopper\] HopperBlockEntity.ejectItems and suckInItems ask Fabric' "$RESULTS/positive.log"
 check "positive: both fallbacks stand down for fabric-transfer's own callbacks" 'Forbric/Mixin\] net.minecraft.world.level.block.entity.HopperBlockEntity stands down 2 older fallback' "$RESULTS/positive.log"
 check_absent "positive: fabric-transfer's own callbacks moved every item, the fallback none" "Hopper\] a hopper .* Fabric storage .* through Fabric's own lookup" "$RESULTS/positive.log"
-check_absent "positive: fabric-transfer's callbacks were never refused" 'composite lookup final contract is unavailable or changed' "$RESULTS/positive.log"
+check_absent "positive: fabric-transfer's callbacks were never refused" 'composite lookup final contract (is unavailable or changed|refused the source callback)' "$RESULTS/positive.log"
 check_absent "positive: no verifier error" 'VerifyError|Exception stopping' "$RESULTS/positive.log"
 
 step "2. fallback: fabric-transfer's callbacks left where they cannot attach, the kernel's fallback alone"
@@ -139,8 +142,12 @@ else
   run_server lithium continue "" "$LITHIUM"
   judge lithium "not failed and premise['lithiumHopper'] is True" "all 24 cases pass with lithium's hopper mixin woven into the hopper"
   # lithium redirects the lookup inside getSourceContainerOrHandler, so fabric-transfer's extract callback is refused
-  # at its call (its helper body changed) and the fallback, asking the same question, extracts instead.
+  # at its call (its helper body changed) and its stood-down fallback, asking the same question, extracts instead.
+  # Its insert callback is refused as an uncertified caller (lithium also rewrites ejectItems, so stand-down skips it
+  # and leaves the insert fallback running unconditionally); by contract, uncertified-caller refusals remain WARN.
   check "lithium: where fabric-transfer's callback is refused, the fallback extracts" "Hopper\] a hopper extracted from Fabric storage .* through Fabric's own lookup" "$RESULTS/lithium.log"
+  check_absent "lithium: the changed-contract callback is not warned about" 'composite lookup final contract is unavailable or changed \((the body of|the fields of)' "$RESULTS/lithium.log"
+  check "lithium: the refused callback is handed to the host's fallback" 'composite lookup final contract refused the source callback .* kernel fallback in its host' "$RESULTS/lithium.log"
   check_absent "lithium: no verifier error" 'VerifyError|Exception stopping' "$RESULTS/lithium.log"
 fi
 
