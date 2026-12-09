@@ -183,6 +183,10 @@ class NativeTagTrackerSourceInjectorTest {
 		assertEquals(false,source(interaction,"Ready"));
 		Method begin=Arrays.stream(controller.getDeclaredMethods()).filter(m->m.getName().endsWith("Begin")&&m.getParameterCount()==0).findFirst().orElseThrow();begin.setAccessible(true);begin.invoke(interaction);
 		assertEquals(true,source(interaction,"Ready"),"the first update's begin readies the view");
+		// When the view was declined at construction (source map stayed null), begin returns before asking the runtime gate.
+		Class<?>unsafeClass=Class.forName("sun.misc.Unsafe");Field singleton=unsafeClass.getDeclaredField("theUnsafe");singleton.setAccessible(true);
+		Object declined=unsafeClass.getMethod("allocateInstance",Class.class).invoke(singleton.get(null),controller);
+		assertNull(source(declined,"Map"));begin.invoke(declined);assertEquals(false,source(declined,"Ready"),"a null source map never asks begin or becomes ready");
 	}
 	/**
 	 * Another mod's mixin that only observes {@code update} -- a non-cancellable {@code @Inject} at its tail, or at a call

@@ -186,6 +186,88 @@ class DefinedMethodObserverWeaveTest {
 		assertEquals(List.of(), DefinedMethodContracts.validatesBeside(receiver, current), "an exact match stands beside nothing");
 	}
 
+	/** An overridable virtual handler on a non-final class stands for that class itself, not a subclass that could override it. */
+	@Test void aVirtualMergedHandlerDoesNotValidateOnASubclass() throws Throwable {
+		String base = "fixture/sub/Base", sub = "fixture/sub/Sub";
+		String ci = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
+		String mergedDesc = "Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;";
+		ClassNode baseNode = new ClassNode();
+		baseNode.version = Opcodes.V21; baseNode.access = Opcodes.ACC_PUBLIC; baseNode.name = base; baseNode.superName = "java/lang/Object";
+		MethodNode init = new MethodNode(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		init.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		init.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false));
+		init.instructions.add(new InsnNode(Opcodes.RETURN));
+		baseNode.methods.add(init);
+		MethodNode plain = new MethodNode(Opcodes.ACC_PUBLIC, "work", "()V", null, null);
+		plain.instructions.add(new InsnNode(Opcodes.RETURN));
+		MethodContract asCompiled = new MethodContract(base, "work", "()V", DefinedMethodContracts.fingerprint(plain));
+		MethodNode work = new MethodNode(Opcodes.ACC_PUBLIC, "work", "()V", null, null);
+		work.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		work.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		work.instructions.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, base, "handler$obs", "(L" + ci + ";)V", false));
+		work.instructions.add(new InsnNode(Opcodes.RETURN));
+		MethodNode handler = new MethodNode(Opcodes.ACC_PUBLIC, "handler$obs", "(L" + ci + ";)V", null, null);
+		AnnotationNode ann = new AnnotationNode(mergedDesc);
+		ann.values = List.of("mixin", "fixture.sub.ObsMixin");
+		handler.visibleAnnotations = List.of(ann);
+		handler.instructions.add(new InsnNode(Opcodes.RETURN));
+		baseNode.methods.addAll(List.of(work, handler));
+		ClassNode subNode = new ClassNode();
+		subNode.version = Opcodes.V21; subNode.access = Opcodes.ACC_PUBLIC; subNode.name = sub; subNode.superName = base;
+		MethodNode subInit = new MethodNode(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		subInit.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		subInit.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, base, "<init>", "()V", false));
+		subInit.instructions.add(new InsnNode(Opcodes.RETURN));
+		subNode.methods.add(subInit);
+		byte[] baseBytes = writeClass(baseNode), subBytes = writeClass(subNode);
+		ClassLoader loader = InjectorExecution.load(Map.of(base, baseBytes, sub, subBytes), getClass().getClassLoader());
+		DefinedMethodContracts.observe(loader, base.replace('/', '.'), baseBytes);
+		DefinedMethodContracts.observe(loader, sub.replace('/', '.'), subBytes);
+		Object baseInstance = loader.loadClass(base.replace('/', '.')).getConstructor().newInstance();
+		Object subInstance = loader.loadClass(sub.replace('/', '.')).getConstructor().newInstance();
+		assertNotNull(DefinedMethodContracts.validatesBeside(baseInstance, asCompiled), "exact class cannot override its own virtual handler");
+		assertNull(DefinedMethodContracts.validatesBeside(subInstance, asCompiled), "a subclass could override a non-final virtual handler");
+	}
+
+	/** A parameter slot is never treated as a callback-owned prelude local. */
+	@Test void aParameterSlotIsNotTreatedAsACallbackPrelude() {
+		String ownerName = "fixture/param/Host";
+		String ci = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
+		String mergedDesc = "Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;";
+		ClassNode owner = new ClassNode();
+		owner.version = Opcodes.V21; owner.access = Opcodes.ACC_PUBLIC; owner.name = ownerName; owner.superName = "java/lang/Object";
+		MethodNode handler = new MethodNode(Opcodes.ACC_PRIVATE, "handler$p", "(L" + ci + ";)V", null, null);
+		AnnotationNode ann = new AnnotationNode(mergedDesc);
+		ann.values = List.of("mixin", "fixture.param.ParamMixin");
+		handler.visibleAnnotations = List.of(ann);
+		handler.instructions.add(new InsnNode(Opcodes.RETURN));
+		MethodNode method = new MethodNode(Opcodes.ACC_PUBLIC, "step", "(L" + ci + ";Z)V", null, null);
+		LabelNode skip = new LabelNode();
+		method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 2));
+		method.instructions.add(new JumpInsnNode(Opcodes.IFEQ, skip));
+		method.instructions.add(new TypeInsnNode(Opcodes.NEW, ci));
+		method.instructions.add(new InsnNode(Opcodes.DUP));
+		method.instructions.add(new LdcInsnNode("step"));
+		method.instructions.add(new InsnNode(Opcodes.ICONST_0));
+		method.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, ci, "<init>", "(Ljava/lang/String;Z)V", false));
+		method.instructions.add(new VarInsnNode(Opcodes.ASTORE, 1));
+		method.instructions.add(skip);
+		method.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Thread", "onSpinWait", "()V", false));
+		method.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		method.instructions.add(new VarInsnNode(Opcodes.ALOAD, 1));
+		method.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, ownerName, "handler$p", "(L" + ci + ";)V", false));
+		method.instructions.add(new InsnNode(Opcodes.RETURN));
+		owner.methods.addAll(List.of(method, handler));
+		DefinedMethodContracts.Woven weave = DefinedMethodContracts.woven(owner, method);
+		assertTrue(weave.observers().isEmpty(), "parameter slot 1 may hold a caller-supplied CallbackInfo on the untaken branch");
+	}
+
+	private static byte[] writeClass(ClassNode node) {
+		var writer = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+		node.accept(writer);
+		return writer.toByteArray();
+	}
+
 	private static MethodNode method(ClassNode owner, String name) {
 		return owner.methods.stream().filter(m -> m.name.equals(name) && (m.access & Opcodes.ACC_SYNTHETIC) == 0).findFirst().orElseThrow();
 	}

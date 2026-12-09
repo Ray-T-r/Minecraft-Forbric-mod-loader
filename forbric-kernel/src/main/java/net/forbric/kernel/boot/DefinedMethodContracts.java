@@ -84,7 +84,8 @@ public final class DefinedMethodContracts {
             RETURNABLE = "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable";
     private static final ReferenceQueue<ClassLoader> COLLECTED = new ReferenceQueue<>();
     private record TransparentShape(int kind,String owner,String name,String descriptor) { }
-    private record Observation(Set<MethodContract> methods,Map<MethodContract,TransparentShape> transparent,Map<String,Woven> woven) { }
+    private record WovenEntry(Woven woven,boolean overridable) { }
+    private record Observation(Set<MethodContract> methods,Map<MethodContract,TransparentShape> transparent,Map<String,WovenEntry> woven) { }
     private static final ConcurrentHashMap<LoaderIdentity, ConcurrentHashMap<String, Observation>> LOADERS =
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Observation> BOOTSTRAP = new ConcurrentHashMap<>();
@@ -109,7 +110,7 @@ public final class DefinedMethodContracts {
             if (!node.name.replace('/', '.').equals(owner)) { ledger.remove(owner); return; }
             Set<MethodContract> contracts = new HashSet<>();
             Map<MethodContract,TransparentShape> transparent=new HashMap<>();
-            Map<String,Woven> woven=new HashMap<>();
+            Map<String,WovenEntry> woven=new HashMap<>();
             Map<String,String> mergedIndex=mergedIndex(node);
             for (MethodNode method : node.methods) {
                 if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) continue;
@@ -117,7 +118,7 @@ public final class DefinedMethodContracts {
                 contracts.add(contract);TransparentShape shape=transparent(method);if(shape!=null)transparent.put(contract,shape);
                 if(!mergedIndex.isEmpty()&&!mergedCalls(mergedIndex,node.name,method).isEmpty()){
                     // Told apart from the exact witness: a body whose callbacks cannot be told stands as it is, alone.
-                    try{woven.put(method.name+method.desc,woven(node,method));}
+                    try{woven.put(method.name+method.desc,wovenEntry(node,method));}
                     catch(RuntimeException untold){Caught.warn(untold,"[Forbric/MethodContracts] could not tell the observing callbacks woven into %s.%s%s; only its exact body counts as observed",owner,method.name,method.desc);}
                 }
             }
@@ -163,8 +164,10 @@ public final class DefinedMethodContracts {
         if (declaring.isEmpty()) return null;
         ClassLoader loader = declaring.get().getClassLoader();
         if (observed(loader, contract)) return List.of();
-        Woven weave = woven(loader, contract);
-        return weave != null && !weave.observers().isEmpty() && weave.fingerprint().equals(contract.fingerprint())
+        WovenEntry entry = wovenEntry(loader, contract);
+        if (entry == null || entry.overridable() && receiver.getClass() != declaring.get()) return null;
+        Woven weave = entry.woven();
+        return !weave.observers().isEmpty() && weave.fingerprint().equals(contract.fingerprint())
                 ? weave.observers() : null;
     }
 
@@ -173,11 +176,11 @@ public final class DefinedMethodContracts {
         if (receiver == null || contract == null) return List.of();
         Optional<Class<?>> declaring = RESOLUTIONS.get(receiver.getClass())
                 .computeIfAbsent(contract, expected -> resolve(receiver.getClass(), expected));
-        Woven weave = declaring.isEmpty() ? null : woven(declaring.get().getClassLoader(), contract);
-        return weave == null ? List.of() : weave.merged();
+        WovenEntry entry = declaring.isEmpty() ? null : wovenEntry(declaring.get().getClassLoader(), contract);
+        return entry == null ? List.of() : entry.woven().merged();
     }
 
-    private static Woven woven(ClassLoader loader, MethodContract contract) {
+    private static WovenEntry wovenEntry(ClassLoader loader, MethodContract contract) {
         Observation observation = observation(loader, contract.owner());
         return observation == null ? null : observation.woven().get(contract.name() + contract.descriptor());
     }
@@ -197,7 +200,9 @@ public final class DefinedMethodContracts {
      * reference written back, a jump into the run: none is such a run, so each stays in the fingerprint. Nothing is told
      * by a mixin's or a handler's name.
      */
-    public static Woven woven(ClassNode owner, MethodNode method) {
+    public static Woven woven(ClassNode owner, MethodNode method) { return wovenEntry(owner, method).woven(); }
+
+    private static WovenEntry wovenEntry(ClassNode owner, MethodNode method) {
         Map<String,MethodNode> handlers = new HashMap<>();
         for (MethodNode candidate : owner.methods)
             if (merged(candidate) != null && Type.getReturnType(candidate.desc).getSort() == Type.VOID && infos(candidate.desc) == 1)
@@ -205,7 +210,7 @@ public final class DefinedMethodContracts {
         List<AbstractInsnNode> code = new ArrayList<>();
         for (AbstractInsnNode instruction : method.instructions) if (instruction.getOpcode() >= 0) code.add(instruction);
         List<String> merged = mergedCalls(mergedIndex(owner), owner.name, method);
-        if (merged.isEmpty() || handlers.isEmpty()) return new Woven(fingerprint(method), List.of(), merged);
+        if (merged.isEmpty() || handlers.isEmpty()) return new WovenEntry(new Woven(fingerprint(method), List.of(), merged), false);
         Set<LabelNode> targets = Collections.newSetFromMap(new IdentityHashMap<>());
         for (AbstractInsnNode instruction : method.instructions) {
             if (instruction instanceof JumpInsnNode jump) targets.add(jump.label);
@@ -213,13 +218,14 @@ public final class DefinedMethodContracts {
             if (instruction instanceof LookupSwitchInsnNode lookup) { targets.add(lookup.dflt); targets.addAll(lookup.labels); }
         }
         for (TryCatchBlockNode block : method.tryCatchBlocks) { targets.add(block.start); targets.add(block.end); targets.add(block.handler); }
+        int parameters = words(method.desc) + ((method.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0);
         // A CallbackInfo made once into a local of its own: NEW; DUP; LDC id; ICONST_0; INVOKESPECIAL <init>(String, boolean);
         // ASTORE. Its local holds a made, non-cancellable one wherever it is read, when no other code stores to it.
         Map<Integer,List<int[]>> made = new HashMap<>();
         Set<AbstractInsnNode> preludeStores = Collections.newSetFromMap(new IdentityHashMap<>());
         for (int at = 0; at + 5 < code.size(); at++) {
             int slot = prelude(code, at);
-            if (slot >= 0 && straight(code.get(at), code.get(at + 5), targets)) { made.computeIfAbsent(slot, k -> new ArrayList<>()).add(new int[]{at, at + 5}); preludeStores.add(code.get(at + 5)); }
+            if (slot >= parameters && straight(code.get(at), code.get(at + 5), targets)) { made.computeIfAbsent(slot, k -> new ArrayList<>()).add(new int[]{at, at + 5}); preludeStores.add(code.get(at + 5)); }
         }
         for (AbstractInsnNode instruction : code) if (store(instruction) && !preludeStores.contains(instruction)) made.keySet().removeAll(slots(instruction));
         List<int[]> runs = new ArrayList<>();
@@ -251,6 +257,7 @@ public final class DefinedMethodContracts {
             changed = false;
             Set<AbstractInsnNode> inside = inside(code, removed);
             Set<Integer> outside = new HashSet<>();
+            for (int p = 0; p < parameters; p++) outside.add(p);
             for (AbstractInsnNode instruction : code) if (!inside.contains(instruction)) outside.addAll(slots(instruction));
             for (var iterator = removed.iterator(); iterator.hasNext(); ) {
                 int[] range = iterator.next();
@@ -260,12 +267,16 @@ public final class DefinedMethodContracts {
         }
         removed.sort((a, b) -> Integer.compare(a[0], b[0]));
         List<Observer> observers = new ArrayList<>();
+        boolean[] overridable = {false};
         for (int[] range : removed)
             for (AbstractInsnNode instruction : code.subList(range[0], range[1] + 1)) {
                 MethodNode called = handler(instruction, owner, handlers);
-                if (called != null && runs.contains(range)) observers.add(observer(owner, called));
+                if (called != null && runs.contains(range)) {
+                    if (canOverride(owner, (MethodInsnNode) instruction, called)) overridable[0] = true;
+                    observers.add(observer(owner, called, overridable));
+                }
             }
-        if (observers.isEmpty()) return new Woven(fingerprint(method), List.of(), merged);
+        if (observers.isEmpty()) return new WovenEntry(new Woven(fingerprint(method), List.of(), merged), false);
         Set<AbstractInsnNode> left = inside(code, removed);
         MethodNode remaining = new MethodNode(method.access, method.name, method.desc, null, null);
         Map<LabelNode,LabelNode> labels = new IdentityHashMap<>();
@@ -273,7 +284,7 @@ public final class DefinedMethodContracts {
         for (AbstractInsnNode instruction : method.instructions) if (!left.contains(instruction)) remaining.instructions.add(instruction.clone(labels));
         for (TryCatchBlockNode block : method.tryCatchBlocks)
             remaining.tryCatchBlocks.add(new TryCatchBlockNode(labels.get(block.start), labels.get(block.end), labels.get(block.handler), block.type));
-        return new Woven(fingerprint(remaining), observers, merged);
+        return new WovenEntry(new Woven(fingerprint(remaining), observers, merged), overridable[0]);
     }
 
     /** The methods Mixin merged into {@code owner}, by name and descriptor, each as {@code mixin#method}. */
@@ -418,8 +429,16 @@ public final class DefinedMethodContracts {
         return ((handler.access & Opcodes.ACC_STATIC) != 0) == (call.getOpcode() == Opcodes.INVOKESTATIC) ? handler : null;
     }
 
+    /** Whether a call on {@code owner} can dispatch to a subclass override whose body this class's observation never saw. */
+    private static boolean canOverride(ClassNode owner, int opcode, MethodNode target) {
+        if ((owner.access & Opcodes.ACC_FINAL) != 0) return false;
+        if (opcode != Opcodes.INVOKEVIRTUAL && opcode != Opcodes.INVOKEINTERFACE) return false;
+        return target == null || (target.access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL | Opcodes.ACC_STATIC)) == 0;
+    }
+    private static boolean canOverride(ClassNode owner, MethodInsnNode call, MethodNode target) { return canOverride(owner, call.getOpcode(), target); }
+
     /** What {@code handler}, and every method of its class it reaches, writes and calls. */
-    private static Observer observer(ClassNode owner, MethodNode handler) {
+    private static Observer observer(ClassNode owner, MethodNode handler, boolean[] overridable) {
         Set<String> writes = new HashSet<>(), calls = new HashSet<>();
         Deque<MethodNode> pending = new ArrayDeque<>(List.of(handler));
         Set<MethodNode> seen = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -430,12 +449,22 @@ public final class DefinedMethodContracts {
                 if (instruction instanceof FieldInsnNode field && (field.getOpcode() == Opcodes.PUTFIELD || field.getOpcode() == Opcodes.PUTSTATIC)) writes.add(field.owner + "." + field.name);
                 else if (instruction instanceof MethodInsnNode call) {
                     calls.add(call.owner + "." + call.name + call.desc);
-                    if (call.owner.equals(owner.name)) { MethodNode reached = find(owner, call.name, call.desc); if (reached != null) pending.add(reached); }
+                    if (call.owner.equals(owner.name)) {
+                        MethodNode reached = find(owner, call.name, call.desc);
+                        if (canOverride(owner, call, reached)) overridable[0] = true;
+                        if (reached != null) pending.add(reached);
+                    }
                 } else if (instruction instanceof InvokeDynamicInsnNode dynamic) {
                     for (Object argument : dynamic.bsmArgs) if (argument instanceof Handle handle) {
                         if (handle.getTag() == Opcodes.H_PUTFIELD || handle.getTag() == Opcodes.H_PUTSTATIC) writes.add(handle.getOwner() + "." + handle.getName());
                         else calls.add(handle.getOwner() + "." + handle.getName() + handle.getDesc());
-                        if (handle.getOwner().equals(owner.name)) { MethodNode reached = find(owner, handle.getName(), handle.getDesc()); if (reached != null) pending.add(reached); }
+                        if (handle.getOwner().equals(owner.name)) {
+                            MethodNode reached = find(owner, handle.getName(), handle.getDesc());
+                            if (handle.getTag() == Opcodes.H_INVOKEVIRTUAL || handle.getTag() == Opcodes.H_INVOKEINTERFACE) {
+                                if (canOverride(owner, Opcodes.INVOKEVIRTUAL, reached)) overridable[0] = true;
+                            }
+                            if (reached != null) pending.add(reached);
+                        }
                     }
                 }
             }
