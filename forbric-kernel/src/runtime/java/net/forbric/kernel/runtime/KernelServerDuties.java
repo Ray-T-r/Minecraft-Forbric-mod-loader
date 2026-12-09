@@ -128,6 +128,9 @@ public final class KernelServerDuties {
 	static void relayExperience(BlockDropsEvent drops) throws Throwable {
 		if (!(drops.getLevel() instanceof net.minecraft.server.level.ServerLevel level)) return;
 		Object block = drops.getState().getBlock();
+		// A block whose own spawnAfterBreak does not hand the break on to its game's experience never reaches the method natively
+		// (NativeDropXpInjector), and its drops event starts from none.
+		if (!net.forbric.kernel.transform.NativeDropXpInjector.verdict(block.getClass()).keepsStart()) return;
 		net.forbric.kernel.mixin.UncalledValueRelay.Relay relay = net.forbric.kernel.mixin.UncalledValueRelay.relayFor(block.getClass(),
 				net.forbric.kernel.mixin.UncalledValueRelay.EXPERIENCE);
 		if (relay == null) return;

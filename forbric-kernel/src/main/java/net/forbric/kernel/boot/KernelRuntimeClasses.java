@@ -316,6 +316,11 @@ public final class KernelRuntimeClasses {
 		// Asked by NeoForge's breathing hook where it would hold the air of a body that breathes in its fluid (VanillaAirRefillInjector),
 		// and by the cross-host predicate island's protected decision: the refill vanilla gives there.
 		CLASSES.put("net.forbric.kernel.runtime.KernelAirRefill", new Entry(Origin.COMPILED, List.of()));
+		// Asked by NeoForge's block-drops hook (NativeDropXpInjector): the dropXp a block's own spawnAfterBreak is handed, and
+		// whether the drops event keeps the experience it starts from. Inserted calls, so the methods are the seam.
+		CLASSES.put("net.forbric.kernel.runtime.KernelDropExperience", new Entry(Origin.COMPILED, List.of(
+				new Call("dropXp", boolean.class, Object.class),
+				new Call("startingExperience", void.class, Object.class))));
 		CLASSES.put("net.forbric.kernel.runtime.KernelFluidPredicateSeams", new Entry(Origin.COMPILED, List.of()));
 		// A class that reads [modproperties] out of a Forge-family ModList calls these instead of that ModList
 		// (DeclarationReaderModListInjector). Rewritten calls with the family's own ModList/IModInfo descriptors.

@@ -6,7 +6,7 @@
 # removeBlock, so AFTER never fired (CarrierHelperResults, which knows no mod, now runs fabric-api's handler on removeBlock's
 # answer: the helper answers true exactly when it called Block.destroy, and the handler's @Locals are read where NeoForge's
 # destroyBlock keeps the same values). A dedicated server with a probe mod (canary/break-and-loot) and the unmodified
-# fabric-events-interaction-v0 breaks blocks with a fake player and rolls a loot table — 17 cases:
+# fabric-events-interaction-v0 breaks blocks with a fake player and rolls a loot table — 21 cases:
 #   block breaking — survival, a block entity (the chest's block entity reaches AFTER), creative, a break inside an
 #   AFTER listener (exactly one AFTER per block, in order), breaking air (NeoForge's removal reports nothing removed:
 #   no AFTER), a Fabric BEFORE veto (CANCELED, no AFTER) and a NeoForge BreakBlockEvent cancel (no Fabric event at all);
@@ -15,15 +15,20 @@
 #   in vanilla's Block.tryDropExperience (canary forbricxprelay) — redstone ore's experience plus a hundred at the store of
 #   its value, nether quartz ore's cancelled at HEAD by a handler handed every argument — drop as they would natively
 #   (101..105, and 0), relayed by the kernel to the drops event's value (UncalledValueRelay);
+#   a block's own spawnAfterBreak that pops its experience on dropXp (NeoForge's handleBlockDrops hands every block false,
+#   NativeDropXpInjector hands it the dropXp its own game hands it) — the canary's Fabric own_xp drops its 7 and an ore of 9 whose
+#   override skips the ore drops only its 7, as natively; a Fabric override that only forwards dropXp keeps its ore's 4 and a
+#   NeoForge mod's block of the own_xp shape drops nothing (its game hands false), both controls;
 #   loot — a plain pool, neoforge:conditions never (dropped), both families' conditions true (kept), and two pools guarded
 #   only by MinecraftForge's forge:condition, false and true: native NeoForge 26.2.0.93 does not read that key and keeps
 #   both (D49, measured on a native NeoForge server with this table: c5/g-b1/w2/d49), so both are controls.
 #
 #   1. positive — STRICT, every case passes, zero confirmed required findings.
-#   2. off — -Dforbric.carrierHelperResults=off -Dforbric.uncalledValueRelay=off: exactly the repaired cases fail (AFTER
-#      in survival, block entity, creative and nested; the Fabric hooks in tryDropExperience, which then never run, so
-#      redstone drops its bare 1..5 and quartz its 2..5), and the controls (air, veto, NeoForge cancel, vanilla and
-#      NeoForge experience, every pool) still hold.
+#   2. off — -Dforbric.carrierHelperResults=off -Dforbric.uncalledValueRelay=off -Dforbric.nativeDropXp=off: exactly the
+#      repaired cases fail (AFTER in survival, block entity, creative and nested; the Fabric hooks in tryDropExperience, which
+#      then never run, so redstone drops its bare 1..5 and quartz its 2..5; the Fabric blocks' own experience, so own_xp drops
+#      nothing and bypass_xp its ore's 9), and the controls (air, veto, NeoForge cancel, vanilla and NeoForge experience, the
+#      forwarding and NeoForge own-experience blocks, every pool) still hold.
 # Not covered here: a native Fabric server as an oracle, and a rendered client.
 #
 # STAGE 4 OF DROPPING MinecraftForge (what changed and why). On the merged base this gate also judged MinecraftForge's
@@ -39,7 +44,7 @@ set -uo pipefail
 SERVER_DIR="$KERNEL/run/server-break-m43"
 RESULTS="$BUILD/verification/m43-break-and-loot"
 FAIL=0
-REPAIRED="{'break.survival.plain', 'break.survival.blockEntity', 'break.creative', 'break.nested', 'xp.fabricReplace', 'xp.fabricCancel'}"
+REPAIRED="{'break.survival.plain', 'break.survival.blockEntity', 'break.creative', 'break.nested', 'xp.fabricReplace', 'xp.fabricCancel', 'xp.fabricOwnBlock', 'xp.fabricOwnBypass'}"
 refuse_shared_rundir "$SERVER_DIR"
 rm -rf "$RESULTS"; mkdir -p "$RESULTS"
 
@@ -74,7 +79,7 @@ import json, sys
 report, phase, rule = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
 assert report['phase'] == phase, report['phase']
 cases = {c['name']: c for c in report['cases']}
-assert len(cases) == 17, sorted(cases)
+assert len(cases) == 21, sorted(cases)
 failed = {name for name, c in cases.items() if not c['pass']}
 for name in sorted(failed): print(f"[kernel]   {phase}: {name} failed — {cases[name]['detail'][:240]}")
 assert eval(rule, {'failed': failed, 'cases': cases}), (phase, sorted(failed))
@@ -85,13 +90,13 @@ PY
 
 step "1. positive: Fabric's AFTER fires, mining drops experience, every pool as on native NeoForge"
 run_server positive strict ""
-judge positive "not failed" "all 17 cases pass"
+judge positive "not failed" "all 21 cases pass"
 if python3 -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r['confirmedRequired']==0 else 1)" "$RESULTS/positive-compatibility.json" 2>/dev/null
 then echo "[kernel] PASS positive: zero confirmed required findings under STRICT"
 else echo "[kernel] FAIL positive: STRICT report missing or has confirmed required findings"; FAIL=1; fi
 
-step "2. off: the same server with both repairs switched off"
-run_server off continue "-Dforbric.carrierHelperResults=off -Dforbric.uncalledValueRelay=off"
+step "2. off: the same server with the three repairs switched off"
+run_server off continue "-Dforbric.carrierHelperResults=off -Dforbric.uncalledValueRelay=off -Dforbric.nativeDropXp=off"
 judge off "failed == $REPAIRED" "exactly the repaired cases fail; the controls hold"
 
 if [ "$FAIL" -eq 0 ]; then

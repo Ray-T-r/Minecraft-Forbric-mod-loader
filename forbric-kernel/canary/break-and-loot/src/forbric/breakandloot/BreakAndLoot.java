@@ -29,6 +29,7 @@ import net.neoforged.neoforge.event.level.BlockDropsEvent;
 import net.neoforged.neoforge.event.level.block.BreakBlockEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.neoforged.neoforge.registries.DeferredRegister;
 
 /** Drives block breaking and loot-pool conditions through the game paths a player or a mod reaches, and records verdicts. */
 @Mod(BreakAndLoot.ID)
@@ -38,7 +39,11 @@ public final class BreakAndLoot {
  private static final List<String> EVENTS=new ArrayList<>();
  private static String mode=""; private static MinecraftServer server; private static int ticks;
  private static final List<String> DROPS=new ArrayList<>();
+ private static final DeferredRegister<Block> BLOCKS=DeferredRegister.create(Registries.BLOCK,ID);
  public BreakAndLoot(IEventBus bus){
+  BLOCKS.register("own_xp",()->new NeoOwnXpBlock(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of()
+   .setId(ResourceKey.create(Registries.BLOCK,Identifier.fromNamespaceAndPath(ID,"own_xp"))).noLootTable()));
+  BLOCKS.register(bus);
   // Experience from a player's break: NeoForge's drops event (its number at the end is what drops), and a NeoForge
   // listener changing it for one block of its own choosing.
   NeoForge.EVENT_BUS.addListener(net.neoforged.bus.api.EventPriority.NORMAL,false,BlockDropsEvent.class,e->{if(mode.equals("xp")&&id(e.getState()).equals("minecraft:lapis_ore"))e.setDroppedExperience(50);});
@@ -61,6 +66,7 @@ public final class BreakAndLoot {
  }
  private static String expect(boolean ok,String what){return ok?null:what;}
  static String id(BlockState s){return String.valueOf(BuiltInRegistries.BLOCK.getKey(s.getBlock()));}
+ static BlockState block(String namespace,String path){return BuiltInRegistries.BLOCK.getValue(Identifier.fromNamespaceAndPath(namespace,path)).defaultBlockState();}
  private static void run(){
   ServerLevel level=server.overworld();
   FakePlayer player=new FakePlayer(level,new GameProfile(UUID.fromString("5a0e9f64-4c1b-4d0f-9b2e-2f1c7a6d9e11"),"BreakProbe"));
@@ -120,6 +126,14 @@ public final class BreakAndLoot {
    for(int i=0;i<4;i++){String r=mine.apply(Blocks.NETHER_QUARTZ_ORE.defaultBlockState(),pick.copy());all.append(r).append("; ");
     if(!r.startsWith("broken=true xp=0 "))return "a nether quartz ore break: "+all;}
    return null;});
+  // A block's own spawnAfterBreak that pops its experience on dropXp: canary forbricxprelay's blocks (a Fabric mod's, written
+  // against vanilla, whose player's break hands it true) and this mod's own (NeoForge's game hands false). Natively: own_xp 7;
+  // bypass_xp 7, never its ore's 9 (it does not hand the break on to the ore); forward_xp its ore's 4; this mod's own_xp 0.
+  // NeoForge's handleBlockDrops hands every block false (NativeDropXpInjector).
+  test("xp.fabricOwnBlock",()->{String r=mine.apply(block("forbricxprelay","own_xp"),pick.copy());return expect(r.equals("broken=true xp=7 drops=[forbricxprelay:own_xp=0]"),r);});
+  test("xp.fabricOwnBypass",()->{String r=mine.apply(block("forbricxprelay","bypass_xp"),pick.copy());return expect(r.equals("broken=true xp=7 drops=[forbricxprelay:bypass_xp=0]"),r);});
+  test("xp.fabricForward",()->{String r=mine.apply(block("forbricxprelay","forward_xp"),pick.copy());return expect(r.equals("broken=true xp=4 drops=[forbricxprelay:forward_xp=4]"),r);});
+  test("xp.neoOwnBlock",()->{String r=mine.apply(block(ID,"own_xp"),pick.copy());return expect(r.equals("broken=true xp=0 drops=[forbricbreakandloot:own_xp=0]"),r);});
 
   // A loot table's pools, each with one item: which items a roll gives says which pools survived their conditions.
   // forge:condition is MinecraftForge's key: native NeoForge 26.2.0.93 does not read it (D49, measured on a native

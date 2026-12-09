@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds run/canary/forbricbreakandloot.jar for gate-m43: a NeoForge mod that breaks blocks with a fake player while
 # listening through the unmodified fabric-events-interaction-v0, and rolls a loot table whose pools carry conditions; and
-# run/canary/forbricxprelay.jar, a Fabric mod whose mixins change ore experience in vanilla's Block.tryDropExperience
-# (compiled against vanilla and Mixin's annotations only, as a Fabric mod is built).
+# run/canary/forbricxprelay.jar, a Fabric mod whose mixins change ore experience in vanilla's Block.tryDropExperience and
+# whose blocks pop their own experience in spawnAfterBreak (compiled against vanilla, Mixin's annotations and Fabric Loader's
+# ModInitializer only, as a Fabric mod is built).
 # Only javac/jar; no kernel Gradle. The gate owns the separately scheduled kernel build.
 set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/lib.sh"
@@ -16,6 +17,8 @@ compile_game = pathlib.Path(os.environ.get('M43_COMPILE_GAME', old / 'run/neofor
 neo = pathlib.Path(os.environ.get('NEO_RT', old / 'run/neoforge-runtime/neoforge-runtime.jar'))
 fapi = pathlib.Path(os.environ.get('M43_FABRIC_API', kernel / 'run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar'))
 vanilla = mc / 'versions/26.2/26.2.jar'
+# Fabric Loader's API (ModInitializer), from the kernel jar the gate builds first.
+loader_api = kernel / 'build/libs/forbric-kernel-0.1.0-SNAPSHOT.jar'
 mixin = mc / 'libraries/net/fabricmc/sponge-mixin/0.17.3+mixin.0.8.7/sponge-mixin-0.17.3+mixin.0.8.7.jar'
 # A vanilla Minecraft tree (a CI runner's .dev/minecraft) has no Fabric libraries: take the kernel's own copy.
 if not mixin.is_file() and os.environ.get('FORBRIC_SPONGE_MIXIN'): mixin = pathlib.Path(os.environ['FORBRIC_SPONGE_MIXIN'])
@@ -31,7 +34,7 @@ with zipfile.ZipFile(fapi) as archive:
         if len(names) != 1: raise SystemExit('required actual Fabric module missing or ambiguous: ' + prefix)
         target = modules / pathlib.PurePosixPath(names[0]).name; target.write_bytes(archive.read(names[0])); selected.append(target)
 classpath = [compile_game, neo, *selected, *libraries]
-for path in [compile_game, neo, fapi, vanilla, mixin]:
+for path in [compile_game, neo, fapi, vanilla, mixin, loader_api]:
     if not path.is_file(): raise SystemExit(f'M43 prerequisite absent: {path}')
 root = kernel / 'canary/break-and-loot'
 classes = work / 'classes'; classes.mkdir()
@@ -47,7 +50,7 @@ jar = output / 'forbricbreakandloot.jar'
 os.replace(staged, jar)
 fabric = root / 'fabric-xp'
 xp_classes = work / 'xp-classes'; xp_classes.mkdir()
-subprocess.run(['javac', '-proc:none', '-nowarn', '--release', '21', '-cp', os.pathsep.join(map(str, [vanilla, mixin, *libraries])),
+subprocess.run(['javac', '-proc:none', '-nowarn', '--release', '21', '-cp', os.pathsep.join(map(str, [vanilla, mixin, *libraries, loader_api])),
                 '-d', str(xp_classes), *map(str, sorted((fabric / 'src').rglob('*.java')))], check=True)
 xp_staged = work / 'forbricxprelay.jar'
 with zipfile.ZipFile(xp_staged, 'w', zipfile.ZIP_DEFLATED) as target:
