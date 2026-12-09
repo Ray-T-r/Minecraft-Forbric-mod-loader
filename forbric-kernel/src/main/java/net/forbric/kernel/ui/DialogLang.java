@@ -339,6 +339,12 @@ public final class DialogLang {
 			"loaderplugin.detail", "{0} is a NeoForge loader plug-in (it provides {1}) and carries its mod inside it. Forbric does not run "
 					+ "loader plug-ins, and the mod inside needs it, so none of it is loaded. Forbric loads Fabric and NeoForge "
 					+ "mods by itself: remove {0} and put the mods it was meant to load in the mods folder directly.",
+			// A root mod whose declared Minecraft/Java/NeoForge version range excludes this instance.
+			"wronggame.feature", "Wrong Minecraft or loader version",
+			"wronggame.detail", "{0} ({1}) was built for a different version ({2}), so it is not loaded. Install a build of {0} "
+					+ "for this Minecraft version, or remove {1} from the mods folder.",
+			"wronggame.superseded", "{0} ({1}) was built for a different version, so it is left out; {0} loads from {2} instead.",
+			"wronggame.bundled", "{0} ({1}) is bundled inside another mod and declares an incompatible version ({2}), so it is not loaded.",
 			"details.log", "The same findings are in logs/latest.log, under [Forbric/Deps]."));
 
 	// ---------------------------------------------------------------------------------------------------------
@@ -419,6 +425,10 @@ public final class DialogLang {
 			"loaderplugin.feature", "NeoForge 加载器插件",
 			"loaderplugin.detail", "{0} 是 NeoForge 的加载器插件（提供 {1}），它的 mod 装在它自己里面。Forbric 不运行加载器插件，而里面的 mod 离不开它，所以整个都不会加载。Forbric 自己就能加载 "
 					+ "Fabric 和 NeoForge mod：请移除 {0}，把它原本要加载的 mod 直接放进 mods 文件夹。",
+			"wronggame.feature", "Minecraft 或加载器版本不匹配",
+			"wronggame.detail", "{0}（{1}）是为其他版本构建的（{2}），因此没有加载。请安装适用于当前 Minecraft 版本的 {0}，或将 {1} 从 mods 文件夹中移除。",
+			"wronggame.superseded", "{0}（{1}）是为其他版本构建的，已略过；{0} 改由 {2} 加载。",
+			"wronggame.bundled", "{0}（{1}）由其他 mod 内嵌且声明了不兼容的版本（{2}），因此没有加载。",
 			"details.log", "同样的内容也在 logs/latest.log 里，搜 [Forbric/Deps] 就能找到。"));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -500,6 +510,10 @@ public final class DialogLang {
 			"loaderplugin.feature", "NeoForge 載入器外掛",
 			"loaderplugin.detail", "{0} 是 NeoForge 的載入器外掛（提供 {1}），它的 mod 裝在它自己裡面。Forbric 不執行載入器外掛，而裡面的 mod 離不開它，所以整個都不會載入。Forbric 自己就能載入 "
 					+ "Fabric 和 NeoForge mod：請移除 {0}，把它原本要載入的 mod 直接放進 mods 資料夾。",
+			"wronggame.feature", "Minecraft 或載入器版本不相容",
+			"wronggame.detail", "{0}（{1}）是為其他版本建置的（{2}），因此沒有載入。請安裝適用於目前 Minecraft 版本的 {0}，或將 {1} 從 mods 資料夾中移除。",
+			"wronggame.superseded", "{0}（{1}）是為其他版本建置的，已略過；{0} 改由 {2} 載入。",
+			"wronggame.bundled", "{0}（{1}）由其他 mod 內嵌且宣告了不相容的版本（{2}），因此沒有載入。",
 			"details.log", "同樣的內容也記在 logs/latest.log 的 [Forbric/Deps] 底下。"));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -588,6 +602,10 @@ public final class DialogLang {
 			"loaderplugin.feature", "NeoForge ローダープラグイン",
 			"loaderplugin.detail", "{0} は NeoForge のローダープラグイン（{1} を提供）で、自分の mod を中に入れています。Forbric はローダープラグインを実行せず、中の mod はそれがないと動かないため、どちらも読み込まれません。"
 					+ "Forbric は Fabric と NeoForge の mod を自分で読み込めます。{0} を取り除き、それで読み込むはずだった mod を mods フォルダに直接入れてください。",
+			"wronggame.feature", "Minecraft またはローダーのバージョン不一致",
+			"wronggame.detail", "{0}（{1}）は別のバージョン向けに作られているため（{2}）、読み込まれません。この Minecraft バージョン向けの {0} を入れるか、mods フォルダから {1} を取り除いてください。",
+			"wronggame.superseded", "{0}（{1}）は別のバージョン向けのため除外されました。代わりに {2} から {0} を読み込みます。",
+			"wronggame.bundled", "{0}（{1}）は別の mod に同梱されており互換性のないバージョンを宣言しているため（{2}）、読み込まれません。",
 			"details.log", "同じ内容は logs/latest.log の [Forbric/Deps] にも記録されています。"));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -673,6 +691,10 @@ public final class DialogLang {
 			"loaderplugin.feature", "NeoForge 로더 플러그인",
 			"loaderplugin.detail", "{0}은(는) NeoForge 로더 플러그인({1} 제공)이며 자신의 모드를 안에 담고 있습니다. Forbric은 로더 플러그인을 실행하지 않고, 안의 모드는 그것이 있어야 동작하므로 "
 					+ "둘 다 불러오지 않습니다. Forbric은 Fabric과 NeoForge 모드를 직접 불러옵니다. {0}을(를) 빼고, 그것으로 불러오려던 모드를 mods 폴더에 직접 넣으세요.",
+			"wronggame.feature", "Minecraft 또는 로더 버전 불일치",
+			"wronggame.detail", "{0}({1})은(는) 다른 버전용으로 만들어져({2}) 불러오지 않았습니다. 이 Minecraft 버전에 맞는 {0}을(를) 설치하거나 mods 폴더에서 {1}을(를) 제거하세요.",
+			"wronggame.superseded", "{0}({1})은(는) 다른 버전용이라 제외되었으며, 대신 {2}에서 {0}을(를) 불러옵니다.",
+			"wronggame.bundled", "{0}({1})은(는) 다른 모드에 포함되어 있고 호환되지 않는 버전을 선언하여({2}) 불러오지 않았습니다.",
 			"details.log", "같은 내용이 logs/latest.log의 [Forbric/Deps] 항목에도 기록되어 있습니다."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -761,6 +783,10 @@ public final class DialogLang {
 					+ "плагины загрузчика, а мод внутри без него не работает, поэтому не загружается ничего из этого. Forbric "
 					+ "сам загружает моды Fabric и NeoForge: удалите {0} и положите моды, которые он должен был загрузить, "
 					+ "прямо в папку mods.",
+			"wronggame.feature", "Неподходящая версия Minecraft или загрузчика",
+			"wronggame.detail", "{0} ({1}) собран для другой версии ({2}), поэтому он не загружен. Установите сборку {0} для этой версии Minecraft или удалите {1} из папки mods.",
+			"wronggame.superseded", "{0} ({1}) собран для другой версии и пропущен; вместо него {0} загружается из {2}.",
+			"wronggame.bundled", "{0} ({1}) встроен в другой мод и объявляет несовместимую версию ({2}), поэтому он не загружен.",
 			"details.log", "Те же сведения есть в logs/latest.log, в разделе [Forbric/Deps]."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -851,6 +877,10 @@ public final class DialogLang {
 					+ "keine Loader-Plugins aus, und die Mod darin braucht es, deshalb wird nichts davon geladen. Forbric lädt "
 					+ "Fabric- und NeoForge-Mods selbst: Entferne {0} und lege die Mods, die es laden sollte, direkt in den "
 					+ "mods-Ordner.",
+			"wronggame.feature", "Falsche Minecraft- oder Loader-Version",
+			"wronggame.detail", "{0} ({1}) wurde für eine andere Version erstellt ({2}) und wird daher nicht geladen. Installiere eine Version von {0} für diese Minecraft-Version oder entferne {1} aus dem mods-Ordner.",
+			"wronggame.superseded", "{0} ({1}) wurde für eine andere Version erstellt und wird ausgelassen; {0} wird stattdessen aus {2} geladen.",
+			"wronggame.bundled", "{0} ({1}) ist in einer anderen Mod enthalten und verlangt eine inkompatible Version ({2}), daher wird es nicht geladen.",
 			"details.log", "Dieselben Ergebnisse stehen in logs/latest.log unter [Forbric/Deps]."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -944,6 +974,10 @@ public final class DialogLang {
 					+ "plugins de chargeur, et le mod qu’il contient en a besoin, donc rien de tout cela n’est chargé. Forbric "
 					+ "charge lui-même les mods Fabric et NeoForge : retirez {0} et mettez directement dans le dossier mods "
 					+ "les mods qu’il devait charger.",
+			"wronggame.feature", "Mauvaise version de Minecraft ou du chargeur",
+			"wronggame.detail", "{0} ({1}) a été compilé pour une autre version ({2}), il n’est donc pas chargé. Installez une version de {0} pour cette version de Minecraft ou retirez {1} du dossier mods.",
+			"wronggame.superseded", "{0} ({1}) a été compilé pour une autre version et est ignoré ; {0} est chargé depuis {2} à la place.",
+			"wronggame.bundled", "{0} ({1}) est intégré dans un autre mod et déclare une version incompatible ({2}), il n’est donc pas chargé.",
 			"details.log", "Les mêmes informations se trouvent dans logs/latest.log, sous [Forbric/Deps]."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -1034,6 +1068,10 @@ public final class DialogLang {
 					+ "plugins de cargador, y el mod que contiene lo necesita, así que no se carga nada de ello. Forbric carga "
 					+ "por sí mismo los mods de Fabric y NeoForge: quita {0} y pon directamente en la carpeta mods los mods "
 					+ "que debía cargar.",
+			"wronggame.feature", "Versión de Minecraft o del cargador incorrecta",
+			"wronggame.detail", "{0} ({1}) se compiló para otra versión ({2}), así que no se carga. Instala una versión de {0} para esta versión de Minecraft o quita {1} de la carpeta mods.",
+			"wronggame.superseded", "{0} ({1}) se compiló para otra versión y se omite; en su lugar {0} se carga desde {2}.",
+			"wronggame.bundled", "{0} ({1}) viene incluido en otro mod y declara una versión incompatible ({2}), así que no se carga.",
 			"details.log", "Los mismos resultados están en logs/latest.log, bajo [Forbric/Deps]."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -1124,5 +1162,9 @@ public final class DialogLang {
 					+ "executa plugins de carregador, e o mod que ele contém precisa dele, então nada disso é carregado. O "
 					+ "Forbric carrega sozinho mods de Fabric e NeoForge: remova {0} e coloque diretamente na pasta mods os "
 					+ "mods que ele deveria carregar.",
+			"wronggame.feature", "Versão incorreta do Minecraft ou do carregador",
+			"wronggame.detail", "{0} ({1}) foi compilado para outra versão ({2}), então não é carregado. Instale uma versão de {0} para esta versão do Minecraft ou remova {1} da pasta mods.",
+			"wronggame.superseded", "{0} ({1}) foi compilado para outra versão e foi ignorado; {0} é carregado a partir de {2}.",
+			"wronggame.bundled", "{0} ({1}) vem incluído em outro mod e declara uma versão incompatível ({2}), então não é carregado.",
 			"details.log", "As mesmas informações estão em logs/latest.log, sob [Forbric/Deps]."));
 }

@@ -34,7 +34,10 @@ class NestedFabricRequirementsTest {
 
 	@BeforeEach @AfterEach void reset() {
 		DuplicateModArbiter.reset(); MultiLoaderArbiter.reset(); CompatibilityFindings.reset();
+		net.forbric.kernel.discovery.MetadataFailures.reset();
+		net.forbric.kernel.metadata.forge.EcosystemVersions.reset();
 		System.clearProperty(NestedFabricRequirements.SWITCH); System.clearProperty("forbric.crossJarArbitration");
+		System.clearProperty(net.forbric.kernel.metadata.forge.EcosystemVersions.ROOT_PLATFORM_RANGE_SWITCH);
 	}
 
 	@Test void aNestedBuildForAnotherMinecraftLineIsLeftOutAndItsSiblingLoads() throws Exception {
@@ -126,6 +129,19 @@ class NestedFabricRequirementsTest {
 
 	@Test void aJarInModsIsNeverLeftOut() throws Exception {
 		Path chosen = install("old.jar", mc261());
+		// By default a root jar built for another Minecraft version is refused upfront as WRONG_GAME rather than
+		// silently placed into NestedFabricRequirements' leftOut table.
+		var refused = DuplicateModArbiter.arbitrate(mods(), EnvType.SERVER, GAME);
+		assertTrue(refused.suppressed(chosen));
+		assertTrue(net.forbric.kernel.discovery.MetadataFailures.wrongGame(chosen));
+		assertTrue(DuplicateModArbiter.currentPlan() == null || DuplicateModArbiter.currentPlan().inventory().leftOut().isEmpty());
+
+		// With the root-platform-range override set to load, the jar stays selected and the nested rule still
+		// never leaves a jar in mods/ out.
+		DuplicateModArbiter.reset();
+		net.forbric.kernel.discovery.MetadataFailures.reset();
+		net.forbric.kernel.metadata.forge.EcosystemVersions.reset();
+		System.setProperty(net.forbric.kernel.metadata.forge.EcosystemVersions.ROOT_PLATFORM_RANGE_SWITCH, "load");
 		var decision = DuplicateModArbiter.arbitrate(mods(), EnvType.SERVER, GAME);
 		assertFalse(decision.suppressed(chosen));
 		assertTrue(DuplicateModArbiter.currentPlan().selected().contains(chosen.toAbsolutePath()));

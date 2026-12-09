@@ -144,6 +144,9 @@ public final class KernelBoot {
 		ModLanguageServices.reset();
 		NeoEarlyLocators.reset();
 		net.forbric.kernel.transform.NeoGuestClassProcessors.reset();
+		net.forbric.kernel.fabric.EnvironmentExcludedMods.reset();
+		DependencyAudit.reset();
+		EcosystemVersions.reset();
 		net.forbric.kernel.ui.CompatibilityDecision.reset();
 		net.forbric.kernel.mixin.MixinCompatibility.reset();
 		List<URL> owned = new ArrayList<>();
@@ -215,6 +218,11 @@ public final class KernelBoot {
 		// before anything parses a fabric.mod.json: every reader applies them, as Fabric Loader's own parser does.
 		net.forbric.kernel.fabric.FabricMetadataOverrides.load(gameDir);
 
+		// Learn what the carrier and game say their own versions are BEFORE arbitration or discovery reads any
+		// mod manifest, so a root mod whose minecraft/neoforge versionRange excludes this instance is refused
+		// upfront rather than loaded into a later crash.
+		EcosystemVersions.record(runtimeJars, gameVersion);
+
 		// After a crash the last run attributed, offer to start without its suspects. Here, before arbitration,
 		// because "start without" is a line in forbric-disabled.txt and arbitration is what reads that file.
 		if (!CrashSuspectOffer.run(gameDir, side == Side.CLIENT)) return;
@@ -225,9 +233,6 @@ public final class KernelBoot {
 		// same content twice. Decide once here; both discoveries below skip the losers.
 		// Pre-scan every declared nested candidate before either discovery discards a root. The later
 		// arbitrateNested call verifies physical files against this same decision; it does not choose again.
-		// Learn what the carrier says its own version is BEFORE early locators and discovery run, so both
-		// ILaunchContext.getVersions().neoForgeVersion() and a mod's versionRange audit see the real carrier version.
-		EcosystemVersions.record(runtimeJars);
 		NeoEarlyLocators.configure(runtimeJars, libraryJars(libraryPath), gameDir, side.api(), gameVersion);
 		DuplicateModArbiter.Decision topLevelDupes =
 				DuplicateModArbiter.arbitrate(gameDir.resolve("mods"), side.envType, gameVersion);
@@ -314,7 +319,9 @@ public final class KernelBoot {
 		// reports on its own.
 		net.forbric.kernel.discovery.MetadataFailures.recordFindings(
 				jar -> MultiLoaderArbiter.claimOf(jar) instanceof JarClaim.Owned loads ? loads.ecosystem() : null,
-				runtimeJars, gameDir.resolve("mods"), topLevelDupes::suppressed, DuplicateModArbiter::loadedClaimant);
+				runtimeJars, gameDir.resolve("mods"),
+				jar -> topLevelDupes.suppressed(jar) && !net.forbric.kernel.discovery.MetadataFailures.wrongGame(jar),
+				DuplicateModArbiter::loadedClaimant);
 
 		// Game-side bundled libraries (MixinExtras) and the kernel's own runtime jar. The latter also carries
 		// the kernel's client assets -- the Mods button's icon lives in it -- so its extracted path is handed to

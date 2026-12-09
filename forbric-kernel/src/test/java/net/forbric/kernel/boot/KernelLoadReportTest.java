@@ -40,7 +40,10 @@ import net.forbric.kernel.TestFixtures.Fixture;
 class KernelLoadReportTest {
 	@org.junit.jupiter.api.BeforeEach
 	@org.junit.jupiter.api.AfterEach
-	void clearCompatibilityEvidence() { net.forbric.api.CompatibilityFindings.reset(); }
+	void clearCompatibilityEvidence() {
+		net.forbric.api.CompatibilityFindings.reset();
+		DependencyAudit.reset();
+	}
 
 	private List<ModCatalog.Entry> previous;
 
@@ -491,6 +494,22 @@ class KernelLoadReportTest {
 		assertFalse(same.contains("alpha  (alpha)"), "'alpha (alpha)' reads like two different things");
 		assertTrue(different.contains("Alpha Mod  (alpha)"),
 				"when they differ, the id is what appears in the log the player is about to search");
+	}
+
+	@Test
+	void aFailedModWithAnUnmetDependencyNamesTheMissingModInBothLanguages() {
+		capture(() -> DependencyAudit.report(List.of(
+				new net.forbric.api.DiscoveredMod(Ecosystem.FABRIC, "consumer", "1.0.0", "Consumer",
+						List.of(new net.forbric.api.UnifiedDependency("missinglib", ">=1.2.4", true)),
+						List.of(), null, "consumer.jar")),
+				List.of(), net.forbric.api.Side.DEDICATED_SERVER));
+		ModCatalog.Entry failed = failed("consumer", "Consumer", "consumer.jar", "its main entrypoint threw");
+
+		String en = KernelLoadReport.render(false, List.of(failed));
+		String zh = KernelLoadReport.render(true, List.of(failed));
+
+		assertTrue(en.contains("missinglib") && en.contains(">=1.2.4"), "English load report should name missinglib: " + en);
+		assertTrue(zh.contains("missinglib") && zh.contains(">=1.2.4"), "Chinese load report should name missinglib: " + zh);
 	}
 
 	@Test

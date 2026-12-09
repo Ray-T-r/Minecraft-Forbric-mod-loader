@@ -16,6 +16,7 @@
 
 package net.forbric.kernel.boot;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -29,15 +30,23 @@ import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
+import net.fabricmc.api.EnvType;
+import net.forbric.api.CompatibilityFinding;
+import net.forbric.api.CompatibilityFindings;
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
+import net.forbric.api.Side;
 import net.forbric.api.UnifiedDependency;
 import net.forbric.api.UnifiedDependency.Ordering;
-import net.forbric.api.Side;
 import net.forbric.api.UnifiedDependency.SideScope;
+import net.forbric.kernel.fabric.FabricModDiscovery;
+import net.forbric.kernel.ui.DependencyDialog;
 
 /**
  * Covers the cross-ecosystem dependency audit.
@@ -47,7 +56,20 @@ import net.forbric.api.UnifiedDependency.SideScope;
  * indistinguishable from the state before it existed — which was silence while a mod failed inside its own
  * constructor for want of a dependency nobody had checked.
  */
+@ResourceLock("ModCatalog")
+@ResourceLock("system-properties")
 class DependencyAuditTest {
+	@BeforeEach
+	@AfterEach
+	void resetAuditState() {
+		CompatibilityFindings.reset();
+		DuplicateModArbiter.reset();
+		MultiLoaderArbiter.reset();
+		DependencyAudit.reset();
+		net.forbric.kernel.fabric.EnvironmentExcludedMods.reset();
+		net.forbric.kernel.metadata.forge.EcosystemVersions.reset();
+		DependencyDialog.hold(List.of(), List.of());
+	}
 	@Test
 	void aMissingHardDependencyIsNamedAlongWithWhoNeedsIt() {
 		String log = capture(() -> DependencyAudit.report(List.of(
@@ -270,6 +292,132 @@ class DependencyAuditTest {
 			if (previous == null) System.clearProperty("forbric.crossEcosystemIds");
 			else System.setProperty("forbric.crossEcosystemIds", previous);
 		}
+	}
+
+	@Test
+	void anEnvironmentExcludedFabricDependencyIsNotReportedMissingOnServer(@TempDir Path dir) throws Exception {
+		Path mods = Files.createDirectories(dir.resolve("mods"));
+		fabricJar(mods, "clientlib.jar", """
+				{"schemaVersion":1,"id":"clientlib","version":"1.0.0","environment":"client","provides":["clientlib_alias"]}
+				""");
+		fabricJar(mods, "consumer.jar", """
+				{"schemaVersion":1,"id":"consumer","version":"1.0.0","environment":"*","depends":{"clientlib":"*","clientlib_alias":">=1.0.0"}}
+				""");
+
+		FabricModDiscovery discovery = new FabricModDiscovery(EnvType.SERVER, dir.resolve("cache"));
+		discovery.discover(mods);
+		List<DiscoveredMod> present = List.of(
+				mod(Ecosystem.FABRIC, "consumer", "1.0.0", dep("clientlib", "*", true), dep("clientlib_alias", ">=1.0.0", true)));
+
+		String log = capture(() -> DependencyAudit.report(present, List.of(), Side.DEDICATED_SERVER));
+
+		assertFalse(log.contains("not installed"), "environment-excluded Fabric target should be softened for schema 1: " + log);
+		assertTrue(log.contains("every hard dependency"), log);
+		assertTrue(CompatibilityFindings.all().stream().noneMatch(f -> f.id().startsWith("dependency:")),
+				() -> "no dependency finding expected: " + CompatibilityFindings.all());
+	}
+
+	@Test
+	void anEnvironmentExcludedNestedFabricModuleIsNotReportedMissingInPlannedMode(@TempDir Path dir) throws Exception {
+		Path mods = Files.createDirectories(dir.resolve("mods"));
+		byte[] clientModule = fabricJarBytes("""
+				{"schemaVersion":1,"id":"client-render-api","version":"2.0.0","environment":"client"}
+				""");
+		Path apiJar = mods.resolve("api-bundle.jar");
+		try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(apiJar))) {
+			zip.putNextEntry(new ZipEntry("fabric.mod.json"));
+			zip.write("""
+					{"schemaVersion":1,"id":"api-bundle","version":"1.0.0","environment":"*","jars":[{"file":"META-INF/jars/client-render-api.jar"}]}
+					""".getBytes(StandardCharsets.UTF_8));
+			zip.closeEntry();
+			zip.putNextEntry(new ZipEntry("META-INF/jars/client-render-api.jar"));
+			zip.write(clientModule);
+			zip.closeEntry();
+		}
+		fabricJar(mods, "wand.jar", """
+				{"schemaVersion":1,"id":"wand","version":"1.0.0","environment":"*","depends":{"client-render-api":"*"}}
+				""");
+
+		DuplicateModArbiter.arbitrate(mods, EnvType.SERVER, "26.2");
+		FabricModDiscovery discovery = new FabricModDiscovery(EnvType.SERVER, dir.resolve("cache"));
+		discovery.discover(mods);
+
+		List<DiscoveredMod> present = List.of(
+				mod(Ecosystem.FABRIC, "api-bundle", "1.0.0"),
+				mod(Ecosystem.FABRIC, "wand", "1.0.0", dep("client-render-api", "*", true)));
+		String log = capture(() -> DependencyAudit.report(present, List.of(), Side.DEDICATED_SERVER));
+
+		assertFalse(log.contains("not installed"), "nested client-only module excluded by side should be softened: " + log);
+		assertTrue(log.contains("every hard dependency"), log);
+		assertTrue(CompatibilityFindings.all().stream().noneMatch(f -> f.id().startsWith("dependency:")),
+				() -> "no dependency finding expected: " + CompatibilityFindings.all());
+	}
+
+	@Test
+	void aMissingHardDependencyRecordsAConfirmedRequiredFinding() {
+		capture(() -> DependencyAudit.report(List.of(
+				mod(Ecosystem.FABRIC, "wcopy", "1.8.2", dep("chat_heads", ">=1.2.4", true))), List.of(), Side.CLIENT));
+
+		List<CompatibilityFinding> depFindings = CompatibilityFindings.confirmedRequired().stream()
+				.filter(f -> f.modId().equals("wcopy") && f.id().equals("dependency:chat_heads"))
+				.toList();
+		assertEquals(1, depFindings.size(), () -> "expected dependency:chat_heads finding, got: " + CompatibilityFindings.all());
+		assertTrue(depFindings.get(0).detail().contains("chat_heads") && depFindings.get(0).detail().contains(">=1.2.4"),
+				depFindings.get(0).detail());
+		assertEquals(1, DependencyAudit.unmetOf("wcopy").size());
+		assertEquals("chat_heads", DependencyAudit.unmetOf("wcopy").get(0).requiredId());
+	}
+
+	@Test
+	void anEnvironmentExcludedDependencyOfSchemaTwoOrNeoForgeReportsOtherSideOnly() {
+		var excluded = List.of(new net.forbric.kernel.fabric.EnvironmentExcludedMods.Excluded(
+				"clientlib", List.of(), "1.0.0", net.fabricmc.loader.api.metadata.ModEnvironment.CLIENT, Path.of("clientlib.jar")));
+
+		String schema2Log = capture(() -> DependencyAudit.report(List.of(
+				mod(Ecosystem.FABRIC, "futuremod", "1.0.0", dep("clientlib", "*", true)).withSchemaVersion(2)),
+				List.of(), Side.DEDICATED_SERVER, excluded));
+		assertTrue(schema2Log.contains("other side only"), schema2Log);
+		assertFalse(schema2Log.contains("not installed"), schema2Log);
+		assertEquals(1, DependencyAudit.unmetOf("futuremod").size());
+		assertTrue(DependencyAudit.unmetOf("futuremod").get(0).otherSideOnly());
+
+		CompatibilityFindings.reset();
+		String neoLog = capture(() -> DependencyAudit.report(List.of(
+				mod(Ecosystem.NEOFORGE, "neomod", "1.0.0", dep("clientlib", "*", true))),
+				List.of(), Side.DEDICATED_SERVER, excluded));
+		assertTrue(neoLog.contains("other side only"), neoLog);
+		assertFalse(neoLog.contains("not installed"), neoLog);
+		assertEquals(1, DependencyAudit.unmetOf("neomod").size());
+	}
+
+	@Test
+	void anEnvironmentExcludedDependencyWithUnsatisfiedVersionIsStillUnsatisfied() {
+		var excluded = List.of(new net.forbric.kernel.fabric.EnvironmentExcludedMods.Excluded(
+				"clientlib", List.of(), "1.0.0", net.fabricmc.loader.api.metadata.ModEnvironment.CLIENT, Path.of("clientlib.jar")));
+
+		String log = capture(() -> DependencyAudit.report(List.of(
+				mod(Ecosystem.FABRIC, "consumer", "1.0.0", dep("clientlib", ">=2.0.0", true))),
+				List.of(), Side.DEDICATED_SERVER, excluded));
+		assertTrue(log.contains("1.0.0") && log.contains(">=2.0.0"), log);
+		assertFalse(log.contains("every hard dependency"), log);
+		assertEquals(1, DependencyAudit.unmetOf("consumer").size());
+		assertEquals("1.0.0", DependencyAudit.unmetOf("consumer").get(0).installedVersion());
+	}
+
+	private static Path fabricJar(Path dir, String name, String manifestJson) throws IOException {
+		Path jar = dir.resolve(name);
+		Files.write(jar, fabricJarBytes(manifestJson));
+		return jar;
+	}
+
+	private static byte[] fabricJarBytes(String manifestJson) throws IOException {
+		ByteArrayOutputStream out = new ByteArrayOutputStream();
+		try (ZipOutputStream zip = new ZipOutputStream(out)) {
+			zip.putNextEntry(new ZipEntry("fabric.mod.json"));
+			zip.write(manifestJson.getBytes(StandardCharsets.UTF_8));
+			zip.closeEntry();
+		}
+		return out.toByteArray();
 	}
 
 	private static UnifiedDependency dep(String id, String constraint, boolean mandatory) {

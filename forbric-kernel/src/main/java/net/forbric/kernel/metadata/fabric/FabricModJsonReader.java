@@ -76,7 +76,20 @@ public final class FabricModJsonReader {
 				FabricMetadataOverrides.hardDependencies(id, deps),
 				readMixins(json),
 				getString(json, "accessWidener"),
-				source).withAliases(readProvides(json));
+				source).withAliases(readProvides(json)).withSchemaVersion(readSchemaVersion(json));
+	}
+
+	private static int readSchemaVersion(UnmodifiableConfig json) {
+		Object value = json.get(Collections.singletonList("schemaVersion"));
+		if (value instanceof Number n) return n.intValue();
+		if (value instanceof String s) {
+			try {
+				return Integer.parseInt(s.trim());
+			} catch (NumberFormatException ignored) {
+				net.forbric.kernel.util.Caught.expected(ignored);
+			}
+		}
+		return 1;
 	}
 
 	/**

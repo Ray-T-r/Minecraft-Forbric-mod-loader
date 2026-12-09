@@ -403,6 +403,13 @@ public final class PassiveSeeder {
 		}
 
 		if (presence.isEmpty()) {
+			if (!net.forbric.kernel.discovery.MetadataFailures.lost().isEmpty()) {
+				try {
+					KernelModCatalog.publish(presence, modsDir);
+				} catch (Throwable t) {
+					Caught.warn(t, "[Forbric/Catalog] could not publish refused mods to the unified mod list");
+				}
+			}
 			// Zero mods of any family: the old code path exactly, so gate-m1 / gate-m2b cannot move.
 			seedEmptyLoadingModList(gameLoader, fmlLoader, loaderInstance);
 			return;
@@ -1464,7 +1471,8 @@ public final class PassiveSeeder {
 		List<DiscoveredMod> present = pendingAudit;
 		if (present.isEmpty()) return;
 		try {
-			DependencyAudit.report(present, KernelBoot.nestedJarJarJars(), KernelFabricEcosystem.physicalSide());
+			DependencyAudit.report(present, KernelBoot.nestedJarJarJars(), KernelFabricEcosystem.physicalSide(),
+					net.forbric.kernel.fabric.EnvironmentExcludedMods.all());
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/Deps] dependency audit failed, skipping it");
 		}

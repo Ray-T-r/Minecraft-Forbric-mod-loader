@@ -230,6 +230,8 @@ public final class FabricModDiscovery {
 						if (metadata.getEnvironment().matches(envType)) {
 							KernelModContainer container = new KernelModContainer(metadata, node.path(), byPath.get(parentPath));
 							containers.add(container); classpathJars.add(node.path()); byPath.put(node.path(), container);
+						} else {
+							EnvironmentExcludedMods.record(metadata, node.path());
 						}
 					}
 				} catch (Exception failed) {
@@ -279,6 +281,7 @@ public final class FabricModDiscovery {
 		}
 
 		if (!metadata.getEnvironment().matches(envType)) {
+			EnvironmentExcludedMods.record(metadata, jar);
 			ForbricLog.debug("[Forbric/Fabric] skipping %s (environment=%s, running %s)",
 					metadata.getId(), metadata.getEnvironment(), envType);
 			return;

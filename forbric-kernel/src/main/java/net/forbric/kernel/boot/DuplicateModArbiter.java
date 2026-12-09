@@ -208,6 +208,7 @@ public final class DuplicateModArbiter {
 	public static synchronized void reset() {
 		DisabledMods.reset();
 		NeoEarlyLocators.reset();
+		net.forbric.kernel.fabric.EnvironmentExcludedMods.reset();
 		cached = null;
 		cachedDir = null;
 		cachedSide = null;
@@ -230,6 +231,9 @@ public final class DuplicateModArbiter {
 		// Before any jar of mods/ is read as a mod, as genuine FML locates its early-service jars before its mod
 		// discovery: such a jar declares no mod, whichever pass asks (EarlyServiceJars).
 		EarlyServiceJars.locate(modsDir);
+		if (minecraftVersion != null) {
+			net.forbric.kernel.metadata.forge.EcosystemVersions.recordMinecraft(minecraftVersion);
+		}
 		if ("off".equalsIgnoreCase(System.getProperty(SWITCH, "on"))) {
 			wholeInstancePlan = null;
 			cached = null; cachedDir = null; cachedSide = null;
@@ -238,8 +242,11 @@ public final class DuplicateModArbiter {
 			// The switch turns off arbitration, not the player's own list. Cached, because the seeder asks
 			// current() rather than being handed this, and would otherwise list a jar nobody loaded.
 			Set<Path> disabled = DisabledMods.load(modsDir == null ? null : modsDir.getParent(), modsDir);
-			if (disabled.isEmpty()) return Decision.none();
-			cached = new Decision(disabled, Map.of(), List.of(), Set.of());
+			Set<Path> wrongGame = scanWrongGameOnly(modsDir, minecraftVersion, disabled);
+			Set<Path> excluded = new LinkedHashSet<>(disabled);
+			excluded.addAll(wrongGame);
+			if (excluded.isEmpty()) return Decision.none();
+			cached = new Decision(Set.copyOf(excluded), Map.of(), List.of(), Set.of());
 			cachedDir = modsDir;
 			cachedSide = envType;
 			return cached;
@@ -252,7 +259,8 @@ public final class DuplicateModArbiter {
 		// build that is also off, or have its nested jars inventoried.
 		Set<Path> disabled = DisabledMods.load(rundir, modsDir);
 		List<Alias> universalAliases = new ArrayList<>();
-		List<Claim> claims = scan(modsDir, envType, universalAliases, disabled);
+		Set<Path> wrongGame = new LinkedHashSet<>();
+		List<Claim> claims = scan(modsDir, envType, universalAliases, disabled, minecraftVersion, wrongGame);
 		topLevelClaims = List.copyOf(claims);
 		topLevelAliases = List.copyOf(universalAliases);
 		Decision decision;
@@ -327,7 +335,9 @@ public final class DuplicateModArbiter {
 			// Each physical candidate owns only its own classes. Do not count losing nested classes as a root's.
 			for (String line : divergenceReport(all, decision, read)) ForbricLog.info("%s", line);
 		}
-		decision = withDisabled(decision, disabled);
+		Set<Path> excludedRoots = new LinkedHashSet<>(disabled);
+		excludedRoots.addAll(wrongGame);
+		decision = withDisabled(decision, excludedRoots);
 		writeOverrideTemplate(rundir, decision);
 		MergeReport.write(rundir, modsDir, decision);
 		cached = decision;
@@ -1376,7 +1386,64 @@ public final class DuplicateModArbiter {
 	 * asking {@code isModLoaded("iris")} of a jar loaded as NeoForge got no for an answer even though every class
 	 * it wanted was present. Read those manifests here, where the file is already open, and hand their ids back.
 	 */
-	private static List<Claim> scan(Path modsDir, EnvType envType, List<Alias> universalAliases, Set<Path> disabled) {
+	private static Set<Path> scanWrongGameOnly(Path modsDir, String minecraftVersion, Set<Path> disabled) {
+		Set<Path> wrongGame = new LinkedHashSet<>();
+		if (modsDir == null || !Files.isDirectory(modsDir)) return wrongGame;
+		List<Path> jars;
+		try (var entries = Files.list(modsDir)) {
+			jars = entries.filter(p -> p.getFileName().toString().endsWith(".jar"))
+					.filter(Files::isRegularFile).sorted().toList();
+		} catch (Exception e) {
+			Caught.warn(e, "[Forbric/DupeId] could not list %s", modsDir);
+			return wrongGame;
+		}
+		for (Path jar : jars) {
+			if (disabled.contains(jar.toAbsolutePath())) continue;
+			refusedByPlatformRange(jar, minecraftVersion, wrongGame);
+		}
+		return wrongGame;
+	}
+
+	private static boolean refusedByPlatformRange(Path jar, String minecraftVersion, Set<Path> wrongGame) {
+		if (!(MultiLoaderArbiter.claimOf(jar) instanceof JarClaim.Owned owned)) return false;
+		Ecosystem owner = owned.ecosystem();
+		if (owner == Ecosystem.FABRIC) {
+			var mismatch = net.forbric.kernel.fabric.NestedFabricRequirements.unmetRoot(
+					jar, net.forbric.kernel.fabric.NestedFabricRequirements.Platform.running(minecraftVersion));
+			if (mismatch == null) return false;
+			if (net.forbric.kernel.metadata.forge.EcosystemVersions.refusesRootPlatformRange()) {
+				net.forbric.kernel.discovery.MetadataFailures.record(
+						net.forbric.kernel.discovery.MetadataFailures.Failure.wrongGame(
+								jar, Ecosystem.FABRIC, ForbricModDiscoverer.FABRIC_MANIFEST,
+								List.of(mismatch.modId()), mismatch.displayName(), mismatch.reason()));
+				wrongGame.add(jar.toAbsolutePath());
+				return true;
+			}
+			net.forbric.kernel.metadata.forge.EcosystemVersions.recordMismatch();
+			ForbricLog.warn("[Forbric/Versions] %s (%s) does not match this platform (%s) — loaded anyway because -D%s=load",
+					mismatch.modId(), jar.getFileName(), mismatch.reason(),
+					net.forbric.kernel.metadata.forge.EcosystemVersions.ROOT_PLATFORM_RANGE_SWITCH);
+			return false;
+		}
+		if (owner == Ecosystem.NEOFORGE && !EarlyServiceJars.located(jar)) {
+			var mismatch = net.forbric.kernel.metadata.forge.EcosystemVersions.unmetJar(jar);
+			if (mismatch == null) return false;
+			if (net.forbric.kernel.metadata.forge.EcosystemVersions.refusesRootPlatformRange()) {
+				net.forbric.kernel.discovery.MetadataFailures.record(
+						net.forbric.kernel.discovery.MetadataFailures.Failure.wrongGame(
+								jar, Ecosystem.NEOFORGE, ForbricModDiscoverer.NEOFORGE_MANIFEST,
+								mismatch.modIds(), mismatch.displayName(), mismatch.reason()));
+				wrongGame.add(jar.toAbsolutePath());
+				return true;
+			}
+			net.forbric.kernel.metadata.forge.EcosystemVersions.recordMismatch();
+			return false;
+		}
+		return false;
+	}
+
+	private static List<Claim> scan(Path modsDir, EnvType envType, List<Alias> universalAliases, Set<Path> disabled,
+			String minecraftVersion, Set<Path> wrongGame) {
 		List<Claim> claims = new ArrayList<>();
 		if (modsDir == null || !Files.isDirectory(modsDir)) return claims;
 
@@ -1399,6 +1466,7 @@ public final class DuplicateModArbiter {
 
 		for (Path jar : jars) {
 			if (disabled.contains(jar.toAbsolutePath())) continue;
+			if (refusedByPlatformRange(jar, minecraftVersion, wrongGame)) continue;
 			Claim claim = claimOf(discoverer, jar, envType, universalAliases);
 			// An early-service jar NeoForge owns declares no mod (FML never reads its toml), yet it is the file the player
 			// installed and the mod it carries is in its JarJar, with or without JarJar metadata (a service that locates
@@ -1443,7 +1511,7 @@ public final class DuplicateModArbiter {
 		Ecosystem owner = owned.ecosystem();
 		Map<String, String> versions = new LinkedHashMap<>();
 		List<String> ids = owner == Ecosystem.FABRIC
-				? fabricIds(jar, envType, versions)
+				? fabricIds(jar, envType, versions, true)
 				: forgeFamilyIds(discoverer, jar, versions, owner);
 		collectUniversalAliases(discoverer, jar, owner, envType, aliasesOut);
 		return ids.isEmpty() ? null : new Claim(jar, owner, ids, Map.copyOf(versions));
@@ -1468,7 +1536,7 @@ public final class DuplicateModArbiter {
 			if (lost == owner) continue;
 			Map<String, String> versions = new LinkedHashMap<>();
 			List<String> ids = lost == Ecosystem.FABRIC
-					? fabricIds(jar, envType, versions)
+					? fabricIds(jar, envType, versions, false)
 					: forgeFamilyIds(discoverer, jar, versions, lost);
 			for (String id : ids) {
 				out.add(new Alias(id, lost, versions.get(id)));
@@ -1476,7 +1544,8 @@ public final class DuplicateModArbiter {
 		}
 	}
 
-	private static List<String> fabricIds(Path jar, EnvType envType, Map<String, String> versions) {
+	private static List<String> fabricIds(Path jar, EnvType envType, Map<String, String> versions,
+			boolean recordExcluded) {
 		try (JarFile zip = new JarFile(jar.toFile())) {
 			ZipEntry entry = zip.getEntry(ForbricModDiscoverer.FABRIC_MANIFEST);
 			if (entry == null) return List.of();
@@ -1485,7 +1554,10 @@ public final class DuplicateModArbiter {
 				if (metadata == null || metadata.getId() == null) return List.of();
 				// The environment filter, mirrored from FabricModDiscovery: a jar the running side will drop must
 				// not win an id here, or the mod ends up loaded by nobody.
-				if (envType != null && !metadata.getEnvironment().matches(envType)) return List.of();
+				if (envType != null && !metadata.getEnvironment().matches(envType)) {
+					if (recordExcluded) net.forbric.kernel.fabric.EnvironmentExcludedMods.record(metadata, jar);
+					return List.of();
+				}
 				if (metadata.getVersion() != null) versions.put(metadata.getId(), metadata.getVersion().toString());
 				return List.of(metadata.getId());
 			}

@@ -160,6 +160,20 @@ class CompatibilityDecisionTest {
 	}
 
 	@Test
+	void aDependencyAuditConfirmedFindingCoversItsOwnNoticeRowOnce() {
+		CompatibilityFinding auditFinding = new CompatibilityFinding("dependency:forbricnosuchmod", "forbricdepcanary",
+				"Mod dependency", "DependencyAudit", CompatibilityFinding.Confidence.CONFIRMED, true,
+				"requires forbricnosuchmod >=1.0.0 — not installed", List.of("requiredId=forbricnosuchmod"));
+		Recorded windows = new Recorded();
+		assertTrue(CompatibilityDecision.decide(List.of(auditFinding), CompatibilityDecision.Policy.ASK, true, true,
+				missingDependency(), windows));
+		assertEquals(1, windows.confirmations.size());
+		DependencyReport.Confirmation shown = windows.confirmations.getFirst();
+		assertEquals(List.of("forbricnosuchmod"), shown.coveredDeps().stream().map(DependencyReport.Row::requiredId).toList());
+		assertEquals(List.of("somelib"), shown.deps().stream().map(DependencyReport.Row::requiredId).toList());
+	}
+
+	@Test
 	void theAuditHoldsItsFindingsForTheDecisionInsteadOfOpeningAWindowOfItsOwn() {
 		net.forbric.kernel.boot.DependencyAudit.report(List.of(new net.forbric.api.DiscoveredMod(Ecosystem.FABRIC,
 				"forbricdepcanary", "1.0.0", "Canary", List.of(new net.forbric.api.UnifiedDependency("forbricnosuchmod", ">=1.0.0", true)),

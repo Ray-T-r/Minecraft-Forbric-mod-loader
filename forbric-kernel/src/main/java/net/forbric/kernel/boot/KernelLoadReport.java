@@ -301,12 +301,17 @@ public final class KernelLoadReport {
 				sb.append("    ").append(lang.get("report.unsupported.fix", e.name(), e.jar())).append("\n\n");
 				continue;
 			}
-			String what = e.status() == ModCatalog.Status.FAILED
-					? (zh ? "没有完成加载" : "did not finish loading")
-					: (zh ? "有一部分没有跑起来" : "partly did not run");
+			String what = e.refused()
+					? (zh ? "没有加载" : "not loaded")
+					: e.status() == ModCatalog.Status.FAILED
+							? (zh ? "没有完成加载" : "did not finish loading")
+							: (zh ? "有一部分没有跑起来" : "partly did not run");
 			sb.append("    ").append(what);
 			if (!e.statusDetail().isEmpty()) sb.append(" — ").append(e.statusDetail());
 			sb.append('\n');
+			for (DependencyAudit.Unmet dep : DependencyAudit.unmetOf(e.modId())) {
+				sb.append("    ").append(unmetLine(zh, dep)).append('\n');
+			}
 			String kernelType = kernelSubject(e.modId());
 			if (kernelType != null) {
 				sb.append("    ").append(zh
@@ -330,6 +335,28 @@ public final class KernelLoadReport {
 			sb.append('\n');
 		}
 
+		List<DependencyAudit.Unmet> extraUnmet = new ArrayList<>();
+		for (DependencyAudit.Unmet dep : DependencyAudit.unmet()) {
+			boolean listed = failures.stream().anyMatch(e -> e.modId().equals(dep.requiredBy()));
+			if (!listed) extraUnmet.add(dep);
+		}
+		if (!extraUnmet.isEmpty()) {
+			if (zh) {
+				sb.append("未满足的必需依赖\n");
+				sb.append("----------------\n");
+			} else {
+				sb.append("Unmet required dependencies\n");
+				sb.append("---------------------------\n");
+			}
+			for (DependencyAudit.Unmet dep : extraUnmet) {
+				String name = dep.requiredByName() == null || dep.requiredByName().isBlank() ? dep.requiredBy() : dep.requiredByName();
+				sb.append("  ").append(name);
+				if (!name.equals(dep.requiredBy())) sb.append("  (").append(dep.requiredBy()).append(')');
+				sb.append('\n');
+				sb.append("    ").append(unmetLine(zh, dep)).append('\n');
+			}
+			sb.append('\n');
+		}
 		if (!unattributed.isEmpty()) {
 			if (zh) {
 				sb.append("不属于某一个 mod 的问题\n");
@@ -381,7 +408,7 @@ public final class KernelLoadReport {
 		}
 		boolean anyRefused = failures.stream().anyMatch(e -> unsupported.contains(e.jar()));
 		if (anyRefused) sb.append(lang.get("report.unsupported.advice")).append("\n\n");
-		if (anyRefused && failures.stream().allMatch(e -> unsupported.contains(e.jar()))) return sb.toString();
+		if (failures.stream().allMatch(e -> unsupported.contains(e.jar()) || e.refused())) return sb.toString();
 		// Every mod left to advise about failed on an object of the kernel's: the usual guesses (another Minecraft
 		// version, a missing dependency) are about the mod, and send the player after the wrong culprit.
 		boolean kernelOnly = failures.stream().filter(e -> !unsupported.contains(e.jar()))
@@ -480,6 +507,25 @@ public final class KernelLoadReport {
 			if (subject != null) return subject;
 		}
 		return null;
+	}
+
+	private static String unmetLine(boolean zh, DependencyAudit.Unmet dep) {
+		if (dep.absent()) {
+			if (dep.otherSideOnly()) {
+				return zh
+						? "它声明需要 " + dep.requiredId() + "（" + dep.requiredRange() + "），但它只声明在另一端运行，没有加载"
+						: "it declares that it requires " + dep.requiredId() + " (" + dep.requiredRange()
+								+ "), which is declared for the other side only";
+			}
+			return zh
+					? "它声明需要 " + dep.requiredId() + "（" + dep.requiredRange() + "），但没有安装"
+					: "it declares that it requires " + dep.requiredId() + " (" + dep.requiredRange()
+							+ "), which is not installed";
+		}
+		return zh
+				? "它声明需要 " + dep.requiredId() + "（" + dep.requiredRange() + "），但安装的是 " + dep.installedVersion()
+				: "it declares that it requires " + dep.requiredId() + " (" + dep.requiredRange() + "), but "
+						+ dep.installedVersion() + " is installed";
 	}
 
 	/** One finding as a player reads it: who, what, why, and the id a log search or a bug report can quote. */

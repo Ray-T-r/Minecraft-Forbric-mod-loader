@@ -22,13 +22,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 
+import net.forbric.api.CompatibilityFinding;
+import net.forbric.api.CompatibilityFindings;
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
 import net.forbric.api.Side;
 import net.forbric.api.UnifiedDependency;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
+import net.forbric.kernel.fabric.EnvironmentExcludedMods;
 import net.forbric.kernel.metadata.forge.EcosystemVersions;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
@@ -71,13 +74,40 @@ public final class DependencyAudit {
 	 *                            which is the difference between the two things a player can do about it.
 	 */
 	public record Unmet(String requiredBy, String requiredByName, Ecosystem requiredByEcosystem,
-			String requiredId, String requiredRange, String installedVersion) {
+			String requiredId, String requiredRange, String installedVersion, boolean otherSideOnly) {
+		public Unmet(String requiredBy, String requiredByName, Ecosystem requiredByEcosystem,
+				String requiredId, String requiredRange, String installedVersion) {
+			this(requiredBy, requiredByName, requiredByEcosystem, requiredId, requiredRange, installedVersion, false);
+		}
+
 		public boolean absent() {
 			return installedVersion == null;
 		}
 	}
 
+	private static final List<Unmet> UNMET = new CopyOnWriteArrayList<>();
+
 	private DependencyAudit() {
+	}
+
+	/** Every unmet hard dependency recorded by the most recent {@link #report}. */
+	public static List<Unmet> unmet() {
+		return List.copyOf(UNMET);
+	}
+
+	/** Unmet hard dependencies declared by {@code modId} in the most recent {@link #report}. */
+	public static List<Unmet> unmetOf(String modId) {
+		if (modId == null || modId.isBlank()) return List.of();
+		List<Unmet> out = new ArrayList<>();
+		for (Unmet one : UNMET) {
+			if (modId.equals(one.requiredBy())) out.add(one);
+		}
+		return out;
+	}
+
+	/** Clears recorded unmet dependencies. Called at the start of a boot and by tests. */
+	public static void reset() {
+		UNMET.clear();
 	}
 
 	/*
@@ -123,6 +153,16 @@ public final class DependencyAudit {
 	 */
 	public static void report(List<DiscoveredMod> present, List<Path> nestedJars,
 			Side physicalSide) {
+		report(present, nestedJars, physicalSide, EnvironmentExcludedMods.all());
+	}
+
+	/**
+	 * As {@link #report(List, List, Side)}, with {@code envExcluded} listing the Fabric candidates discovered this
+	 * boot that were skipped solely because their {@code environment} did not match {@code physicalSide}.
+	 */
+	public static void report(List<DiscoveredMod> present, List<Path> nestedJars,
+			Side physicalSide, List<EnvironmentExcludedMods.Excluded> envExcluded) {
+		UNMET.clear();
 		if (present == null || present.isEmpty()) return;
 
 		Map<String, DiscoveredMod> byId = new LinkedHashMap<>();
@@ -131,17 +171,19 @@ public final class DependencyAudit {
 		for (DiscoveredMod mod : nestedMods(nestedJars)) index(byId, mod);
 
 		List<String> missing = new ArrayList<>();
+		List<String> otherSide = new ArrayList<>();
 		List<String> unsatisfied = new ArrayList<>();
 		// Requirements met by the same library under the other ecosystem's id spelling. Reported rather than
 		// silently absorbed: a player who reads "cloth_config" in a mod's description and sees
 		// "cloth-config" in their mods folder deserves to be told those are one mod, not left to wonder.
 		List<String> respelled = new ArrayList<>();
-		// The same two findings as structured values. The prose above is what the log has always said and what a
-		// gate would grep; this is what a dialog can lay out in a table. Built alongside rather than parsed back
-		// out of the strings, because a formatter is not a data source.
+		// The same findings as structured values. The prose above is what the log has always said and what a
+		// gate would grep; this is what a dialog, the machine report and the load report read. Built alongside
+		// rather than parsed back out of the strings, because a formatter is not a data source.
 		List<Unmet> unmet = new ArrayList<>();
 		int crossEcosystem = 0;
 		int sideSkipped = 0;
+		int envDisabledSoftened = 0;
 
 		for (DiscoveredMod mod : present) {
 			for (UnifiedDependency dep : mod.getDependencies()) {
@@ -171,13 +213,51 @@ public final class DependencyAudit {
 					}
 				}
 				if (provider == null) {
+					List<EnvironmentExcludedMods.Excluded> excluded = EnvironmentExcludedMods.matching(wanted, envExcluded);
+					if (!excluded.isEmpty()) {
+						EnvironmentExcludedMods.Excluded satisfiedBy = null;
+						for (EnvironmentExcludedMods.Excluded candidate : excluded) {
+							if (dep.isSatisfiedBy(candidate.version())) {
+								satisfiedBy = candidate;
+								break;
+							}
+						}
+						if (mod.getEcosystem() == Ecosystem.FABRIC && mod.getSchemaVersion() < 2) {
+							if (satisfiedBy != null) {
+								// Fabric Loader (ModResolver.findCompatibleSet) softens positive dependencies of
+								// schema < 2 Fabric mods to SUGGESTS when a version-matching envDisabledMods
+								// candidate exists for the other physical side.
+								envDisabledSoftened++;
+								ForbricLog.debug("[Forbric/Deps] %s requires %s %s — satisfied by environment-disabled %s "
+										+ "(%s, environment=%s), which Fabric Loader treats as suggests",
+										describe(mod), dep.getModId(), dep.getVersionConstraint(),
+										satisfiedBy.id(), satisfiedBy.version(), envLabel(satisfiedBy.environment()));
+								continue;
+							}
+							EnvironmentExcludedMods.Excluded first = excluded.get(0);
+							unsatisfied.add(describe(mod) + " requires " + dep.getModId() + " " + dep.getVersionConstraint()
+									+ " but " + first.id() + " (installed for " + envLabel(first.environment())
+									+ " only) is version " + first.version());
+							unmet.add(new Unmet(mod.getId(), mod.getDisplayName(), mod.getEcosystem(),
+									dep.getModId(), String.valueOf(dep.getVersionConstraint()), first.version(), true));
+							continue;
+						}
+						EnvironmentExcludedMods.Excluded chosen = satisfiedBy != null ? satisfiedBy : excluded.get(0);
+						otherSide.add(describe(mod) + " requires " + dep.getModId() + " " + dep.getVersionConstraint()
+								+ " — installed for the other side only (environment=" + envLabel(chosen.environment())
+								+ ", version " + chosen.version() + ")");
+						unmet.add(new Unmet(mod.getId(), mod.getDisplayName(), mod.getEcosystem(),
+								dep.getModId(), String.valueOf(dep.getVersionConstraint()),
+								satisfiedBy != null ? null : chosen.version(), true));
+						continue;
+					}
 					// Only when we know the index covers everything that is loaded. Otherwise this is the one
 					// thing a diagnostic must never do: accuse a mod of a problem it does not have.
 					if (indexComplete) {
 						missing.add(describe(mod) + " requires " + dep.getModId() + " "
 								+ dep.getVersionConstraint() + " — not installed");
 						unmet.add(new Unmet(mod.getId(), mod.getDisplayName(), mod.getEcosystem(),
-								dep.getModId(), String.valueOf(dep.getVersionConstraint()), null));
+								dep.getModId(), String.valueOf(dep.getVersionConstraint()), null, false));
 					}
 					continue;
 				}
@@ -185,7 +265,7 @@ public final class DependencyAudit {
 					unsatisfied.add(describe(mod) + " requires " + dep.getModId() + " " + dep.getVersionConstraint()
 							+ " but " + describe(provider) + " is version " + provider.getVersion());
 					unmet.add(new Unmet(mod.getId(), mod.getDisplayName(), mod.getEcosystem(),
-							dep.getModId(), String.valueOf(dep.getVersionConstraint()), provider.getVersion()));
+							dep.getModId(), String.valueOf(dep.getVersionConstraint()), provider.getVersion(), false));
 					continue;
 				}
 				if (provider.getEcosystem() != mod.getEcosystem()) crossEcosystem++;
@@ -195,12 +275,21 @@ public final class DependencyAudit {
 		for (String line : missing) {
 			ForbricLog.warn("[Forbric/Deps] %s. It is being loaded anyway — install it if that mod misbehaves.", line);
 		}
+		for (String line : otherSide) {
+			ForbricLog.warn("[Forbric/Deps] %s. It is being loaded anyway — that dependency is excluded on this side.", line);
+		}
 		for (String line : unsatisfied) {
 			ForbricLog.warn("[Forbric/Deps] %s. It is being loaded anyway — expect it to fail on whatever the "
 					+ "required version added.", line);
 		}
 		for (String line : respelled) {
 			ForbricLog.info("[Forbric/Deps] %s.", line);
+		}
+		if (envDisabledSoftened > 0) {
+			ForbricLog.info("[Forbric/Deps] %d hard dependenc%s mod(s) excluded for this side (environment "
+					+ "mismatch); Fabric Loader treats %s as suggests.", envDisabledSoftened,
+					envDisabledSoftened == 1 ? "y targets" : "ies target",
+					envDisabledSoftened == 1 ? "it" : "them");
 		}
 		if (crossEcosystem > 0) {
 			ForbricLog.info("[Forbric/Deps] %d hard dependenc%s satisfied ACROSS ecosystems — neither loader on its "
@@ -211,20 +300,57 @@ public final class DependencyAudit {
 			ForbricLog.debug("[Forbric/Deps] %d side-scoped requirement(s) not judged: the physical side was not "
 					+ "known here", sideSkipped);
 		}
-		if (missing.isEmpty() && unsatisfied.isEmpty()) {
-			ForbricLog.info("[Forbric/Deps] every hard dependency of %d mod(s) is present and in range.",
-					present.size());
+		if (missing.isEmpty() && otherSide.isEmpty() && unsatisfied.isEmpty()) {
+			if (EcosystemVersions.hasMismatches()) {
+				ForbricLog.info("[Forbric/Deps] every mod-to-mod hard dependency of %d mod(s) is present and in range "
+						+ "(platform version mismatches were reported separately).", present.size());
+			} else {
+				ForbricLog.info("[Forbric/Deps] every hard dependency of %d mod(s) is present and in range.",
+						present.size());
+			}
 		}
 		if (!indexComplete) {
 			ForbricLog.debug("[Forbric/Deps] JarJar extraction has not run, so nothing was reported as missing — "
 					+ "a nested provider would have looked absent");
 		}
 
+		UNMET.addAll(unmet);
+		recordFindings(unmet);
+
 		// Everything above is the log, unchanged. This is the same findings put where a player will see them —
 		// the WARNs are one line each in a ten-thousand-line file, and what they predict arrives much later
 		// wearing another mod's name. Held for the launch's compatibility decision, which shows them in the one
 		// window the player gets; it never changes what loads. See DependencyDialog.
 		holdForDialog(unmet);
+	}
+
+	private static void recordFindings(List<Unmet> unmet) {
+		for (Unmet one : unmet) {
+			String detail = one.absent()
+					? (one.otherSideOnly()
+							? "requires " + one.requiredId() + " " + one.requiredRange() + " — installed for the other side only"
+							: "requires " + one.requiredId() + " " + one.requiredRange() + " — not installed")
+					: "requires " + one.requiredId() + " " + one.requiredRange() + " — installed " + one.installedVersion()
+							+ (one.otherSideOnly() ? " (other side only)" : "");
+			List<String> evidence = new ArrayList<>();
+			evidence.add("requiredId=" + one.requiredId());
+			evidence.add("requiredRange=" + one.requiredRange());
+			evidence.add("installed=" + (one.absent() ? "absent" : one.installedVersion()));
+			if (one.otherSideOnly()) evidence.add("otherSideOnly=true");
+			CompatibilityFindings.record(new CompatibilityFinding(
+					"dependency:" + one.requiredId(),
+					one.requiredBy(),
+					"Mod dependency",
+					"DependencyAudit",
+					CompatibilityFinding.Confidence.CONFIRMED,
+					true,
+					detail,
+					evidence));
+		}
+	}
+
+	private static String envLabel(net.fabricmc.loader.api.metadata.ModEnvironment env) {
+		return env == null ? "*" : env.name().toLowerCase(Locale.ROOT);
 	}
 
 	/**

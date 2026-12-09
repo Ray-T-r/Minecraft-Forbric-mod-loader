@@ -64,10 +64,11 @@ import net.forbric.kernel.util.ForbricLog;
  */
 public final class MetadataFailures {
 	/**
-	 * Why a half does not load: its manifest could not be read, it is a loader Forbric no longer supports, or the jar is a
-	 * NeoForge loader plug-in carrying its mod, which Forbric does not run ({@link LoaderPluginJudge}).
+	 * Why a half does not load: its manifest could not be read, it is a loader Forbric no longer supports, the jar is a
+	 * NeoForge loader plug-in carrying its mod, which Forbric does not run ({@link LoaderPluginJudge}), or a root mod's
+	 * declared platform version range ({@code minecraft}/{@code java}/{@code neoforge}) excludes this instance.
 	 */
-	public enum Kind { UNREADABLE, UNSUPPORTED, LOADER_PLUGIN }
+	public enum Kind { UNREADABLE, UNSUPPORTED, LOADER_PLUGIN, WRONG_GAME }
 
 	/**
 	 * One manifest that could not be read, or one MinecraftForge half that will not be loaded. {@code modIds} is empty
@@ -107,6 +108,15 @@ public final class MetadataFailures {
 		}
 
 		/**
+		 * A root mod whose declared {@code minecraft}, {@code java}, or {@code neoforge} version range excludes this
+		 * instance.
+		 */
+		public static Failure wrongGame(Path jar, Ecosystem ecosystem, String manifest, List<String> modIds,
+				String name, String detail) {
+			return new Failure(jar, ecosystem, manifest, modIds == null ? List.of() : modIds, detail, Kind.WRONG_GAME, name);
+		}
+
+		/**
 		 * The half that failed: the failed family's, {@link LoaderKind#MINECRAFTFORGE} for every MinecraftForge refusal,
 		 * and {@link LoaderKind#NEOFORGE} for a loader plug-in, which is NeoForge's.
 		 */
@@ -114,7 +124,7 @@ public final class MetadataFailures {
 			return switch (kind) {
 				case UNSUPPORTED -> LoaderKind.MINECRAFTFORGE;
 				case LOADER_PLUGIN -> LoaderKind.NEOFORGE;
-				case UNREADABLE -> LoaderKind.of(ecosystem);
+				case UNREADABLE, WRONG_GAME -> LoaderKind.of(ecosystem);
 			};
 		}
 	}
@@ -161,6 +171,10 @@ public final class MetadataFailures {
 					+ "its mod in its JarJar. Forbric runs no loader plug-in and the mod inside is built against it, so none of "
 					+ "it is loaded; Forbric loads Fabric and NeoForge mods itself", failure.jar().getFileName(),
 					failure.message());
+		} else if (previous == null && failure.kind() == Kind.WRONG_GAME) {
+			ForbricLog.warn("[Forbric/Versions] not loading %s (%s): %s — built for a different Minecraft or loader version "
+					+ "than this instance provides", failure.jar().getFileName(),
+					failure.modIds().isEmpty() ? "?" : failure.modIds().get(0), failure.message());
 		} else if (previous == null && failure.kind() == Kind.UNSUPPORTED) {
 			ForbricLog.warn("[Forbric/Unsupported] refusing %s (%s): it is a MinecraftForge mod with no usable Fabric or "
 					+ "NeoForge half, and Forbric no longer supports MinecraftForge — use the mod's NeoForge or Fabric "
@@ -189,6 +203,11 @@ public final class MetadataFailures {
 	/** Whether {@code jar} was refused as a MinecraftForge-only build. */
 	public static boolean unsupported(Path jar) {
 		return of(jar).stream().anyMatch(f -> f.kind() == Kind.UNSUPPORTED);
+	}
+
+	/** Whether {@code jar} was refused because its declared platform version range excludes this instance. */
+	public static boolean wrongGame(Path jar) {
+		return of(jar).stream().anyMatch(f -> f.kind() == Kind.WRONG_GAME);
 	}
 
 	/** Every refusal recorded so far, sorted by jar. */
@@ -237,7 +256,7 @@ public final class MetadataFailures {
 		}
 		Set<Ecosystem> failed = java.util.EnumSet.noneOf(Ecosystem.class);
 		for (Failure failure : of(jar)) {
-			if (failure.ecosystem() != null) failed.add(failure.ecosystem());
+			if (failure.kind() == Kind.UNREADABLE && failure.ecosystem() != null) failed.add(failure.ecosystem());
 		}
 		return failed;
 	}
@@ -290,6 +309,13 @@ public final class MetadataFailures {
 			if (failure.kind() == Kind.LOADER_PLUGIN) {
 				if (!kernelJars.contains(failure.jar()) && !notLoaded.test(failure.jar())) {
 					recordLoaderPlugin(failure, modsDir == null || key(modsDir).equals(failure.jar().getParent()));
+				}
+				continue;
+			}
+			if (failure.kind() == Kind.WRONG_GAME) {
+				if (!kernelJars.contains(failure.jar()) && !notLoaded.test(failure.jar())) {
+					recordWrongGame(failure, modsDir == null || key(modsDir).equals(failure.jar().getParent()),
+							suppliedBy(failure, loadedFrom));
 				}
 				continue;
 			}
@@ -362,6 +388,36 @@ public final class MetadataFailures {
 				List.of("jar=" + file, "manifest=" + failure.manifest(), "family=" + failure.loader().spelling(),
 						suppliedBy == null ? "loads=nothing" : "loads=" + suppliedBy.getFileName(),
 						"unsupported=minecraftforge", installed ? "installed=mods" : "installed=bundled",
+						failure.message())));
+	}
+
+	/** The finding id every root mod refused for an incompatible platform version carries. */
+	public static final String WRONG_GAME_FINDING = "unsupported:platform-version";
+
+	private static void recordWrongGame(Failure failure, boolean installed, Path suppliedBy) {
+		net.forbric.kernel.ui.DialogLang lang = net.forbric.kernel.ui.DialogLang.ofSystem();
+		String file = failure.jar().getFileName().toString();
+		String modId = failure.modIds().isEmpty() ? "jar:" + file : failure.modIds().get(0);
+		String name = failure.name().isBlank() ? modId : failure.name();
+		boolean loss = installed && suppliedBy == null;
+		String detail = suppliedBy != null
+				? lang.get("wronggame.superseded", name, file, String.valueOf(suppliedBy.getFileName()))
+				: !installed ? lang.get("wronggame.bundled", name, file, failure.message())
+				: lang.get("wronggame.detail", name, file, failure.message());
+		if (suppliedBy != null) {
+			ForbricLog.info("[Forbric/Versions] %s (%s) is built for another version, and %s loads from %s — left out "
+					+ "without stopping anything", file, modId, modId, suppliedBy.getFileName());
+		}
+		if (loss && LOST.stream().noneMatch(l -> l.jar().equals(failure.jar()))) {
+			LOST.add(new Lost(failure.jar(), failure.ecosystem(), modId, name, detail, Kind.WRONG_GAME));
+		}
+		CompatibilityFindings.record(new CompatibilityFinding(WRONG_GAME_FINDING, modId,
+				lang.get("wronggame.feature"), "PlatformVersionCheck " + failure.manifest(),
+				loss ? CompatibilityFinding.Confidence.CONFIRMED : CompatibilityFinding.Confidence.SUSPECTED,
+				loss, detail,
+				List.of("jar=" + file, "manifest=" + failure.manifest(), "family=" + failure.loader().spelling(),
+						suppliedBy == null ? "loads=nothing" : "loads=" + suppliedBy.getFileName(),
+						"unsupported=platform-version", installed ? "installed=mods" : "installed=bundled",
 						failure.message())));
 	}
 

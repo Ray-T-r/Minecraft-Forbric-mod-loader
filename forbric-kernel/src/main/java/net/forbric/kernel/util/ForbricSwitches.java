@@ -243,7 +243,9 @@ public final class ForbricSwitches {
 					+ "Forbric loads no MinecraftForge mod, which ran its mod loading inside that reload, so the client "
 					+ "resource manager is left as NeoForge leaves it"),
 			Map.entry("forbric.blockStateIdRefill", "NeoForge's own block bake callback, which every registry freeze runs, maps "
-					+ "the state of every registered block, so the kernel no longer rebuilds the blockstate→id map after it"));
+					+ "the state of every registered block, so the kernel no longer rebuilds the blockstate→id map after it"),
+			Map.entry("forbric.versionIncompatibleMods", "root mod platform version checks run directly during discovery via "
+					+ "EcosystemVersions and NestedFabricRequirements (-Dforbric.rootPlatformRange=load to override); nothing reads this property"));
 
 	private static final ForbricSwitches SYSTEM =
 			new ForbricSwitches(RENAMED, RETIRED, System::getProperty, ForbricLog::warn);

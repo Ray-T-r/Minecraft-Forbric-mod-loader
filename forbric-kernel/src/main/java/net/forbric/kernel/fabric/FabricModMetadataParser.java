@@ -90,6 +90,7 @@ public final class FabricModMetadataParser {
 		Version version = parseVersion(id, rawVersion);
 
 		return new KernelModMetadata(
+				schemaVersion(json),
 				orDefault(string(json, "type"), "fabric"),
 				id,
 				stringList(json, "provides"),
@@ -109,6 +110,19 @@ public final class FabricModMetadataParser {
 				string(json, "accessWidener"),
 				nestedJars(json),
 				languageAdapters(json));
+	}
+
+	private static int schemaVersion(UnmodifiableConfig json) {
+		Object value = json.get(Collections.singletonList("schemaVersion"));
+		if (value instanceof Number n) return n.intValue();
+		if (value instanceof String s) {
+			try {
+				return Integer.parseInt(s.trim());
+			} catch (NumberFormatException ignored) {
+				Caught.expected(ignored);
+			}
+		}
+		return 1;
 	}
 
 	/** {@code "languageAdapters": { "<name>": "the.LanguageAdapter" }} — declared by one mod, named by others. */

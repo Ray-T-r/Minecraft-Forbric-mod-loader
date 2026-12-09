@@ -78,24 +78,26 @@ public final class KernelModCatalog {
 	 *                behaviour, and wrong in the direction that shows too much rather than too little.
 	 */
 	public static void publish(List<DiscoveredMod> mods, Path modsDir) {
-		if (mods == null || mods.isEmpty()) {
+		List<ModCatalog.Entry> entries = new ArrayList<>(mods == null ? 0 : mods.size());
+		if (mods != null && !mods.isEmpty()) {
+			// One jar can declare several mods (fabric-api's nested modules, a mods.toml with two [[mods]]), so the
+			// per-jar metadata is read once and asked for each id, rather than once per id.
+			Map<String, Map<String, Display>> byJar = new LinkedHashMap<>();
+			for (DiscoveredMod mod : mods) {
+				if (mod == null || mod.getId() == null || mod.getId().isBlank()) continue;
+				Map<String, Display> jar = byJar.computeIfAbsent(String.valueOf(mod.getSource()),
+						source -> read(source, mod.getEcosystem()));
+				Display d = jar.getOrDefault(mod.getId(), Display.EMPTY);
+				entries.add(new ModCatalog.Entry(mod.getEcosystem(), mod.getId(),
+						d.name.isEmpty() ? mod.getDisplayName() : d.name, mod.getVersion(), d.description, d.authors,
+						fileName(mod.getSource()), d.icon, bundledBy(mod.getSource(), modsDir)));
+			}
+		}
+		addUnreadable(entries, modsDir);
+		if (entries.isEmpty()) {
 			ModCatalog.publish(List.of());
 			return;
 		}
-		List<ModCatalog.Entry> entries = new ArrayList<>(mods.size());
-		// One jar can declare several mods (fabric-api's nested modules, a mods.toml with two [[mods]]), so the
-		// per-jar metadata is read once and asked for each id, rather than once per id.
-		Map<String, Map<String, Display>> byJar = new LinkedHashMap<>();
-		for (DiscoveredMod mod : mods) {
-			if (mod == null || mod.getId() == null || mod.getId().isBlank()) continue;
-			Map<String, Display> jar = byJar.computeIfAbsent(String.valueOf(mod.getSource()),
-					source -> read(source, mod.getEcosystem()));
-			Display d = jar.getOrDefault(mod.getId(), Display.EMPTY);
-			entries.add(new ModCatalog.Entry(mod.getEcosystem(), mod.getId(),
-					d.name.isEmpty() ? mod.getDisplayName() : d.name, mod.getVersion(), d.description, d.authors,
-					fileName(mod.getSource()), d.icon, bundledBy(mod.getSource(), modsDir)));
-		}
-		addUnreadable(entries, modsDir);
 		ModCatalog.publish(entries);
 		ForbricLog.info("[Forbric/Catalog] %d installed mod(s) for the unified Mods screen: %d Fabric, %d NeoForge,"
 						+ " %d refused — plus %d jar(s) they carry inside themselves, which are running and "
@@ -126,6 +128,11 @@ public final class KernelModCatalog {
 							lost.detail())
 					: lost.kind() == MetadataFailures.Kind.LOADER_PLUGIN
 					? ModCatalog.Entry.refused(LoaderKind.NEOFORGE.displayName(), LoaderKind.NEOFORGE.spelling(),
+							lost.modId(), lost.name(), file, lost.detail())
+					: lost.kind() == MetadataFailures.Kind.WRONG_GAME
+					? ModCatalog.Entry.refused(
+							lost.ecosystem() == null ? "?" : lost.ecosystem().displayName(),
+							lost.ecosystem() == null ? "UNKNOWN" : lost.ecosystem().name(),
 							lost.modId(), lost.name(), file, lost.detail())
 					: new ModCatalog.Entry(lost.ecosystem(), lost.modId(), lost.name(), "", "", List.of(), file, "", "")
 							.withStatus(ModCatalog.Status.FAILED, lost.detail()));
