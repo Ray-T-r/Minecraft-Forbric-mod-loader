@@ -5,9 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -34,7 +36,13 @@ import net.forbric.kernel.ExpectCaught;
  *   <li>for a channel declaration, NeoForge is told first and the courier second, and MinecraftForge's channel list is not
  *       asked to declare anything (Forbric loads no MinecraftForge mod);</li>
  *   <li>a subclass's override handing the payload on to the handle it overrides does not arbitrate it again;</li>
- *   <li>any other payload reaches the courier untouched.</li>
+ *   <li>any other payload reaches the courier untouched;</li>
+ *   <li>a channel list reaches the courier as the peer declared it: the empty id its own reading makes of the NUL
+ *       NeoForge writes after the last channel, and NeoForge's reading does not, is not a channel;</li>
+ *   <li>the peer's retraction of the channels it declared for the phase before, arriving once the connection is in the
+ *       next one and before the peer has declared anything there, is not handed to the next phase's courier: NeoForge's
+ *       server sends its configuration channels' {@code unregister} after its outbound protocol has moved on to play,
+ *       and a play receiver that took it lost the play channels of the same names. NeoForge is told it all the same.</li>
  * </ul>
  */
 @ExecutesInjector(CommonNetworkInteropInjector.class)
@@ -118,9 +126,11 @@ class FabricReceiverArbitrationExecutionTest {
 				package net.minecraft.network;
 				import net.minecraft.network.protocol.PacketFlow;
 				public class Connection {
-					private final PacketListener listener;
+					private PacketListener listener;
 					public Connection(PacketListener listener) { this.listener = listener; }
 					public PacketListener getPacketListener() { return listener; }
+					/** The next phase: the same connection, the next phase's listener (configuration to play). */
+					public void switchTo(PacketListener next) { this.listener = next; }
 					public PacketFlow getReceiving() { return PacketFlow.CLIENTBOUND; }
 				}
 				""");
@@ -138,6 +148,14 @@ class FabricReceiverArbitrationExecutionTest {
 				import net.minecraft.network.PacketListener;
 				public class ConfigListener implements PacketListener {
 					public ConnectionProtocol protocol() { return ConnectionProtocol.CONFIGURATION; }
+				}
+				""");
+		SOURCES.put("fixture.PlayListener", """
+				package fixture;
+				import net.minecraft.network.ConnectionProtocol;
+				import net.minecraft.network.PacketListener;
+				public class PlayListener implements PacketListener {
+					public ConnectionProtocol protocol() { return ConnectionProtocol.PLAY; }
 				}
 				""");
 		SOURCES.put("fixture.OtherPayload", """
@@ -185,16 +203,53 @@ class FabricReceiverArbitrationExecutionTest {
 					public static final Type<MinecraftRegisterPayload> TYPE = new Type<>(new Identifier("minecraft:register"));
 					public static final StreamCodec<RegistryFriendlyByteBuf, MinecraftRegisterPayload> CODEC = new StreamCodec<>() {
 						public void encode(RegistryFriendlyByteBuf out, MinecraftRegisterPayload value) {
-							out.writeInt(value.newChannels().size());
-							for (Identifier channel : value.newChannels()) out.writeUtf(channel.id());
+							Channels.write(out, value.newChannels());
 						}
 						public MinecraftRegisterPayload decode(RegistryFriendlyByteBuf in) {
-							Set<Identifier> channels = new LinkedHashSet<>();
-							for (int i = in.readInt(); i > 0; i--) channels.add(new Identifier(in.readUtf()));
-							return new MinecraftRegisterPayload(channels);
+							return new MinecraftRegisterPayload(Channels.read(in));
 						}
 					};
 					public Type<MinecraftRegisterPayload> type() { return TYPE; }
+				}
+				""");
+		SOURCES.put("net.neoforged.neoforge.network.payload.MinecraftUnregisterPayload", """
+				package net.neoforged.neoforge.network.payload;
+				import java.util.Set;
+				import net.minecraft.network.RegistryFriendlyByteBuf;
+				import net.minecraft.network.codec.StreamCodec;
+				import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+				import net.minecraft.resources.Identifier;
+				public record MinecraftUnregisterPayload(Set<Identifier> forgottenChannels) implements CustomPacketPayload {
+					public static final Type<MinecraftUnregisterPayload> TYPE = new Type<>(new Identifier("minecraft:unregister"));
+					public static final StreamCodec<RegistryFriendlyByteBuf, MinecraftUnregisterPayload> CODEC = new StreamCodec<>() {
+						public void encode(RegistryFriendlyByteBuf out, MinecraftUnregisterPayload value) {
+							Channels.write(out, value.forgottenChannels());
+						}
+						public MinecraftUnregisterPayload decode(RegistryFriendlyByteBuf in) {
+							return new MinecraftUnregisterPayload(Channels.read(in));
+						}
+					};
+					public Type<MinecraftUnregisterPayload> type() { return TYPE; }
+				}
+				""");
+		// The channel-declaration wire format as NeoForge speaks it: every id followed by a NUL; read up to each NUL.
+		SOURCES.put("net.neoforged.neoforge.network.payload.Channels", """
+				package net.neoforged.neoforge.network.payload;
+				import java.util.LinkedHashSet;
+				import java.util.Set;
+				import net.minecraft.network.RegistryFriendlyByteBuf;
+				import net.minecraft.resources.Identifier;
+				final class Channels {
+					static void write(RegistryFriendlyByteBuf out, Set<Identifier> channels) {
+						StringBuilder bytes = new StringBuilder();
+						for (Identifier channel : channels) bytes.append(channel.id()).append('\\0');
+						out.writeUtf(bytes.toString());
+					}
+					static Set<Identifier> read(RegistryFriendlyByteBuf in) {
+						Set<Identifier> channels = new LinkedHashSet<>();
+						for (String piece : in.readUtf().split("\\0")) if (!piece.isEmpty()) channels.add(new Identifier(piece));
+						return channels;
+					}
 				}
 				""");
 		SOURCES.put(NEO_REGISTRY, """
@@ -206,16 +261,21 @@ class FabricReceiverArbitrationExecutionTest {
 				import net.minecraft.resources.Identifier;
 				import net.neoforged.neoforge.network.payload.CommonVersionPayload;
 				import net.neoforged.neoforge.network.payload.MinecraftRegisterPayload;
+				import net.neoforged.neoforge.network.payload.MinecraftUnregisterPayload;
 				public class NetworkRegistry {
 					public static final Map<Identifier, Object> BUILTIN_PAYLOADS = Map.of(
 							CommonVersionPayload.TYPE.id(), CommonVersionPayload.CODEC,
-							MinecraftRegisterPayload.TYPE.id(), MinecraftRegisterPayload.CODEC);
+							MinecraftRegisterPayload.TYPE.id(), MinecraftRegisterPayload.CODEC,
+							MinecraftUnregisterPayload.TYPE.id(), MinecraftUnregisterPayload.CODEC);
 					/** NeoForge's handler: on the client it answers with its own payload. */
 					public static void checkCommonVersion(Object listener, CommonVersionPayload payload) {
 						Trace.LINES.add("neoforge version " + payload.versions() + ", answered");
 					}
 					public static void onMinecraftRegister(Connection connection, Set<Identifier> channels) {
 						Trace.LINES.add("neoforge register " + channels);
+					}
+					public static void onMinecraftUnregister(Connection connection, Set<Identifier> channels) {
+						Trace.LINES.add("neoforge unregister " + channels);
 					}
 				}
 				""");
@@ -250,6 +310,9 @@ class FabricReceiverArbitrationExecutionTest {
 					static PayloadTypeRegistry<net.minecraft.network.RegistryFriendlyByteBuf> serverboundConfiguration() {
 						return org.relay.wire.ChannelBook.OUTBOUND_SETUP;
 					}
+					static PayloadTypeRegistry<net.minecraft.network.RegistryFriendlyByteBuf> clientboundPlay() {
+						return org.relay.wire.ChannelBook.INBOUND_PLAY;
+					}
 				}
 				""");
 		SOURCES.put("org.relay.wire.ChannelBook", """
@@ -266,6 +329,7 @@ class FabricReceiverArbitrationExecutionTest {
 				public class ChannelBook implements PayloadTypeRegistry<RegistryFriendlyByteBuf> {
 					public static final ChannelBook INBOUND_SETUP = new ChannelBook(ConnectionProtocol.CONFIGURATION, PacketFlow.CLIENTBOUND);
 					public static final ChannelBook OUTBOUND_SETUP = new ChannelBook(ConnectionProtocol.CONFIGURATION, PacketFlow.SERVERBOUND);
+					public static final ChannelBook INBOUND_PLAY = new ChannelBook(ConnectionProtocol.PLAY, PacketFlow.CLIENTBOUND);
 					private final ConnectionProtocol stage;
 					private final PacketFlow heading;
 					private final Map<Identifier, CustomPacketPayload.TypeAndCodec<RegistryFriendlyByteBuf, ? extends CustomPacketPayload>> pages = new HashMap<>();
@@ -314,18 +378,25 @@ class FabricReceiverArbitrationExecutionTest {
 				import net.minecraft.resources.Identifier;
 				public record Roster(boolean join, List<Identifier> names) implements CustomPacketPayload {
 					public static final Type<Roster> JOIN = new Type<>(new Identifier("minecraft:register"));
-					public static final StreamCodec<RegistryFriendlyByteBuf, Roster> JOIN_CODEC = new StreamCodec<>() {
-						public void encode(RegistryFriendlyByteBuf out, Roster value) {
-							out.writeInt(value.names().size());
-							for (Identifier name : value.names()) out.writeUtf(name.id());
-						}
-						public Roster decode(RegistryFriendlyByteBuf in) {
-							List<Identifier> names = new ArrayList<>();
-							for (int i = in.readInt(); i > 0; i--) names.add(new Identifier(in.readUtf()));
-							return new Roster(true, names);
-						}
-					};
-					public Type<Roster> type() { return JOIN; }
+					public static final Type<Roster> LEAVE = new Type<>(new Identifier("minecraft:unregister"));
+					public static final StreamCodec<RegistryFriendlyByteBuf, Roster> JOIN_CODEC = codec(true);
+					public static final StreamCodec<RegistryFriendlyByteBuf, Roster> LEAVE_CODEC = codec(false);
+					/** The same wire format, read its own way: ids between NULs, each piece parsed, an empty one too. */
+					private static StreamCodec<RegistryFriendlyByteBuf, Roster> codec(boolean join) {
+						return new StreamCodec<>() {
+							public void encode(RegistryFriendlyByteBuf out, Roster value) {
+								List<String> pieces = new ArrayList<>();
+								for (Identifier name : value.names()) pieces.add(name.id());
+								out.writeUtf(String.join("\\0", pieces));
+							}
+							public Roster decode(RegistryFriendlyByteBuf in) {
+								List<Identifier> names = new ArrayList<>();
+								for (String piece : in.readUtf().split("\\0", -1)) names.add(new Identifier(piece.contains(":") ? piece : "minecraft:" + piece));
+								return new Roster(join, List.copyOf(names));
+							}
+						};
+					}
+					public Type<Roster> type() { return join ? JOIN : LEAVE; }
 				}
 				""");
 		SOURCES.put(COURIER, """
@@ -343,11 +414,15 @@ class FabricReceiverArbitrationExecutionTest {
 					protected final Connection link;
 					public int agreed = -1;
 					public final List<Packet> sent = new ArrayList<>();
+					/** What the peer listens on, as far as this receiver knows: its declarations add, its retractions take away. */
+					public final java.util.Set<net.minecraft.resources.Identifier> sendable = new java.util.LinkedHashSet<>();
 					protected Courier(Connection link) { this.link = link; }
 					/** Its own handling, in its own classes: a channel declaration, and the version it agrees and answers. */
 					public boolean handle(CustomPacketPayload payload) {
 						if (payload instanceof Roster roster) {
 							Trace.LINES.add("courier " + (roster.join() ? "joins " : "leaves ") + roster.names());
+							if (roster.join()) sendable.addAll(roster.names());
+							else sendable.removeAll(roster.names());
 							return true;
 						}
 						if (payload.type().id().toString().equals("c:version")) {
@@ -378,6 +453,20 @@ class FabricReceiverArbitrationExecutionTest {
 					}
 				}
 				""");
+		// A play-phase receiver: it inherits handle, and starts out knowing the play channels the peer declared for play
+		// while the connection was still configuring (fabric-api's play addon takes them from the c:register negotiation).
+		SOURCES.put("org.relay.wire.PlayCourier", """
+				package org.relay.wire;
+				import java.util.Collection;
+				import net.minecraft.network.Connection;
+				import net.minecraft.resources.Identifier;
+				public class PlayCourier extends Courier {
+					public PlayCourier(Connection link, Collection<Identifier> negotiated) {
+						super(link);
+						sendable.addAll(negotiated);
+					}
+				}
+				""");
 		SOURCES.put("fixture.Setup", """
 				package fixture;
 				import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
@@ -388,6 +477,9 @@ class FabricReceiverArbitrationExecutionTest {
 					public static void register() {
 						PayloadTypeRegistry.clientboundConfiguration().register(VersionNote.TYPE, VersionNote.CODEC);
 						PayloadTypeRegistry.clientboundConfiguration().register(Roster.JOIN, Roster.JOIN_CODEC);
+						PayloadTypeRegistry.clientboundConfiguration().register(Roster.LEAVE, Roster.LEAVE_CODEC);
+						PayloadTypeRegistry.clientboundPlay().register(Roster.JOIN, Roster.JOIN_CODEC);
+						PayloadTypeRegistry.clientboundPlay().register(Roster.LEAVE, Roster.LEAVE_CODEC);
 					}
 				}
 				""");
@@ -460,6 +552,83 @@ class FabricReceiverArbitrationExecutionTest {
 		assertEquals(false, InjectorExecution.invoke(courier, "handle", other));
 		assertEquals(List.of("relay"), trace(repaired));
 		assertEquals(List.of(), courier.getClass().getField("sent").get(courier));
+	}
+
+	private static Object id(ClassLoader loader, String id) throws Throwable {
+		return InjectorExecution.construct(loader.loadClass("net.minecraft.resources.Identifier"), id);
+	}
+
+	private static Set<Object> ids(ClassLoader loader, String... ids) throws Throwable {
+		Set<Object> out = new LinkedHashSet<>();
+		for (String id : ids) out.add(id(loader, id));
+		return out;
+	}
+
+	/** NeoForge's declaration ({@code minecraft:register}) or retraction ({@code minecraft:unregister}) of {@code ids}. */
+	private static Object neoDeclaration(ClassLoader loader, boolean register, String... ids) throws Throwable {
+		return InjectorExecution.construct(loader.loadClass("net.neoforged.neoforge.network.payload.Minecraft"
+				+ (register ? "Register" : "Unregister") + "Payload"), ids(loader, ids));
+	}
+
+	/**
+	 * A connection that has configured — the peer declared {@code mod:setup} and {@code c:version} for configuration and a
+	 * configuration courier took that in — and is now in play, with the play courier that knows {@code c:version} from the
+	 * common negotiation.
+	 */
+	private static Object configuredThenPlaying(ClassLoader loader) throws Throwable {
+		Object connection = InjectorExecution.construct(loader.loadClass("net.minecraft.network.Connection"),
+				InjectorExecution.construct(loader.loadClass("fixture.ConfigListener")));
+		Object configuring = InjectorExecution.construct(loader.loadClass(RELAY), connection);
+		assertEquals(true, InjectorExecution.invoke(configuring, "handle", neoDeclaration(loader, true, "mod:setup", "c:version")));
+		InjectorExecution.invoke(connection, "switchTo", InjectorExecution.construct(loader.loadClass("fixture.PlayListener")));
+		return InjectorExecution.construct(loader.loadClass("org.relay.wire.PlayCourier"), connection, List.of(id(loader, "c:version")));
+	}
+
+	@SuppressWarnings("unchecked")
+	private static Set<Object> sendable(Object courier) throws ReflectiveOperationException {
+		return (Set<Object>) courier.getClass().getField("sendable").get(courier);
+	}
+
+	/**
+	 * The measured order on a client joining a NeoForge server: the server declares its configuration channels, the
+	 * connection moves on to play, the play receiver knows {@code c:version} from the negotiation, and then — before the
+	 * server has declared anything for play — its retraction of the configuration channels arrives as a play packet.
+	 * Handed to the play courier it took {@code c:version} with it: the client's Fabric side then held the server unable
+	 * to receive on a channel it had negotiated.
+	 */
+	// The stub custom-payload packets have no GAMEPLAY_STREAM_CODEC for the packet census to read.
+	@ExpectCaught("GAMEPLAY_STREAM_CODEC")
+	@Test void thePeersRetractionOfItsConfigurationChannelsDoesNotReachThePlayCourier() throws Throwable {
+		Object playing = configuredThenPlaying(repaired);
+		assertEquals(true, InjectorExecution.invoke(playing, "handle", neoDeclaration(repaired, false, "mod:setup", "c:version")),
+				"the retraction is handled, by nobody but NeoForge");
+		assertEquals(ids(repaired, "c:version"), sendable(playing), "the play courier still knows the peer receives on c:version");
+		assertEquals(List.of("neoforge register [mod:setup, c:version]", "relay", "courier joins [mod:setup, c:version]",
+				"neoforge unregister [mod:setup, c:version]"), trace(repaired),
+				"NeoForge is told the retraction; the play courier is not handed it");
+	}
+
+	/** Of a retraction in play, only what the peer declared for the phase before is held back; the rest reaches the courier. */
+	// The stub custom-payload packets have no GAMEPLAY_STREAM_CODEC for the packet census to read.
+	@ExpectCaught("GAMEPLAY_STREAM_CODEC")
+	@Test void aRetractionOfChannelsNeverDeclaredForConfigurationStillReachesThePlayCourier() throws Throwable {
+		Object playing = configuredThenPlaying(repaired);
+		sendable(playing).add(id(repaired, "mod:live"));
+		assertEquals(true, InjectorExecution.invoke(playing, "handle", neoDeclaration(repaired, false, "mod:setup", "mod:live")));
+		assertEquals(ids(repaired, "c:version"), sendable(playing));
+		assertEquals("courier leaves [mod:live]", trace(repaired).get(trace(repaired).size() - 1));
+	}
+
+	/** Once the peer has declared channels for play, a retraction there is the peer's word about play, and reaches the courier whole. */
+	// The stub custom-payload packets have no GAMEPLAY_STREAM_CODEC for the packet census to read.
+	@ExpectCaught("GAMEPLAY_STREAM_CODEC")
+	@Test void aRetractionAfterThePeersFirstPlayDeclarationReachesThePlayCourier() throws Throwable {
+		Object playing = configuredThenPlaying(repaired);
+		assertEquals(true, InjectorExecution.invoke(playing, "handle", neoDeclaration(repaired, true, "mod:play")));
+		assertEquals(true, InjectorExecution.invoke(playing, "handle", neoDeclaration(repaired, false, "mod:setup", "c:version")));
+		assertEquals(ids(repaired, "mod:play"), sendable(playing), "the courier took the retraction");
+		String last = trace(repaired).get(trace(repaired).size() - 1);
+		assertTrue(last.startsWith("courier leaves [mod:setup, c:version"), last);
 	}
 
 	@Test void premiseAsMergedTheCourierCastsNeoForgesPayload() throws Throwable {

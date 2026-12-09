@@ -23,6 +23,10 @@ import org.objectweb.asm.tree.analysis.BasicVerifier;
  * A connection's channel declarations are each sent once per phase: a {@code minecraft:register} naming only channels the
  * side already declared on that connection in the current phase is left out, whichever ecosystem sends it; the first
  * declaration, one carrying any new channel, an unregister and a new phase all go out as before.
+ *
+ * <p>And on the receiving side, what a Fabric receiver is handed of the peer's declarations: a retraction arriving in a
+ * new phase, before the peer has declared anything there, of channels it declared for the phase before, is the close of
+ * that phase and not the peer's word about this one; an id with an empty path is no channel.
  */
 class ChannelDeclarationsOnceTest {
 	private static Set<String> set(String... ids) {
@@ -43,6 +47,55 @@ class ChannelDeclarationsOnceTest {
 		assertFalse(PayloadInterop.repeatsWhatWasDeclared(connection, "PLAY", true, set("c:version")), "a new phase starts afresh");
 		assertFalse(PayloadInterop.repeatsWhatWasDeclared(new Object(), "PLAY", true, set("c:version")), "another connection has its own record");
 		assertFalse(PayloadInterop.repeatsWhatWasDeclared(connection, "PLAY", true, set()), "an empty declaration is not judged");
+	}
+
+	@Test void aRetractionClosesThePhaseBeforeUntilThePeerDeclaresInThisOne() {
+		Object connection = new Object();
+		assertEquals(Set.of(), PayloadInterop.closingAnEarlierPhase(connection, "CONFIGURATION", true, set("mod:setup", "c:version", "mod:gone")));
+		assertEquals(Set.of(), PayloadInterop.closingAnEarlierPhase(connection, "CONFIGURATION", false, set("mod:gone")),
+				"a retraction in the phase it was declared in closes nothing");
+		assertEquals(set("mod:setup", "c:version"),
+				PayloadInterop.closingAnEarlierPhase(connection, "PLAY", false, set("mod:setup", "c:version", "mod:gone", "mod:live")),
+				"in the next phase, before any declaration there: what the peer still had declared for the phase before, only that");
+		assertEquals(Set.of(), PayloadInterop.closingAnEarlierPhase(connection, "PLAY", false, set("mod:setup")), "a phase is closed once");
+
+		Object declaredInPlay = new Object();
+		PayloadInterop.closingAnEarlierPhase(declaredInPlay, "CONFIGURATION", true, set("mod:setup"));
+		assertEquals(Set.of(), PayloadInterop.closingAnEarlierPhase(declaredInPlay, "PLAY", true, set("mod:play")));
+		assertEquals(Set.of(), PayloadInterop.closingAnEarlierPhase(declaredInPlay, "PLAY", false, set("mod:setup")),
+				"once the peer has declared in this phase, its retractions are about this phase");
+
+		assertEquals(Set.of(), PayloadInterop.closingAnEarlierPhase(new Object(), "PLAY", false, set("mod:setup")),
+				"a connection heard in no phase before closes nothing");
+		Object again = new Object();
+		PayloadInterop.closingAnEarlierPhase(again, "PLAY", true, set("mod:play"));
+		PayloadInterop.closingAnEarlierPhase(again, "CONFIGURATION", false, set());
+		assertEquals(set("mod:play"), PayloadInterop.closingAnEarlierPhase(again, "CONFIGURATION", false, set("mod:play")),
+				"whichever phase comes next: a reconfiguration closes play the same way");
+	}
+
+	@Test void anIdWithAnEmptyPathIsNoChannel() {
+		assertTrue(PayloadInterop.emptyPath("minecraft:"));
+		assertTrue(PayloadInterop.emptyPath("mod:"));
+		assertFalse(PayloadInterop.emptyPath("c:version"));
+		assertFalse(PayloadInterop.emptyPath("minecraft:register"));
+		assertFalse(PayloadInterop.emptyPath("plain"));
+	}
+
+	/** A declaration of any class, read and built again through its record components alone. */
+	private record Roll(String kind, List<String> names, int serial) {
+	}
+
+	private record Pair(List<String> first, Set<String> second) {
+	}
+
+	@Test void aDeclarationIsBuiltAgainWithTheChannelsKeptAndNothingElseChanged() {
+		Roll roll = new Roll("leave", List.of("mod:a", "minecraft:", "mod:b"), 7);
+		assertEquals(roll.names(), PayloadInterop.channelsOf(roll));
+		assertEquals(new Roll("leave", List.of("mod:a", "mod:b"), 7), PayloadInterop.withChannels(roll, List.<Object>of("mod:a", "mod:b")));
+		assertNull(PayloadInterop.channelsOf("not a record"), "no record, no channels to read");
+		assertNull(PayloadInterop.withChannels(new Pair(List.of("x"), Set.of("y")), List.<Object>of()),
+				"two collections: which one is the channels is not known");
 	}
 
 	/** The send's head asks before anything else, and goes on as shipped when the answer is no. */
