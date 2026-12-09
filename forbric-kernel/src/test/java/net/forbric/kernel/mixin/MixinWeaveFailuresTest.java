@@ -79,6 +79,25 @@ class MixinWeaveFailuresTest {
 		assertSame(inner, thrown);
 	}
 
+	/**
+	 * An Error thrown after Mixin already popped its guard (apply phase) lets weaving continue; if a later select/prepare
+	 * Error actually leaves the guard held, the subsequent re-entrance must name that later error, not the earlier one.
+	 */
+	@Test void whenAnEarlierErrorDidNotLockTheWeaverTheLatestNonReEntranceErrorIsTheCause() {
+		MixinWeaveFailures failures = new MixinWeaveFailures();
+		AssertionError earlier = new AssertionError("apply-phase error");
+		assertSame(earlier, assertThrows(AssertionError.class,
+				() -> failures.weave("org.sample.First", BYTES, (name, bytes) -> { throw earlier; })));
+		assertArrayEquals(BYTES, failures.weave("org.sample.StillAlive", BYTES, (name, bytes) -> bytes));
+		StackOverflowError locking = new StackOverflowError();
+		assertSame(locking, assertThrows(StackOverflowError.class,
+				() -> failures.weave("org.sample.Third", BYTES, (name, bytes) -> { throw locking; })));
+		Error later = assertThrows(ReEntrantTransformerError.class, () -> failures.weave("org.sample.Fourth", BYTES,
+				(name, bytes) -> { throw new ReEntrantTransformerError("Re-entrance error."); }));
+		assertTrue(causes(later).contains(locking), "the re-entrance names the latest prior error: " + causes(later));
+		assertTrue(later.getMessage().contains("org.sample.Third"), later.getMessage());
+	}
+
 	@Test void aWeaveThatSucceedsIsHandedBackAsItIs() {
 		MixinWeaveFailures failures = new MixinWeaveFailures();
 		byte[] woven = {9};

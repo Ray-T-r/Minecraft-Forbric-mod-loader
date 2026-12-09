@@ -30,9 +30,10 @@ public final class KernelCompositeCallbacks {
  /**
   * A host whose own fallback asks {@link #owns} about {@code key} at each call (HopperFabricStorageInjector writes them
   * where it stands an older fallback down for a source callback). When {@link #permits} refuses that callback in that host
-  * and {@link #owns} says no there too -- a body or field the proof was made over has changed, such as a helper of the
-  * lookup another mod's mixin rewrote -- the fallback does the branch instead. That is a hand-over, said at INFO with
-  * what changed, not a loss; a refusal nothing takes over is still a warning.
+  * because the contract changed and {@link #owns} says no there too -- a body or field the proof was made over has changed,
+  * such as a helper of the lookup another mod's mixin rewrote -- the branch is left to the fallback's own decision. That is
+  * a hand-over, said at INFO with what changed, not a loss; a refusal for another reason (wrong record, uncertified caller)
+  * or with no fallback noted is still a warning.
   */
  public static void noteFallback(String key,String hostBinary){if(key!=null&&hostBinary!=null)FALLBACKS.computeIfAbsent(key,ignored->ConcurrentHashMap.newKeySet()).add(hostBinary.replace('/','.'));}
  public static void certify(String key,DefinedMethodContracts.MethodContract outer,DefinedMethodContracts.MethodContract host,List<DefinedMethodContracts.MethodContract>guest){if(PLANS.containsKey(key))CALLERS.computeIfAbsent(key,ignored->ConcurrentHashMap.newKeySet()).add(new Caller(outer,host,List.copyOf(guest)));}
@@ -44,10 +45,10 @@ public final class KernelCompositeCallbacks {
   String changed=valid?changed(plan,record.getClass().getClassLoader()):null;
   if(changed!=null){valid=false;refused=changed+" is not as the proof saw it";}
   if(!valid&&record!=null&&REPORTED.get(record.getClass()).add(key)){
-   // Where this caller's host has a fallback asking the same question (owns) and the answer there is no as well, the
-   // fallback does this branch: a hand-over, not a lost operation.
+   // Where the refusal is a changed contract and this caller's host has a fallback asking the same question (owns)
+   // whose answer is no as well, the branch is handed to that fallback's decision: INFO, not a lost operation.
    Class<?> host=WALKER.walk(frames->frames.skip(1).findFirst()).map(StackWalker.StackFrame::getDeclaringClass).orElse(null);
-   if(host!=null&&FALLBACKS.getOrDefault(key,Set.of()).contains(host.getName())&&!owns(key,host))ForbricLog.info("[Forbric/Mixin] composite lookup final contract refused the source callback (%s); it stands aside (%s) and the kernel fallback in its host %s, which asks the same question at each call, does this branch instead",refused,record.getClass().getName(),host.getName());
+   if(changed!=null&&host!=null&&FALLBACKS.getOrDefault(key,Set.of()).contains(host.getName())&&!owns(key,host))ForbricLog.info("[Forbric/Mixin] composite lookup final contract refused the source callback (%s); it stands aside (%s), leaving this branch to the kernel fallback in its host %s, which asks the same question at each call",refused,record.getClass().getName(),host.getName());
    else ForbricLog.warn("[Forbric/Mixin] composite lookup final contract is unavailable or changed (%s); the source fallback callback was not executed and the native operation is retained (%s)",refused,record.getClass().getName());
   }
   return valid;
