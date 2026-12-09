@@ -158,11 +158,19 @@ public final class MixinFit {
 	 * @param soft          how many of {@code unresolved} are soft: an injector bound only where nothing runs, a drifted
 	 *                      anonymous target — reasons for PARTIAL, never for UNFIT
 	 * @param rejected      the injectors among the misses that Mixin will reject outright ({@link Rejection})
+	 * @param unjudged      injectors bound only through selectors Mixin resolves when it applies the mixin (a dynamic
+	 *                      selector, a nested selection; {@link MixinTargetSelectors#unmodelled}); counted in none of the
+	 *                      above, and enough to keep the mixin from UNFIT, since they may bind
 	 */
 	public record Result(Verdict verdict, List<String> unresolved, int resolved, int total,
-			List<String> foreign, List<String> nativeAbsent, int soft, List<Rejection> rejected) {
+			List<String> foreign, List<String> nativeAbsent, int soft, List<Rejection> rejected, List<String> unjudged) {
 		public Result(Verdict verdict, List<String> unresolved, int resolved, int total, List<String> foreign) {
 			this(verdict, unresolved, resolved, total, foreign, List.of(), 0, List.of());
+		}
+
+		public Result(Verdict verdict, List<String> unresolved, int resolved, int total,
+				List<String> foreign, List<String> nativeAbsent, int soft, List<Rejection> rejected) {
+			this(verdict, unresolved, resolved, total, foreign, nativeAbsent, soft, rejected, List.of());
 		}
 
 		/** The anchors that did not resolve at all: {@code unresolved} without the soft ones. */
@@ -321,6 +329,7 @@ public final class MixinFit {
 		List<String> unresolved = new ArrayList<>();
 		List<String> orphaned = new ArrayList<>();
 		List<String> nativeAbsent = new ArrayList<>();
+		List<String> unjudged = new ArrayList<>();
 		int resolved = 0;
 		int total = 0;
 		int softMisses = 0;
@@ -371,6 +380,11 @@ public final class MixinFit {
 					nativeAbsent.add(anchor.describe(targetName));
 					continue;
 				}
+				// Bound by what Mixin resolves when it applies the mixin: neither a hit nor a miss here.
+				if (anchor.unjudged) {
+					unjudged.add(anchor.describe(targetName));
+					continue;
+				}
 				total++;
 				if (anchor.rejectedBy != null) rejectedIn.putIfAbsent(anchor.rejectedBy, anchor.describe(targetName));
 				if (anchor.injector != null && (anchor.resolved || anchor.bound)) boundIn.add(anchor.injector);
@@ -389,13 +403,15 @@ public final class MixinFit {
 		// An orphaned @Shadow field is the silent case: it resolves (the field is still declared) and then reads
 		// null at runtime. It outranks the count-based verdicts precisely because nothing else detects it.
 		List<String> absent = List.copyOf(nativeAbsent);
-		if (!orphaned.isEmpty()) return new Result(Verdict.HAZARD, orphaned, resolved, total, List.of(), absent, 0, List.of());
-		if (total == 0 || unresolved.isEmpty()) return new Result(Verdict.FIT, List.of(), resolved, total, List.of(), absent, 0, List.of());
+		List<String> open = List.copyOf(unjudged);
+		if (!orphaned.isEmpty()) return new Result(Verdict.HAZARD, orphaned, resolved, total, List.of(), absent, 0, List.of(), open);
+		if (total == 0 || unresolved.isEmpty()) return new Result(Verdict.FIT, List.of(), resolved, total, List.of(), absent, 0, List.of(), open);
 		// UNFIT is "no HARD anchor resolves"; a soft miss alone is PARTIAL, whatever else is there. An injector bound where
-		// nothing runs still bound — it is what resolved before liveness was asked — so it keeps a mixin from UNFIT.
-		boolean anyHardResolved = resolved > 0 || bound > 0 || unresolved.size() == softMisses;
+		// nothing runs still bound — it is what resolved before liveness was asked — so it keeps a mixin from UNFIT; so does
+		// one not judged, which may bind, and beside which native Mixin applies the mixin around the misses.
+		boolean anyHardResolved = resolved > 0 || bound > 0 || !open.isEmpty() || unresolved.size() == softMisses;
 		return new Result(anyHardResolved ? Verdict.PARTIAL : Verdict.UNFIT, unresolved, resolved, total,
-				List.copyOf(foreign), absent, softMisses, rejections(rejectedIn, boundIn));
+				List.copyOf(foreign), absent, softMisses, rejections(rejectedIn, boundIn), open);
 	}
 
 	/** The rejections, in the mixin's own order: each handler once, with whether some target binds it where it fits. */
@@ -428,6 +444,11 @@ public final class MixinFit {
 		 * without a word, so it is reported apart and counted as neither resolved nor missing ({@link NativeAbsentTargets}).
 		 */
 		boolean nativeAbsent;
+		/**
+		 * An injector bound only through selectors Mixin resolves when it applies the mixin ({@link MixinTargetSelectors#unmodelled}):
+		 * counted as neither resolved nor missing, reported apart, and enough to keep its mixin from UNFIT, since it may bind.
+		 */
+		boolean unjudged;
 		/** The {@code @Group} the injector naming this anchor belongs to, or {@code null}; see {@link #settleGroups}. */
 		String group;
 		/** The injector whose target selectors this anchor is, for an {@code @Inject target} anchor; null otherwise. */
@@ -467,6 +488,13 @@ public final class MixinFit {
 		static Anchor absentNatively(String detail) {
 			Anchor anchor = new Anchor("@Inject target", detail, false);
 			anchor.nativeAbsent = true;
+			return anchor;
+		}
+
+		/** An injector whose every selector Mixin binds only when it applies the mixin. */
+		static Anchor unjudged(String selectors) {
+			Anchor anchor = new Anchor("@Inject target", selectors, false);
+			anchor.unjudged = true;
 			return anchor;
 		}
 
@@ -676,7 +704,16 @@ public final class MixinFit {
 		List<String> refused = new ArrayList<>();
 		// The method each refused selector binds, where Mixin would meet the handler.
 		List<MethodNode> refusedIn = new ArrayList<>();
+		// Selectors Mixin binds through what it resolves only when it applies the mixin: a dynamic selector, which the
+		// library that registered its id resolves (MixinSquared's @MixinSquared:Handler, to a handler another mixin merged
+		// into the target, which no class read here declares), or a nested selection. Neither a hit nor a miss: read as
+		// "binds no method", AsyncParticles' handler-of-handler mixins were left out as UNFIT.
+		List<String> unjudged = new ArrayList<>();
 		for (String selector : selectors) {
+			if (MixinTargetSelectors.unmodelled(selector)) {
+				unjudged.add(selector);
+				continue;
+			}
 			// A name-only @Inject that MixinOverloadPin moves off the first overload is judged where it will land:
 			// its anchors are in the overload it was written for, not in the other ecosystem's declared first. The pin
 			// lands only on an overload the handler takes strictly, so a pinned selector is never a refused one.
@@ -693,6 +730,17 @@ public final class MixinFit {
 			if (!targetMethods.isEmpty() && refusal == null) hits.addAll(targetMethods); else misses.add(selector);
 		}
 		if (selectors.isEmpty()) return;
+		// Which methods such an injector binds is decided when Mixin applies it, and so is whether its points are in them:
+		// none is judged. With no other selector binding, it is listed apart as not judged -- it may bind, so it keeps its
+		// mixin from UNFIT, and its mixin is left to Mixin as natively. A refused binding is not overruled: Mixin rejects the
+		// handler for the method it binds whatever the rest of the injector binds.
+		if (!unjudged.isEmpty() && refused.isEmpty()) {
+			Anchor anchor = hits.isEmpty() ? Anchor.unjudged(String.join("|", unjudged))
+					: new Anchor("@Inject target", String.join("|", selectors), true);
+			anchor.injector = m;
+			out.add(anchor);
+			return;
+		}
 		// The move MixinTwinRebind will make for an injector written for vanilla's signature of a method nothing in the
 		// game calls, onto the overload the carrier added in its place, judged here too so the verdict and the
 		// move cannot disagree: bound to vanilla's method it would read as never running, and an @Inject whose name binds
@@ -803,7 +851,10 @@ public final class MixinFit {
 			if (!RESOLVABLE_AT.contains(atValue)) continue;
 			boolean anywhere = false;
 			for (MethodNode hit : hits) {
-				if (containsMember(hit, atTarget)) { anywhere = true; break; }
+				// A pattern or a quantified name is matched as Mixin's point matches it; read literally, its slashes and
+				// braces were a method name no call has (Essential's owner=/^kotlin\/UByteArray$/ name=/^get-impl$/).
+				Boolean selects = MixinTargetSelectors.selects(hit, atValue, atTarget);
+				if (selects != null ? selects : containsMember(hit, atTarget)) { anywhere = true; break; }
 			}
 			// The move MixinAtWidenedCall or a reviewed MixinWrapOperationShim wrap will make, decided by the
 			// adapter's own predicate so the verdict and the rewrite cannot disagree. It used to be "a widened call
@@ -1382,7 +1433,9 @@ public final class MixinFit {
 	 * whitespace change neither; a quantifier or a pattern ({@code /^with/ desc=/CommandSourceStack;$/},
 	 * fabric-permission-api-v1's catch of every withX() builder) every method it matches. Only methods the target
 	 * declares: Mixin injects into nothing it inherits. A selector naming another owner binds nothing in this target, nor
-	 * does one Mixin refuses here (a quantifier whose minimum is not met) or that no class binds (a dynamic selector).
+	 * does one Mixin refuses here (a quantifier whose minimum is not met). A dynamic selector or a nested selection binds
+	 * what Mixin decides when it applies the mixin, which no class read here shows: empty too, which for those is "not
+	 * known", not "nothing" — ask {@link MixinTargetSelectors#unmodelled} first, as the verdict does.
 	 *
 	 * <p>A quantifier or a pattern that matches nothing is not judged: it resolves to the first method, and to "resolved"
 	 * if there is none to compare against — see the conservatism note on the class.
