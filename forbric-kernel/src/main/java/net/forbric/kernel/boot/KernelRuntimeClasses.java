@@ -181,7 +181,10 @@ public final class KernelRuntimeClasses {
 		CLASSES.put("net.forbric.kernel.runtime.KernelWidenedFields", new Entry(Origin.COMPILED, List.of()));
 		// The NeoForge setup phases: NeoForge dispatches on a per-mod IEventBus. See KernelNeoSetup.
 		CLASSES.put("net.forbric.kernel.runtime.KernelNeoSetup", new Entry(Origin.COMPILED, List.of(
-				new Call("firePhase", int.class, Map.class, net.forbric.api.ForeignType.class, String.class))));
+				new Call("firePhase", int.class, Map.class, net.forbric.api.ForeignType.class, String.class),
+				new Call("newConstructQueue", Object.class),
+				new Call("postConstructEvent", void.class, Object.class, Object.class),
+				new Call("drainConstructQueue", void.class, Object.class))));
 		// The client's end of a mod-loading stop after the registry phase: ClientModLoader.finish's handler. See
 		// KernelNeoClientStop and KernelLifecycle.onNeoClientSetup.
 		CLASSES.put("net.forbric.kernel.runtime.KernelNeoClientStop", new Entry(Origin.COMPILED, List.of(

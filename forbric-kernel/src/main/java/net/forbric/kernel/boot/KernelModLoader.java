@@ -116,8 +116,69 @@ public final class KernelModLoader {
 		return only;
 	}
 
-	/** Scans + constructs every {@code @Mod} in {@code modJars}. Best-effort per mod. */
-	public static List<ConstructedMod> constructMods(ClassLoader cl, List<Path> modJars, Side side) {
+	/**
+	 * The scanned, sorted, and pre-published state of a boot's NeoForge mods, ready either for per-mod construction
+	 * tasks ({@link #constructSingleMod} + {@link #settleConstructedMods}) or for the legacy three-pass
+	 * {@link #constructMods}.
+	 */
+	record Prepared(
+			List<ModAnnotationScanner.ModClassInfo> claimed,
+			Map<String, Path> jarOfMod,
+			List<String> modOrder,
+			Map<String, NeoIdentity> neo,
+			Map<String, NeoIdentity> classless,
+			Map<String, Path> classlessJars,
+			Map<String, NeoIdentity> aliases,
+			Map<String, NeoIdentity> publishedNeo) {
+
+		/** One task per NeoForge mod in dependency order (both {@code @Mod} mods and classless mods). */
+		List<ModTask> modTasks() {
+			Map<String, List<ModAnnotationScanner.ModClassInfo>> classesByMod = new LinkedHashMap<>();
+			for (ModAnnotationScanner.ModClassInfo info : claimed) {
+				classesByMod.computeIfAbsent(safeId(info), k -> new ArrayList<>()).add(info);
+			}
+			List<ModTask> tasks = new ArrayList<>();
+			Set<String> seen = new LinkedHashSet<>();
+			for (Map.Entry<String, NeoIdentity> entry : publishedNeo.entrySet()) {
+				String modId = entry.getKey();
+				seen.add(modId);
+				Path jar = jarOfMod.containsKey(modId) ? jarOfMod.get(modId) : classlessJars.get(modId);
+				tasks.add(new ModTask(modId, entry.getValue(), jar,
+						List.copyOf(classesByMod.getOrDefault(modId, List.of()))));
+			}
+			// Any @Mod whose container failed to build is still scheduled so its construction failure is reported.
+			for (Map.Entry<String, List<ModAnnotationScanner.ModClassInfo>> entry : classesByMod.entrySet()) {
+				if (seen.add(entry.getKey())) {
+					tasks.add(new ModTask(entry.getKey(), null, jarOfMod.get(entry.getKey()),
+							List.copyOf(entry.getValue())));
+				}
+			}
+			return tasks;
+		}
+	}
+
+	/** One mod's slice of "Mod Construction": its identity, jar, and {@code @Mod} classes in native order. */
+	record ModTask(String modId, NeoIdentity identity, Path jar, List<ModAnnotationScanner.ModClassInfo> classes) {}
+
+	/** One {@code @Mod} class whose constructor threw during {@link #constructSingleMod}. */
+	record FailedClass(ModAnnotationScanner.ModClassInfo info, Throwable cause) {}
+
+	/** What {@link #constructSingleMod} produced for one mod on its worker thread. */
+	record ModConstructionOutcome(
+			ModTask task,
+			List<ConstructedMod> built,
+			List<ModAnnotationScanner.ModClassInfo> otherSideClasses,
+			List<FailedClass> failures) {
+		boolean failed() {
+			return !failures.isEmpty();
+		}
+	}
+
+	/**
+	 * Scans and arbitrates {@code modJars}, sorts them by dependency and native class order, builds containers for
+	 * {@code @Mod} mods, presence aliases, and classless mods, and publishes {@code ModList}.
+	 */
+	static Prepared prepareMods(ClassLoader cl, List<Path> modJars) {
 		// Phase 1 — scan and ARBITRATE everything first, so the full NeoForge mod set is known before any mod's
 		// constructor runs. A universal jar ships one @Mod per family; only the family that OWNS the jar may
 		// construct, or the same mod initialises once per live ecosystem (see MultiLoaderArbiter).
@@ -249,6 +310,99 @@ public final class KernelModLoader {
 		published.putAll(aliases);
 
 		publishNeoModList(cl, published, false);
+		return new Prepared(claimed, jarOfMod, modOrder, neo, classless, classlessJars, aliases, publishedNeo);
+	}
+
+	/**
+	 * Constructs all {@code @Mod} classes belonging to one mod on the current {@code modloading-worker} thread, where
+	 * the per-mod task has already set {@code task.identity().container()} active in {@code ModLoadingContext}.
+	 * Stops at the first throwing {@code @Mod} class for this mod, as native {@code FMLModContainer.constructMod} does.
+	 */
+	static ModConstructionOutcome constructSingleMod(ClassLoader cl, ModTask task, Side side) {
+		List<ConstructedMod> built = new ArrayList<>();
+		List<ModAnnotationScanner.ModClassInfo> otherSide = new ArrayList<>();
+		List<FailedClass> failures = new ArrayList<>();
+		for (ModAnnotationScanner.ModClassInfo info : task.classes()) {
+			if (!info.runsOn(side.distName())) {
+				otherSide.add(info);
+				ForbricLog.info("[Forbric/ModLoader] @Mod %s (%s) declares it belongs to %s — not constructing it "
+						+ "on %s, which is what its own annotation asks for", task.modId(), info.className,
+						info.dists, side.distName());
+				continue;
+			}
+			try {
+				NeoIdentity identity = task.identity();
+				if (identity == null) {
+					throw new IllegalStateException("no ModContainer was built for NeoForge @Mod " + task.modId());
+				}
+				Object instance = constructNeoMod(cl, info.className, identity.bus(), identity.container(), side);
+				ForbricLog.info("[Forbric/ModLoader] constructed @Mod %s (NeoForge, %s) -> %s",
+						task.modId(), info.className, instance);
+				built.add(new ConstructedMod(task.modId(), info.className, info.family, identity.bus()));
+			} catch (Throwable t) {
+				Caught.expected(t);
+				failures.add(new FailedClass(info, t));
+				break;
+			}
+		}
+		return new ModConstructionOutcome(task, built, otherSide, failures);
+	}
+
+	/**
+	 * Settles per-mod construction outcomes on the caller thread in deterministic mod order: records pending
+	 * construction failures, marks degraded/withdrawn mods in {@link ModCatalog}, and withdraws failed containers from
+	 * {@code ModList}.
+	 */
+	static List<ConstructedMod> settleConstructedMods(ClassLoader cl, Prepared prep,
+			List<ModConstructionOutcome> outcomes) {
+		List<ConstructedMod> built = new ArrayList<>();
+		Set<String> otherSide = new LinkedHashSet<>();
+		Map<String, List<String>> failedNeo = new LinkedHashMap<>();
+		for (ModConstructionOutcome outcome : outcomes) {
+			if (outcome == null) continue;
+			built.addAll(outcome.built());
+			for (ModAnnotationScanner.ModClassInfo info : outcome.otherSideClasses()) {
+				recordNeoOutcome(info, false, null, otherSide, failedNeo);
+			}
+			for (FailedClass failed : outcome.failures()) {
+				ModAnnotationScanner.ModClassInfo info = failed.info();
+				Throwable t = failed.cause();
+				recordNeoOutcome(info, true, t, otherSide, failedNeo);
+				ForbricLog.error("[Forbric/ModLoader] failed to construct @Mod %s: %s — \"%s\" stops the boot on it once every "
+						+ "mod has been constructed", info.className, Reflect.unwrap(t), RegistrationStop.CONSTRUCTION);
+				NeoIdentity identity = outcome.task().identity();
+				RegistrationStop.pending(RegistrationStop.CONSTRUCTION, outcome.task().modId(),
+						RegistrationStop.failedToLoadMod(cl, identity == null ? null : identity.container(), t));
+			}
+		}
+		Set<String> neoConstructed = constructedIds(built);
+		NeoSettlement settled = settleNeo(otherSide, neoConstructed, failedNeo.keySet());
+		Set<String> neoBuilt = settled.kept();
+		markPartlyConstructed(settled.degraded(), failedNeo);
+		if (neoNeedsWithdrawal(prep.neo().keySet(), neoBuilt)) {
+			List<String> droppedNeo = new ArrayList<>();
+			Map<String, NeoIdentity> keptNeo = keepConstructed(prep.neo(), neoBuilt, droppedNeo);
+			publishedNeo = published(keptNeo, prep.classless(), prep.modOrder());
+
+			Map<String, NeoIdentity> republish = new LinkedHashMap<>(publishedNeo);
+			republish.putAll(prep.aliases());
+			publishNeoModList(cl, republish, true);
+			ForbricLog.warn("[Forbric/ModLoader] withdrew %d NeoForge container(s) from ModList — their @Mod "
+					+ "constructor threw, so the bus those containers hand out is one nothing will ever post "
+					+ "to %s", droppedNeo.size(), droppedNeo);
+			for (String id : droppedNeo) markWithdrawn(List.of(id), constructorThrew(failedNeo.get(id)));
+		}
+		return built;
+	}
+
+	/** Scans + constructs every {@code @Mod} in {@code modJars}. Best-effort per mod. */
+	public static List<ConstructedMod> constructMods(ClassLoader cl, List<Path> modJars, Side side) {
+		Prepared prep = prepareMods(cl, modJars);
+		List<ModAnnotationScanner.ModClassInfo> claimed = prep.claimed();
+		List<String> modOrder = prep.modOrder();
+		Map<String, NeoIdentity> neo = prep.neo();
+		Map<String, NeoIdentity> classless = prep.classless();
+		Map<String, NeoIdentity> aliases = prep.aliases();
 
 		// Phase 3 — construct.
 		List<ConstructedMod> built = new ArrayList<>();
