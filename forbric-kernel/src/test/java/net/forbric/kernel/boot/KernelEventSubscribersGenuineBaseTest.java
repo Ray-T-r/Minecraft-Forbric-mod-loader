@@ -244,4 +244,150 @@ class KernelEventSubscribersGenuineBaseTest {
 		assertTrue(out[0].contains("[Forbric/EBS] 1 NeoForge listener method(s); "), out[0]);
 		assertEquals(1, GateLogContract.count(temporary, canaryPattern(), out[0]), "gate-m4-canary's grep finds it: " + out[0]);
 	}
+
+	/**
+	 * A Kotlin {@code object} annotated {@code @EventBusSubscriber} under a non-platform language loader (such as
+	 * {@code klf} or {@code kotlinforforge}) declares instance {@code @SubscribeEvent} methods called on {@code INSTANCE}:
+	 * game-bus events route to {@code NeoForge.EVENT_BUS} and {@code IModBusEvent} methods route to the mod's bus.
+	 * A static method with the same name and descriptor (e.g. {@code @JvmStatic}) must not be registered twice.
+	 */
+	@Test
+	void objectShapedEventBusSubscriberWithNonPlatformLanguageWiresInstanceListeners() throws Exception {
+		String gameKey = "forbric.ebstest.object.game";
+		String modKey = "forbric.ebstest.object.mod";
+		System.clearProperty(gameKey);
+		System.clearProperty(modKey);
+		Path mod = objectShapedNeoForgeMod("probe/ObjectKlfEvents", "klf", "klfprobe", gameKey, modKey);
+		java.lang.reflect.Field published = KernelModLoader.class.getDeclaredField("publishedNeo");
+		published.setAccessible(true);
+		Object before = published.get(null);
+		try (ForbricClassLoader cl = genuine(List.of(mod), true)) {
+			Object modBus = KernelBusSupport.makeModBus(cl);
+			Object container = Class.forName("net.forbric.kernel.runtime.KernelContainers", true, cl)
+					.getMethod("container", String.class, Object.class, Path.class).invoke(null, "klfprobe", modBus, mod);
+			published.set(null, java.util.Map.of("klfprobe", new KernelModLoader.NeoIdentity(modBus, container)));
+
+			KernelEventSubscribers.registerAll(cl, List.of(mod), Side.DEDICATED_SERVER);
+
+			Object gameBus = Class.forName("net.neoforged.neoforge.common.NeoForge", false, cl).getField("EVENT_BUS").get(null);
+			gameBus.getClass().getMethod("start").invoke(gameBus);
+			Class<?> startedCls = Class.forName("net.neoforged.neoforge.event.server.ServerStartedEvent", false, cl);
+			Object started = startedCls.getConstructors()[0].newInstance((Object) null);
+			gameBus.getClass().getMethod("post", Class.forName("net.neoforged.bus.api.Event", false, cl))
+					.invoke(gameBus, started);
+
+			modBus.getClass().getMethod("start").invoke(modBus);
+			Class<?> setupCls = Class.forName("net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent", false, cl);
+			Object setup = setupCls.getConstructors()[0].newInstance(container, null);
+			modBus.getClass().getMethod("post", Class.forName("net.neoforged.bus.api.Event", false, cl))
+					.invoke(modBus, setup);
+
+			assertEquals("fired", System.getProperty(gameKey),
+					"instance @SubscribeEvent on Kotlin object-shaped @EventBusSubscriber (modLoader=klf) must fire on game bus");
+			assertEquals("fired", System.getProperty(modKey),
+					"instance @SubscribeEvent for IModBusEvent on Kotlin object-shaped @EventBusSubscriber must fire on mod bus");
+		} finally {
+			published.set(null, before);
+			System.clearProperty(gameKey);
+			System.clearProperty(modKey);
+		}
+	}
+
+	/** Control: under {@code modLoader="javafml"}, the same object-shaped class wires only static listeners. */
+	@Test
+	void objectShapedEventBusSubscriberWithJavafmlWiresOnlyStaticListeners() throws Exception {
+		String gameKey = "forbric.ebstest.object.javafml.game";
+		String modKey = "forbric.ebstest.object.javafml.mod";
+		System.clearProperty(gameKey);
+		System.clearProperty(modKey);
+		Path mod = objectShapedNeoForgeMod("probe/ObjectJavaEvents", "javafml", "javafmlprobe", gameKey, modKey);
+		try (ForbricClassLoader cl = genuine(List.of(mod))) {
+			KernelEventSubscribers.registerAll(cl, List.of(mod), Side.DEDICATED_SERVER);
+
+			Object gameBus = Class.forName("net.neoforged.neoforge.common.NeoForge", false, cl).getField("EVENT_BUS").get(null);
+			gameBus.getClass().getMethod("start").invoke(gameBus);
+			Class<?> startedCls = Class.forName("net.neoforged.neoforge.event.server.ServerStartedEvent", false, cl);
+			Object started = startedCls.getConstructors()[0].newInstance((Object) null);
+			gameBus.getClass().getMethod("post", Class.forName("net.neoforged.bus.api.Event", false, cl))
+					.invoke(gameBus, started);
+
+			assertEquals(null, System.getProperty(gameKey),
+					"under javafml, instance @SubscribeEvent methods must NOT be wired even if INSTANCE exists");
+		} finally {
+			System.clearProperty(gameKey);
+			System.clearProperty(modKey);
+		}
+	}
+
+	/**
+	 * Synthesizes a NeoForge jar with {@code modLoader} and a Kotlin-object-shaped {@code @EventBusSubscriber}
+	 * ({@code private <init>()}, {@code public static final Self INSTANCE}, and instance {@code @SubscribeEvent}
+	 * methods on {@code ServerStartedEvent} and {@code FMLCommonSetupEvent}).
+	 */
+	private Path objectShapedNeoForgeMod(String subscriber, String modLoader, String modId,
+			String gameKey, String modKey) throws Exception {
+		String selfDesc = "L" + subscriber + ";";
+		String setupInternal = "net/neoforged/fml/event/lifecycle/FMLCommonSetupEvent";
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, subscriber, null, "java/lang/Object", null);
+		cw.visitAnnotation("Lnet/neoforged/fml/common/EventBusSubscriber;", true).visit("modid", modId);
+		cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "INSTANCE", selfDesc, null, null).visitEnd();
+
+		MethodVisitor init = cw.visitMethod(Opcodes.ACC_PRIVATE, "<init>", "()V", null, null);
+		init.visitCode();
+		init.visitVarInsn(Opcodes.ALOAD, 0);
+		init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		init.visitInsn(Opcodes.RETURN);
+		init.visitMaxs(0, 0);
+		init.visitEnd();
+
+		MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+		clinit.visitCode();
+		clinit.visitTypeInsn(Opcodes.NEW, subscriber);
+		clinit.visitInsn(Opcodes.DUP);
+		clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, subscriber, "<init>", "()V", false);
+		clinit.visitFieldInsn(Opcodes.PUTSTATIC, subscriber, "INSTANCE", selfDesc);
+		clinit.visitInsn(Opcodes.RETURN);
+		clinit.visitMaxs(0, 0);
+		clinit.visitEnd();
+
+		MethodVisitor onGame = cw.visitMethod(Opcodes.ACC_PUBLIC, "onStarted", "(L" + STARTED + ";)V", null, null);
+		onGame.visitAnnotation("Lnet/neoforged/bus/api/SubscribeEvent;", true).visitEnd();
+		onGame.visitCode();
+		onGame.visitLdcInsn(gameKey);
+		onGame.visitLdcInsn("fired");
+		onGame.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "setProperty",
+				"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", false);
+		onGame.visitInsn(Opcodes.POP);
+		onGame.visitInsn(Opcodes.RETURN);
+		onGame.visitMaxs(0, 0);
+		onGame.visitEnd();
+
+		MethodVisitor onMod = cw.visitMethod(Opcodes.ACC_PUBLIC, "onSetup", "(L" + setupInternal + ";)V", null, null);
+		onMod.visitAnnotation("Lnet/neoforged/bus/api/SubscribeEvent;", true).visitEnd();
+		onMod.visitCode();
+		onMod.visitLdcInsn(modKey);
+		onMod.visitLdcInsn("fired");
+		onMod.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "setProperty",
+				"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", false);
+		onMod.visitInsn(Opcodes.POP);
+		onMod.visitInsn(Opcodes.RETURN);
+		onMod.visitMaxs(0, 0);
+		onMod.visitEnd();
+
+		cw.visitEnd();
+
+		String toml = "modLoader=\"" + modLoader + "\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n"
+				+ "[[mods]]\nmodId=\"" + modId + "\"\nversion=\"1.0\"\n";
+		Path jar = temporary.resolve(subscriber.replace('/', '_') + ".jar");
+		try (OutputStream out = Files.newOutputStream(jar); ZipOutputStream zip = new ZipOutputStream(out)) {
+			zip.putNextEntry(new ZipEntry("META-INF/neoforge.mods.toml"));
+			zip.write(toml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+			zip.closeEntry();
+			zip.putNextEntry(new ZipEntry(subscriber + ".class"));
+			zip.write(cw.toByteArray());
+			zip.closeEntry();
+		}
+		return jar;
+	}
 }

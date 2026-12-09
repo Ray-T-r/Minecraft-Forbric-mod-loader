@@ -23,6 +23,7 @@ import java.util.function.Predicate;
 
 import net.forbric.api.ModCatalog;
 import net.forbric.kernel.discovery.EarlyServiceJars;
+import net.forbric.kernel.transform.NeoGuestClassProcessors;
 import net.forbric.kernel.util.ForbricLog;
 
 /**
@@ -70,7 +71,9 @@ public final class NeoStartupServiceAudit {
 		List<Finding> found = new ArrayList<>();
 		for (Path jar : topLevelJars) {
 			if (jar == null || !neoForge.test(jar)) continue;
-			List<String> services = EarlyServiceJars.listed(jar, UNRUN);
+			List<String> services = EarlyServiceJars.listed(jar, UNRUN).stream()
+					.filter(spi -> !NeoEarlyLocators.executed(jar, spi) && !NeoGuestClassProcessors.executed(jar, spi))
+					.toList();
 			if (services.isEmpty()) continue;
 			found.add(new Finding(jar, services));
 			List<String> names = EarlyServiceJars.simpleNames(services);

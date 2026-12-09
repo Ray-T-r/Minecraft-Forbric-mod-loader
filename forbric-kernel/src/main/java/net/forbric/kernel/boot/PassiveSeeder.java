@@ -406,8 +406,13 @@ public final class PassiveSeeder {
 		ForbricModDiscoverer discoverer = MANIFESTS;
 		List<Path> jars;
 		try (var entries = Files.list(modsDir)) {
-			jars = entries.filter(p -> p.getFileName().toString().endsWith(".jar"))
-					.filter(Files::isRegularFile).sorted().toList();
+			jars = new ArrayList<>(entries.filter(p -> p.getFileName().toString().endsWith(".jar"))
+					.filter(Files::isRegularFile).sorted().toList());
+		}
+		Set<Path> seenJars = new LinkedHashSet<>();
+		for (Path jar : jars) seenJars.add(jar.toAbsolutePath().normalize());
+		for (Path extra : NeoEarlyLocators.locatedJarsFor(modsDir)) {
+			if (seenJars.add(extra.toAbsolutePath().normalize())) jars.add(extra);
 		}
 
 		// The seeded list must describe the jars this boot actually loaded. This walk is its own pass over mods/, so

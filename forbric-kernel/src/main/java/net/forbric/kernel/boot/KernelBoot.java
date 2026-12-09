@@ -141,6 +141,9 @@ public final class KernelBoot {
 		net.forbric.api.CompatibilityFindings.reset();
 		net.forbric.kernel.discovery.MetadataFailures.reset();
 		net.forbric.kernel.discovery.EarlyServiceJars.reset();
+		ModLanguageServices.reset();
+		NeoEarlyLocators.reset();
+		net.forbric.kernel.transform.NeoGuestClassProcessors.reset();
 		net.forbric.kernel.ui.CompatibilityDecision.reset();
 		net.forbric.kernel.mixin.MixinCompatibility.reset();
 		List<URL> owned = new ArrayList<>();
@@ -219,6 +222,7 @@ public final class KernelBoot {
 		// same content twice. Decide once here; both discoveries below skip the losers.
 		// Pre-scan every declared nested candidate before either discovery discards a root. The later
 		// arbitrateNested call verifies physical files against this same decision; it does not choose again.
+		NeoEarlyLocators.configure(runtimeJars, libraryJars(libraryPath), gameDir, side.api(), gameVersion);
 		DuplicateModArbiter.Decision topLevelDupes =
 				DuplicateModArbiter.arbitrate(gameDir.resolve("mods"), side.envType, gameVersion);
 
@@ -1010,6 +1014,13 @@ public final class KernelBoot {
 			NeoEnumExtensionInjector enumExtensions = NeoEnumExtensionInjector.create(loader);
 			if (enumExtensions != null) chain.register(TransformPhase.COREMOD, enumExtensions);
 		}
+		// Guest NeoForge ClassProcessorProvider / ClassProcessor services: pre-Mixin processors join COREMOD in FML
+		// topological order; LATE / runsAfter(MIXIN) processors attach to the loader's post-Mixin hook.
+		net.forbric.kernel.transform.NeoGuestClassProcessors guestClassProcessors =
+				net.forbric.kernel.transform.NeoGuestClassProcessors.discover(loader, modJars);
+		guestClassProcessors.registerPreMixin(chain);
+		var postMixinProcessors = guestClassProcessors.postMixinTransformer();
+		if (postMixinProcessors != null) loader.setPostMixinTransformer(postMixinProcessors);
 
 		// Ordinary virtual method references expose their exact invocation for provenance-checked guest anchors.
 		chain.register(TransformPhase.COREMOD, new net.forbric.kernel.transform.LambdaInvocationThunkInjector());
@@ -1144,8 +1155,10 @@ public final class KernelBoot {
 		// half of an overlap. Before writeEvidence, so its findings are in the first report.
 		net.forbric.kernel.mixin.MixinOverlapLint.reportRegistered();
 		AbiLinkAudit.report();
-		// The NeoForge jars of mods/ listing a startup service the kernel does not run (FML's file locators, class
-		// processors): a WARN each and DEGRADED on their mods, after the catalogue is published so the marks land.
+		// Any startup locator / class-processor failures, and any remaining unrun NeoForge startup services:
+		// a WARN each and DEGRADED on their mods, after the catalogue is published so the marks land.
+		NeoEarlyLocators.applyFailures();
+		net.forbric.kernel.transform.NeoGuestClassProcessors.applyFailures();
 		NeoStartupServiceAudit.report(topLevelForgeFamilyJars,
 				jar -> MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE));
 		// Evidence, not the end of loading: no mod has initialised yet, so this boundary may name what already
@@ -1662,8 +1675,13 @@ public final class KernelBoot {
 		if (!Files.isDirectory(modsDir)) return new ForgeFamilyMods(jars, configs);
 		ForbricModDiscoverer discoverer = new ForbricModDiscoverer();
 		try (var entries = Files.list(modsDir)) {
-			List<Path> candidates = entries.filter(p -> p.getFileName().toString().endsWith(".jar"))
-					.filter(Files::isRegularFile).sorted().toList();
+			List<Path> candidates = new ArrayList<>(entries.filter(p -> p.getFileName().toString().endsWith(".jar"))
+					.filter(Files::isRegularFile).sorted().toList());
+			java.util.Set<Path> seenPaths = new java.util.LinkedHashSet<>();
+			for (Path p : candidates) seenPaths.add(p.toAbsolutePath().normalize());
+			for (Path extra : NeoEarlyLocators.locatedJarsFor(modsDir)) {
+				if (seenPaths.add(extra.toAbsolutePath().normalize())) candidates.add(extra);
+			}
 			for (Path jar : candidates) {
 				// A jar another jar's copy of the same mod won is "not installed" — it contributes no classes, no
 				// mixin configs, no ATs and no JiJ children. That is what both genuine loaders would see, and it is

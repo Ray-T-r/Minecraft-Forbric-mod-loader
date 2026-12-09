@@ -22,7 +22,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import org.apache.maven.artifact.versioning.InvalidVersionSpecificationException;
+import org.apache.maven.artifact.versioning.VersionRange;
+
 import net.forbric.kernel.metadata.forge.FmlDeclaredValues;
+import net.forbric.kernel.util.Caught;
 import net.neoforged.fml.loading.moddiscovery.ModFile;
 import net.neoforged.fml.loading.moddiscovery.ModFileInfo;
 import net.neoforged.neoforgespi.language.IConfigurable;
@@ -61,6 +65,7 @@ public final class KernelModFileInfo extends ModFileInfo {
 	private boolean shared;
 	private String license;
 	private URL issueURL;
+	private List<IModFileInfo.LanguageSpec> languageSpecs;
 
 	/**
 	 * The owning file of the mod {@code owner} will hold.
@@ -103,8 +108,28 @@ public final class KernelModFileInfo extends ModFileInfo {
 		self.shared = shared;
 		self.license = self.<Object>getConfigElement("license").orElse(null) instanceof String declared ? declared : "";
 		self.issueURL = FmlDeclaredValues.url(self.getConfigElement("issueTrackerURL").orElse(null)).orElse(null);
+		self.languageSpecs = parseLanguageSpecs(self);
 		file.setModFileInfo(self);
 		return self;
+	}
+
+	private static List<IModFileInfo.LanguageSpec> parseLanguageSpecs(KernelModFileInfo self) {
+		Object rawLoader = self.<Object>getConfigElement("modLoader").orElse(null);
+		if (!(rawLoader instanceof String loader) || loader.isBlank()) return List.of();
+		Object rawVersion = self.<Object>getConfigElement("loaderVersion").orElse(null);
+		String spec = rawVersion instanceof String s && !s.isBlank() ? s.strip() : "[1,)";
+		VersionRange range;
+		try {
+			range = VersionRange.createFromVersionSpec(spec);
+		} catch (InvalidVersionSpecificationException malformed) {
+			Caught.expected(malformed);
+			try {
+				range = VersionRange.createFromVersionSpec("[1,)");
+			} catch (InvalidVersionSpecificationException impossible) {
+				throw new AssertionError(impossible);
+			}
+		}
+		return List.of(new IModFileInfo.LanguageSpec(loader.strip(), range));
 	}
 
 	/** FML's {@code ModFile}, as {@code ModFileInfo} declares it: a mod casting down to it gets one. */
@@ -191,10 +216,10 @@ public final class KernelModFileInfo extends ModFileInfo {
 		return getMods().getFirst().getVersion().toString();
 	}
 
-	/** Empty, as before. The kernel constructs mods itself and asks FML for no language loader. */
+	/** The {@code modLoader} and {@code loaderVersion} declared by this file's manifest, or empty when absent. */
 	@Override
 	public List<IModFileInfo.LanguageSpec> requiredLanguageLoaders() {
-		return List.of();
+		return languageSpecs != null ? languageSpecs : List.of();
 	}
 
 	/** Empty, as before. */

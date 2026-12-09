@@ -89,10 +89,11 @@ public final class LanguageProviders {
 		if (LOW_CODE.equals(provider)) {
 			ForbricLog.debug("[Forbric/Language] %s declares modLoader=%s — no mod class to construct", source, provider);
 		} else {
-			ForbricLog.info("[Forbric/Language] %s declares modLoader=%s, a language provider a mod ships, which this kernel "
-					+ "does not run. A mod class with no public constructor is taken from its INSTANCE field where there is one "
-					+ "(a Kotlin `object`'s shape); if its class has neither, construction fails and the reason is this line, "
-					+ "not whatever the failure says", source, provider);
+			ForbricLog.info("[Forbric/Language] %s declares modLoader=%s, a non-platform language provider — Forbric "
+					+ "handles its language contract natively (INSTANCE construction, object-shaped @EventBusSubscriber "
+					+ "instance listeners, and classless containers when its IModLanguageLoader service is present) "
+					+ "without invoking external loadMod(); if its @Mod class has neither a public constructor nor an "
+					+ "INSTANCE field, construction fails and the reason is this line", source, provider);
 		}
 	}
 }

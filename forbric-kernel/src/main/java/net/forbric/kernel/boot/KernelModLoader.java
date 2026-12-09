@@ -140,6 +140,11 @@ public final class KernelModLoader {
 			}
 		}
 
+		// Discover any NeoForge IModLanguageLoader services declared by loaded jars (including nested LIBRARY jars
+		// such as a Kotlin language runtime), so classless mods and IModInfo.getLoader() know which language
+		// providers are genuinely present on this boot.
+		ModLanguageServices.discover(cl, modJars);
+
 		// What each jar's own manifest declares, by id. Every container below is described with it, and it is the
 		// only list that knows a mod with no @Mod class at all. See declaredMods.
 		Map<String, Declared> declared = declaredMods(modJars);
@@ -550,12 +555,13 @@ public final class KernelModLoader {
 	 * Whether {@code family}'s own loader builds a container for a class-less mod written in {@code language}.
 	 *
 	 * <p>NeoForge's FancyModLoader builds an {@code FMLModContainer} for every mod of a {@code javafml} file and routes
-	 * {@code lowcodefml} to the same provider. No other family gets one here.
+	 * {@code lowcodefml} to the same provider; a non-platform NeoForge language (e.g. a Kotlin language provider) also
+	 * builds a container when a jar declaring that {@code IModLanguageLoader} service is present in this boot.
 	 */
 	static boolean getsAContainer(Ecosystem family, String language) {
 		if (language == null) return false;
 		if (family == Ecosystem.NEOFORGE) {
-			return LanguageProviders.JAVA.equals(language) || LanguageProviders.LOW_CODE.equals(language);
+			return LanguageProviders.isPlatforms(language) || ModLanguageServices.hasProvider(language);
 		}
 		return false;
 	}
@@ -565,18 +571,7 @@ public final class KernelModLoader {
 	 * or it cannot be read. A manifest that names none is a Java one. {@code family} is the mod's (NeoForge's).
 	 */
 	static String languageOf(Path jar, Ecosystem family) {
-		String manifest = ForbricModDiscoverer.NEOFORGE_MANIFEST;
-		try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(jar.toFile())) {
-			java.util.zip.ZipEntry entry = zip.getEntry(manifest);
-			if (entry == null) return null;
-			try (java.io.InputStream in = zip.getInputStream(entry)) {
-				return LanguageProviders.of(ModsTomlParser.parse(in));
-			}
-		} catch (Exception unreadable) {
-			Caught.warn(unreadable, "[Forbric/ModLoader] could not read the %s of %s; its language is unknown",
-					manifest, jar.getFileName());
-			return null;
-		}
+		return ModLanguageServices.languageOf(jar);
 	}
 
 	/** {@code constructed} followed by {@code classless}, which never share an id. */
