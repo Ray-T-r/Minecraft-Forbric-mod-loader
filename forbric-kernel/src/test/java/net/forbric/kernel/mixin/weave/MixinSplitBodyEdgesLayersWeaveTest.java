@@ -14,11 +14,14 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.tree.ClassNode;
 
 import net.fabricmc.api.EnvType;
 import net.forbric.api.Ecosystem;
 import net.forbric.kernel.mixin.MergedBaseUncalledMethods;
 import net.forbric.kernel.mixin.MixinSplitBodyEdges;
+import net.forbric.kernel.transform.LambdaInvocationThunkInjector;
 
 /**
  * {@code MixinSplitBodyEdges} on a body the carrier no longer calls at all, but registers as layers, through the real Mixin
@@ -121,6 +124,10 @@ class MixinSplitBodyEdgesLayersWeaveTest {
 		assertTrue(moved.printed("gesso$shade's gate around org.quill.easel.Canvas.shade(Ljava/lang/String;)V moves to the start of shadeLight"),
 				moved.describe());
 		assertFalse(moved.printed("never runs"), "every injector judged where it lands — " + moved.describe());
+		ClassNode defined = new ClassNode();
+		new ClassReader(moved.defined(TARGET)).accept(defined, 0);
+		long thunks = defined.methods.stream().filter(m -> LambdaInvocationThunkInjector.isThunk(TARGET, m)).count();
+		assertTrue(thunks > 0, "expected LambdaInvocationThunkInjector thunks on woven Canvas — " + moved.describe());
 		WeaveHarness.assertWovenAndVerified(moved, TARGET, fixture);
 	}
 
@@ -163,7 +170,7 @@ class MixinSplitBodyEdgesLayersWeaveTest {
 
 	private static WeaveHarness.Result run(Path fixture, String label, String config, Map<String, String> properties) throws Exception {
 		return WeaveHarness.run(work, label, fixture, List.of(new WeaveHarness.Config(config, "gesso", Ecosystem.FABRIC)),
-				List.of(), EnvType.CLIENT, "io.wren.gesso.Probe", "probe", properties);
+				List.of(LambdaInvocationThunkInjector.class), EnvType.CLIENT, "io.wren.gesso.Probe", "probe", properties);
 	}
 
 	private static List<String> log(WeaveHarness.Result run) {

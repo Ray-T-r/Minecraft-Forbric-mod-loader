@@ -320,7 +320,20 @@ public final class MixinSplitBodyEdges {
 		List<MethodNode> found = null;
 		MethodNode site = null;
 		for (java.util.Map.Entry<MethodNode, List<Reference>> registrations : bySite.entrySet()) {
-			List<Reference> order = new ArrayList<>(registrations.getValue());
+			List<Reference> group = registrations.getValue();
+			// A method that only forwards to another candidate of the same place (such as a COREMOD lambda invocation
+			// thunk) stands for that candidate's reference (references() already walked through it), not a second layer.
+			List<Reference> order = new ArrayList<>();
+			for (Reference candidate : group) {
+				boolean wrapper = false;
+				for (Reference other : group) {
+					if (other.method() != candidate.method() && forwards(target, candidate.method(), other.method())) {
+						wrapper = true;
+						break;
+					}
+				}
+				if (!wrapper) order.add(candidate);
+			}
 			order.sort(java.util.Comparator.comparingInt(Reference::index));
 			List<MethodNode> run = run(order, work);
 			if (run == null) continue;
@@ -407,6 +420,11 @@ public final class MixinSplitBodyEdges {
 
 	/** Every call of {@code piece}, or handle to it, in a method of {@code target} other than the piece and {@code skip}. */
 	private static List<Reference> references(ClassNode target, MethodNode piece, MethodNode skip) {
+		return references(target, piece, skip, new java.util.HashSet<>());
+	}
+
+	private static List<Reference> references(ClassNode target, MethodNode piece, MethodNode skip, java.util.Set<MethodNode> seen) {
+		seen.add(piece);
 		List<Reference> out = new ArrayList<>();
 		for (MethodNode method : target.methods) {
 			if (method == piece || method == skip || method.instructions == null) continue;
@@ -428,8 +446,8 @@ public final class MixinSplitBodyEdges {
 		// thunk the kernel gave a method reference — stands for the place that references it, not for a second place.
 		List<Reference> outer = new ArrayList<>();
 		for (Reference ref : out) {
-			if (forwards(target, ref.method(), piece)) {
-				List<Reference> through = references(target, ref.method(), skip);
+			if (!seen.contains(ref.method()) && forwards(target, ref.method(), piece)) {
+				List<Reference> through = references(target, ref.method(), skip, seen);
 				if (through.size() != 1) return out;
 				outer.add(through.getFirst());
 			} else {

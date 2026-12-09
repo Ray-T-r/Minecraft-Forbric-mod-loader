@@ -20,6 +20,7 @@ import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import net.forbric.api.Ecosystem;
+import net.forbric.kernel.transform.LambdaInvocationThunkInjector;
 
 /**
  * {@code MixinSplitBodyEdges} on NeoForge's own {@code Hud}, as Mixin sees it (the vanilla twins given back), against vanilla's.
@@ -59,6 +60,30 @@ class MixinSplitBodyEdgesStagedTest {
 		List<MethodNode> pieces = MixinSplitBodyEdges.pieces(hud, twin, Ecosystem.FABRIC, references(vanilla));
 		assertNotNull(pieces, "NeoForge's HUD layers are the pieces of vanilla's hotbar and decorations");
 		assertEquals(LAYERS, pieces.stream().map(p -> p.name).toList());
+	}
+
+	/**
+	 * In the game, COREMOD's {@link LambdaInvocationThunkInjector} runs before Mixin sees {@code Hud} and rewrites each
+	 * virtual {@code this::layer} handle in {@code registerVanillaLayers} to a synthetic forwarding thunk of the same
+	 * descriptor. Those thunks must not disguise themselves as extra carrier layers between the real pieces.
+	 */
+	@Test
+	void theRegisteredLayersSurviveLambdaInvocationThunks() throws Exception {
+		ClassNode raw = StagedFabricMixinFixture.game(HUD, false), vanilla = StagedFabricMixinFixture.game(HUD, true);
+		byte[] thunkedBytes = new LambdaInvocationThunkInjector().transform(HUD.replace('/', '.'), StagedFabricMixinFixture.bytes(raw), null);
+		ClassNode hud = MixinFit.parse(thunkedBytes);
+		long thunks = hud.methods.stream().filter(m -> LambdaInvocationThunkInjector.isThunk(HUD, m)).count();
+		assertTrue(thunks > 0, "expected LambdaInvocationThunkInjector to materialize Hud's virtual method references");
+		MethodNode twin = method(hud, "extractHotbarAndDecorations", "(" + GRAPHICS + DELTA + ")V");
+		List<MethodNode> pieces = MixinSplitBodyEdges.pieces(hud, twin, Ecosystem.FABRIC, references(vanilla));
+		assertNotNull(pieces, "Hud's registered layers must still be recognized after LambdaInvocationThunkInjector (" + thunks + " thunks)");
+		assertEquals(LAYERS, pieces.stream().map(p -> p.name).toList());
+
+		ClassNode mixin = minimegaShaped();
+		MixinStubRebind.noteEcosystem(MIXIN, Ecosystem.FABRIC);
+		assertEquals("extractHotbar(" + GRAPHICS + DELTA + ")V", landing(mixin, "r", hud, vanilla));
+		assertEquals("maybeExtractSpectatorTooltip(" + GRAPHICS + DELTA + ")V", landing(mixin, "t", hud, vanilla));
+		assertEquals("extractHealthLevel(" + GRAPHICS + ")V", landing(mixin, "renderHearts", hud, vanilla));
 	}
 
 	@Test

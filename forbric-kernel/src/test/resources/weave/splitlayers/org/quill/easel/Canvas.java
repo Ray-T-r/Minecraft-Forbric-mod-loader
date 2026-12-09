@@ -37,11 +37,13 @@ public class Canvas {
 		Brush.sign(d);
 	}
 
-	private void prime(String g, String d) {
+	// Package-private (non-private) so javac emits H_INVOKEVIRTUAL method references in register(), matching NeoForge's
+	// Hud layer methods and exercising COREMOD's LambdaInvocationThunkInjector before Mixin sees Canvas.
+	void prime(String g, String d) {
 		LOG.add("prime:" + g);
 	}
 
-	private void sketch(String g, String d) {
+	void sketch(String g, String d) {
 		Brush.sketch(g);
 	}
 
@@ -66,15 +68,15 @@ public class Canvas {
 		Brush.letter(g, width);
 	}
 
-	private void maybeCaption(String g, String d) {
+	void maybeCaption(String g, String d) {
 		caption(g, d.length());
 	}
 
-	private void sign(String g, String d) {
+	void sign(String g, String d) {
 		Brush.sign(d);
 	}
 
-	private void varnish(String g, String d) {
+	void varnish(String g, String d) {
 		LOG.add("varnish:" + g);
 	}
 }

@@ -1268,6 +1268,7 @@ test	net.forbric.kernel.mixin.MixinShearsRelayTest	theSheepAndSnowGolemWrapsAnsw
 test	net.forbric.kernel.mixin.MixinSplitBodyEdgesStagedTest	aWrapperThatIsNoGateStays()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinSplitBodyEdgesStagedTest	minimegasShapeLandsOnTheFirstAndLastLayerAndTheFirstHealthPiece()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinSplitBodyEdgesStagedTest	theRegisteredLayersAreTheTwinsPiecesInNeoForgesOrder()	[fixture:staged] actual game required
+test	net.forbric.kernel.mixin.MixinSplitBodyEdgesStagedTest	theRegisteredLayersSurviveLambdaInvocationThunks()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.MixinStructurePlacementGeneralTest	aCaptureNothingProvesIsNotGuessed()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.mixin.MixinStructurePlacementGeneralTest	aLevelCaptureIsProvedByWhatThePlacementCallHandsTheMethod()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.mixin.MixinStructurePlacementGeneralTest	aLoneIteratorWrapWithoutCapturesMovesWhateverItsSelectorSpelling()	[fixture:staged] current callback target declarations: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
