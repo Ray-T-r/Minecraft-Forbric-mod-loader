@@ -334,6 +334,11 @@ public final class DialogLang {
 					+ "of {1}.",
 			"report.unsupported.advice", "Forbric now loads Fabric and NeoForge mods only. Most mods publish a NeoForge "
 					+ "or Fabric build for the same Minecraft version; that build is the one to use.",
+			// A NeoForge loader plug-in Forbric refuses ({0} its file, {1} the plug-in services it lists).
+			"loaderplugin.feature", "NeoForge loader plug-in",
+			"loaderplugin.detail", "{0} is a NeoForge loader plug-in (it provides {1}) and carries its mod inside it. Forbric does not run "
+					+ "loader plug-ins, and the mod inside needs it, so none of it is loaded. Forbric loads Fabric and NeoForge "
+					+ "mods by itself: remove {0} and put the mods it was meant to load in the mods folder directly.",
 			"details.log", "The same findings are in logs/latest.log, under [Forbric/Deps]."));
 
 	// ---------------------------------------------------------------------------------------------------------
@@ -411,6 +416,9 @@ public final class DialogLang {
 			"report.unsupported.fix", "请下载 {0} 的 NeoForge 或 Fabric 版本，放进 mods 文件夹替换 {1}。",
 			"report.unsupported.advice", "Forbric 现在只加载 Fabric 和 NeoForge mod。大多数 mod 在同一个 Minecraft "
 					+ "版本上都发布了 NeoForge 或 Fabric 版本，换成那个就行。",
+			"loaderplugin.feature", "NeoForge 加载器插件",
+			"loaderplugin.detail", "{0} 是 NeoForge 的加载器插件（提供 {1}），它的 mod 装在它自己里面。Forbric 不运行加载器插件，而里面的 mod 离不开它，所以整个都不会加载。Forbric 自己就能加载 "
+					+ "Fabric 和 NeoForge mod：请移除 {0}，把它原本要加载的 mod 直接放进 mods 文件夹。",
 			"details.log", "同样的内容也在 logs/latest.log 里，搜 [Forbric/Deps] 就能找到。"));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -489,6 +497,9 @@ public final class DialogLang {
 			"report.unsupported.fix", "請下載 {0} 的 NeoForge 或 Fabric 版本，放進 mods 資料夾取代 {1}。",
 			"report.unsupported.advice", "Forbric 現在只載入 Fabric 和 NeoForge mod。大多數 mod 在同一個 Minecraft "
 					+ "版本上都有 NeoForge 或 Fabric 版本，改用那個即可。",
+			"loaderplugin.feature", "NeoForge 載入器外掛",
+			"loaderplugin.detail", "{0} 是 NeoForge 的載入器外掛（提供 {1}），它的 mod 裝在它自己裡面。Forbric 不執行載入器外掛，而裡面的 mod 離不開它，所以整個都不會載入。Forbric 自己就能載入 "
+					+ "Fabric 和 NeoForge mod：請移除 {0}，把它原本要載入的 mod 直接放進 mods 資料夾。",
 			"details.log", "同樣的內容也記在 logs/latest.log 的 [Forbric/Deps] 底下。"));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -574,6 +585,9 @@ public final class DialogLang {
 			"report.unsupported.fix", "{0} の NeoForge 版か Fabric 版をダウンロードし、mods フォルダの {1} と置き換えてください。",
 			"report.unsupported.advice", "Forbric が読み込むのは Fabric と NeoForge の mod だけになりました。ほとんどの mod "
 					+ "は同じ Minecraft バージョン向けに NeoForge 版か Fabric 版も公開しているので、そちらを使ってください。",
+			"loaderplugin.feature", "NeoForge ローダープラグイン",
+			"loaderplugin.detail", "{0} は NeoForge のローダープラグイン（{1} を提供）で、自分の mod を中に入れています。Forbric はローダープラグインを実行せず、中の mod はそれがないと動かないため、どちらも読み込まれません。"
+					+ "Forbric は Fabric と NeoForge の mod を自分で読み込めます。{0} を取り除き、それで読み込むはずだった mod を mods フォルダに直接入れてください。",
 			"details.log", "同じ内容は logs/latest.log の [Forbric/Deps] にも記録されています。"));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -656,6 +670,9 @@ public final class DialogLang {
 			"report.unsupported.fix", "{0}의 NeoForge 또는 Fabric 버전을 받아 mods 폴더의 {1} 대신 넣으세요.",
 			"report.unsupported.advice", "이제 Forbric은 Fabric과 NeoForge 모드만 불러옵니다. 대부분의 모드는 같은 "
 					+ "Minecraft 버전용 NeoForge 또는 Fabric 버전도 배포하므로 그 버전을 사용하세요.",
+			"loaderplugin.feature", "NeoForge 로더 플러그인",
+			"loaderplugin.detail", "{0}은(는) NeoForge 로더 플러그인({1} 제공)이며 자신의 모드를 안에 담고 있습니다. Forbric은 로더 플러그인을 실행하지 않고, 안의 모드는 그것이 있어야 동작하므로 "
+					+ "둘 다 불러오지 않습니다. Forbric은 Fabric과 NeoForge 모드를 직접 불러옵니다. {0}을(를) 빼고, 그것으로 불러오려던 모드를 mods 폴더에 직접 넣으세요.",
 			"details.log", "같은 내용이 logs/latest.log의 [Forbric/Deps] 항목에도 기록되어 있습니다."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -739,6 +756,11 @@ public final class DialogLang {
 			"report.unsupported.fix", "Скачайте версию {0} для NeoForge или Fabric и положите её в папку mods вместо {1}.",
 			"report.unsupported.advice", "Теперь Forbric загружает только моды для Fabric и NeoForge. У большинства модов "
 					+ "есть версия для NeoForge или Fabric под ту же версию Minecraft — используйте её.",
+			"loaderplugin.feature", "Плагин загрузчика NeoForge",
+			"loaderplugin.detail", "{0} — плагин загрузчика NeoForge (предоставляет {1}), и свой мод он несёт внутри. Forbric не запускает "
+					+ "плагины загрузчика, а мод внутри без него не работает, поэтому не загружается ничего из этого. Forbric "
+					+ "сам загружает моды Fabric и NeoForge: удалите {0} и положите моды, которые он должен был загрузить, "
+					+ "прямо в папку mods.",
 			"details.log", "Те же сведения есть в logs/latest.log, в разделе [Forbric/Deps]."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -824,6 +846,11 @@ public final class DialogLang {
 					+ "{1} in den mods-Ordner.",
 			"report.unsupported.advice", "Forbric lädt jetzt nur noch Fabric- und NeoForge-Mods. Die meisten Mods "
 					+ "veröffentlichen für dieselbe Minecraft-Version auch eine NeoForge- oder Fabric-Version; nimm diese.",
+			"loaderplugin.feature", "NeoForge-Loader-Plugin",
+			"loaderplugin.detail", "{0} ist ein NeoForge-Loader-Plugin (es stellt {1} bereit) und trägt seine Mod in sich. Forbric führt "
+					+ "keine Loader-Plugins aus, und die Mod darin braucht es, deshalb wird nichts davon geladen. Forbric lädt "
+					+ "Fabric- und NeoForge-Mods selbst: Entferne {0} und lege die Mods, die es laden sollte, direkt in den "
+					+ "mods-Ordner.",
 			"details.log", "Dieselben Ergebnisse stehen in logs/latest.log unter [Forbric/Deps]."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -912,6 +939,11 @@ public final class DialogLang {
 					+ "à la place de {1}.",
 			"report.unsupported.advice", "Forbric ne charge plus que les mods Fabric et NeoForge. La plupart des mods "
 					+ "publient une version NeoForge ou Fabric pour la même version de Minecraft ; c’est celle-là qu’il faut.",
+			"loaderplugin.feature", "Plugin de chargeur NeoForge",
+			"loaderplugin.detail", "{0} est un plugin de chargeur NeoForge (il fournit {1}) et contient son mod. Forbric n’exécute pas les "
+					+ "plugins de chargeur, et le mod qu’il contient en a besoin, donc rien de tout cela n’est chargé. Forbric "
+					+ "charge lui-même les mods Fabric et NeoForge : retirez {0} et mettez directement dans le dossier mods "
+					+ "les mods qu’il devait charger.",
 			"details.log", "Les mêmes informations se trouvent dans logs/latest.log, sous [Forbric/Deps]."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -997,6 +1029,11 @@ public final class DialogLang {
 					+ "lugar de {1}.",
 			"report.unsupported.advice", "Forbric ahora solo carga mods de Fabric y NeoForge. La mayoría de los mods "
 					+ "publican una versión para NeoForge o Fabric de la misma versión de Minecraft; usa esa.",
+			"loaderplugin.feature", "Plugin de cargador de NeoForge",
+			"loaderplugin.detail", "{0} es un plugin de cargador de NeoForge (proporciona {1}) y lleva su mod dentro. Forbric no ejecuta "
+					+ "plugins de cargador, y el mod que contiene lo necesita, así que no se carga nada de ello. Forbric carga "
+					+ "por sí mismo los mods de Fabric y NeoForge: quita {0} y pon directamente en la carpeta mods los mods "
+					+ "que debía cargar.",
 			"details.log", "Los mismos resultados están en logs/latest.log, bajo [Forbric/Deps]."));
 
 	// -------------------------------------------------------------------------------------------------------
@@ -1082,5 +1119,10 @@ public final class DialogLang {
 					+ "de {1}.",
 			"report.unsupported.advice", "Agora o Forbric carrega apenas mods de Fabric e NeoForge. A maioria dos mods "
 					+ "publica uma versão para NeoForge ou Fabric da mesma versão do Minecraft; use essa.",
+			"loaderplugin.feature", "Plugin de carregador do NeoForge",
+			"loaderplugin.detail", "{0} é um plugin de carregador do NeoForge (fornece {1}) e traz o seu mod dentro dele. O Forbric não "
+					+ "executa plugins de carregador, e o mod que ele contém precisa dele, então nada disso é carregado. O "
+					+ "Forbric carrega sozinho mods de Fabric e NeoForge: remova {0} e coloque diretamente na pasta mods os "
+					+ "mods que ele deveria carregar.",
 			"details.log", "As mesmas informações estão em logs/latest.log, sob [Forbric/Deps]."));
 }

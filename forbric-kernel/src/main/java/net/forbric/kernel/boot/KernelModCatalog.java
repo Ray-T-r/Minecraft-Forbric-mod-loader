@@ -118,10 +118,15 @@ public final class KernelModCatalog {
 			// The name the manifest gives, where it gives one: a refused MinecraftForge mod is named to the player by it.
 			// A refusal has no ecosystem (nothing loads it): its row is shown under the loader it was built for and
 			// counted under no ecosystem.
+			// A refused NeoForge loader plug-in is shown under NeoForge, the loader it was written for, and counted under
+			// none: no ecosystem loads it.
 			entries.add(lost.kind() == MetadataFailures.Kind.UNSUPPORTED
 					? ModCatalog.Entry.refused(LoaderKind.MINECRAFTFORGE.displayName(), LoaderKind.MINECRAFTFORGE.spelling(),
 							lost.modId(), lost.name(), file,
 							lost.detail())
+					: lost.kind() == MetadataFailures.Kind.LOADER_PLUGIN
+					? ModCatalog.Entry.refused(LoaderKind.NEOFORGE.displayName(), LoaderKind.NEOFORGE.spelling(),
+							lost.modId(), lost.name(), file, lost.detail())
 					: new ModCatalog.Entry(lost.ecosystem(), lost.modId(), lost.name(), "", "", List.of(), file, "", "")
 							.withStatus(ModCatalog.Status.FAILED, lost.detail()));
 		}
@@ -151,6 +156,51 @@ public final class KernelModCatalog {
 			return String.valueOf(parent.getFileName());
 		}
 		return UNKNOWN_PARENT;
+	}
+
+	/**
+	 * The jar names catalogue rows carry for what {@code jar} holds, for a finding about the jar rather than a mod id
+	 * ({@link ModCatalog#markByJar}): its own file name and, for an early-service jar of {@code mods/} — which declares no
+	 * mod and so has no row — the files of the mods it carries. A failure of such a jar's own service is its mods' failure.
+	 */
+	static List<String> rowJarsOf(Path jar) {
+		List<String> names = new ArrayList<>();
+		if (jar == null || jar.getFileName() == null) return names;
+		names.add(jar.getFileName().toString());
+		NestedCandidatePlan plan = DuplicateModArbiter.currentPlan();
+		if (plan != null) {
+			for (Path carried : plan.carriedFor(jar)) {
+				String name = String.valueOf(carried.getFileName());
+				if (!names.contains(name)) names.add(name);
+			}
+		}
+		return names;
+	}
+
+	/**
+	 * As {@link #rowJarsOf(Path)}, for a finding that knows the jar only by its file name (an audit's, an access
+	 * directive's source): the name itself and, when it is the file name of an early-service jar of {@code mods/} this
+	 * boot selected, the files of the mods it carries.
+	 */
+	static List<String> rowJarsOf(String jarFileName) {
+		List<String> names = new ArrayList<>();
+		if (jarFileName == null || jarFileName.isBlank()) return names;
+		names.add(jarFileName);
+		NestedCandidatePlan plan = DuplicateModArbiter.currentPlan();
+		if (plan == null) return names;
+		for (var node : plan.inventory().nodes().values()) {
+			if (!node.root() || !jarFileName.equals(String.valueOf(node.path().getFileName()))) continue;
+			for (String name : rowJarsOf(node.path())) if (!names.contains(name)) names.add(name);
+		}
+		return names;
+	}
+
+	/**
+	 * {@link ModCatalog#markByJar}, for every row {@code jarFileName} stands for ({@link #rowJarsOf(String)}): a finding
+	 * about an early-service jar's own classes is a finding about the mods it carries, which have the rows.
+	 */
+	public static void markByJar(String jarFileName, ModCatalog.Status status, String detail) {
+		for (String name : rowJarsOf(jarFileName)) ModCatalog.markByJar(name, status, detail);
 	}
 
 	private static final String JIJ_DIR = "jij";
