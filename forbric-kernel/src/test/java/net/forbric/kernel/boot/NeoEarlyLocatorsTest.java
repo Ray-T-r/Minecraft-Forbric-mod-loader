@@ -95,6 +95,8 @@ class NeoEarlyLocatorsTest {
 	private static final String TARGET_PROP = "forbric.test.neoearlylocators.target";
 	private static final String READER_PROP = "forbric.test.neoearlylocators.reader";
 	private static final String ORDER_PROP = "forbric.test.neoclassproc.order";
+	private static final String VERSION_PROP = "forbric.test.neoearlylocators.neoversion";
+	private static final String GAMEDIR_PROP = "forbric.test.neoclassproc.gamedir";
 
 	@TempDir
 	Path root;
@@ -117,6 +119,8 @@ class NeoEarlyLocatorsTest {
 		System.clearProperty(TARGET_PROP);
 		System.clearProperty(READER_PROP);
 		System.clearProperty(ORDER_PROP);
+		System.clearProperty(VERSION_PROP);
+		System.clearProperty(GAMEDIR_PROP);
 		System.clearProperty(NeoEarlyLocators.SWITCH);
 		System.clearProperty(NeoGuestClassProcessors.SWITCH);
 	}
@@ -340,6 +344,301 @@ class NeoEarlyLocatorsTest {
 	}
 
 	@Test
+	void classProcessorRunsBeforeAndAfterClassProcessorIdsMixin() throws Exception {
+		Path carrier = requireCarrier();
+		Path mods = Files.createDirectories(root.resolve("mods"));
+
+		Map<String, byte[]> entries = new LinkedHashMap<>();
+		entries.put("META-INF/neoforge.mods.toml", toml("mixinorder", "1.0.0").getBytes(StandardCharsets.UTF_8));
+		entries.put("META-INF/services/" + PROCESSOR_PROVIDER_SPI,
+				"probe.MixinOrderProvider\n".getBytes(StandardCharsets.UTF_8));
+		// DEFAULT with runsAfter(ClassProcessorIds.MIXIN) -> must run post-Mixin.
+		entries.put("probe/AfterMixinProcessor.class",
+				classProcessorClass("probe/AfterMixinProcessor", "test", "after_mixin", "DEFAULT", "after_mixin", false,
+						List.of(), List.of("MIXIN"), "SIMPLE_REWRITE", "probe/TargetBean"));
+		// LATE with runsBefore(ClassProcessorIds.MIXIN) -> must run pre-Mixin.
+		entries.put("probe/BeforeMixinProcessor.class",
+				classProcessorClass("probe/BeforeMixinProcessor", "test", "before_mixin", "LATE", "before_mixin", false,
+						List.of("MIXIN"), List.of(), "SIMPLE_REWRITE", "probe/TargetBean"));
+		entries.put("probe/MixinOrderProvider.class",
+				processorProviderClass("probe/MixinOrderProvider", "probe/AfterMixinProcessor", "probe/BeforeMixinProcessor"));
+		entries.put("probe/TargetBean.class", emptyClass("probe/TargetBean"));
+		Path modJar = Files.write(mods.resolve("mixinorder.jar"), zip(entries));
+
+		try (ForbricClassLoader loader = new ForbricClassLoader(
+				new URL[] {modJar.toUri().toURL(), carrier.toUri().toURL()},
+				LoggingStandIns.over(NeoEarlyLocatorsTest.class.getClassLoader()))) {
+			NeoGuestClassProcessors discovered = NeoGuestClassProcessors.discover(loader, List.of(modJar), j -> true);
+			assertEquals(1, discovered.preMixinTransformers().size(),
+					"LATE processor declaring runsBefore(ClassProcessorIds.MIXIN) must be placed pre-Mixin");
+			assertEquals(1, discovered.postMixinTransformers().size(),
+					"DEFAULT processor declaring runsAfter(ClassProcessorIds.MIXIN) must be placed post-Mixin");
+
+			TransformChain chain = new TransformChain();
+			discovered.registerPreMixin(chain);
+			TransformContext ctx = new TransformContext(EnvType.SERVER, false, "named");
+			loader.setTransformer((name, bytes) -> chain.applyBeforeMixin(name, bytes, ctx));
+			loader.setMixinTransformer((name, bytes) -> {
+				if ("probe.TargetBean".equals(name)) appendOrder("mixin");
+				return bytes;
+			});
+			loader.setPostMixinTransformer(discovered.postMixinTransformer());
+
+			Class.forName("probe.TargetBean", false, loader);
+			assertEquals("before_mixin,mixin,after_mixin", System.getProperty(ORDER_PROP),
+					"runsBefore/runsAfter(ClassProcessorIds.MIXIN) must partition processors across Mixin");
+		}
+	}
+
+	@Test
+	void defaultProcessorRunningBeforeEarlyPreservesTopologicalOrderInTransformChain() throws Exception {
+		Path carrier = requireCarrier();
+		Path mods = Files.createDirectories(root.resolve("mods"));
+
+		Map<String, byte[]> entries = new LinkedHashMap<>();
+		entries.put("META-INF/neoforge.mods.toml", toml("topoorder", "1.0.0").getBytes(StandardCharsets.UTF_8));
+		entries.put("META-INF/services/" + PROCESSOR_PROVIDER_SPI,
+				"probe.TopoOrderProvider\n".getBytes(StandardCharsets.UTF_8));
+		entries.put("probe/DefaultFirstProcessor.class",
+				classProcessorClass("probe/DefaultFirstProcessor", "test", "default_first", "DEFAULT", "default_first",
+						false, List.of("test:early_second"), List.of(), "SIMPLE_REWRITE", "probe/TargetBean"));
+		entries.put("probe/EarlySecondProcessor.class",
+				classProcessorClass("probe/EarlySecondProcessor", "test", "early_second", "EARLY", "early_second",
+						false, List.of(), List.of(), "SIMPLE_REWRITE", "probe/TargetBean"));
+		entries.put("probe/TopoOrderProvider.class",
+				processorProviderClass("probe/TopoOrderProvider", "probe/EarlySecondProcessor", "probe/DefaultFirstProcessor"));
+		entries.put("probe/TargetBean.class", emptyClass("probe/TargetBean"));
+		Path modJar = Files.write(mods.resolve("topoorder.jar"), zip(entries));
+
+		try (ForbricClassLoader loader = new ForbricClassLoader(
+				new URL[] {modJar.toUri().toURL(), carrier.toUri().toURL()},
+				LoggingStandIns.over(NeoEarlyLocatorsTest.class.getClassLoader()))) {
+			NeoGuestClassProcessors discovered = NeoGuestClassProcessors.discover(loader, List.of(modJar), j -> true);
+			TransformChain chain = new TransformChain();
+			discovered.registerPreMixin(chain);
+			TransformContext ctx = new TransformContext(EnvType.SERVER, false, "named");
+			loader.setTransformer((name, bytes) -> chain.applyBeforeMixin(name, bytes, ctx));
+
+			Class.forName("probe.TargetBean", false, loader);
+			assertEquals("default_first,early_second", System.getProperty(ORDER_PROP),
+					"registerPreMixin must preserve topological order when DEFAULT runsBefore EARLY");
+		}
+	}
+
+	@ExpectCaught("ClassProcessor")
+	@Test
+	void runtimeThrowingClassProcessorAttributesImmediatelyAndDeduplicates() throws Exception {
+		Path carrier = requireCarrier();
+		Path mods = Files.createDirectories(root.resolve("mods"));
+
+		Map<String, byte[]> entries = new LinkedHashMap<>();
+		entries.put("META-INF/neoforge.mods.toml", toml("livebad", "1.0.0").getBytes(StandardCharsets.UTF_8));
+		entries.put("META-INF/services/" + PROCESSOR_SPI,
+				"probe.LiveThrowingProcessor\n".getBytes(StandardCharsets.UTF_8));
+		entries.put("probe/LiveThrowingProcessor.class",
+				classProcessorClass("probe/LiveThrowingProcessor", "live", "boom", "DEFAULT", "boom", true,
+						List.of(), List.of(), "SIMPLE_REWRITE", "probe/TargetBean"));
+		entries.put("probe/TargetBean.class", emptyClass("probe/TargetBean"));
+		entries.put("probe/TargetBean2.class", emptyClass("probe/TargetBean2"));
+		Path modJar = Files.write(mods.resolve("livebad.jar"), zip(entries));
+
+		ModCatalog.publish(List.of(new ModCatalog.Entry(Ecosystem.NEOFORGE, "livebad", "livebad", "1.0.0", "",
+				List.of(), "livebad.jar", "", "")));
+
+		try (ForbricClassLoader loader = new ForbricClassLoader(
+				new URL[] {modJar.toUri().toURL(), carrier.toUri().toURL()},
+				LoggingStandIns.over(NeoEarlyLocatorsTest.class.getClassLoader()))) {
+			NeoGuestClassProcessors discovered = NeoGuestClassProcessors.discover(loader, List.of(modJar), j -> true);
+			TransformChain chain = new TransformChain();
+			discovered.registerPreMixin(chain);
+			TransformContext ctx = new TransformContext(EnvType.SERVER, false, "named");
+			loader.setTransformer((name, bytes) -> chain.applyBeforeMixin(name, bytes, ctx));
+
+			// Load two classes without calling applyFailures(): attribution must happen immediately on first failure.
+			assertNotNull(Class.forName("probe.TargetBean", false, loader));
+			assertNotNull(Class.forName("probe.TargetBean2", false, loader));
+		}
+		ModCatalog.Entry row = ModCatalog.everything().stream()
+				.filter(e -> "livebad".equals(e.modId())).findFirst().orElseThrow();
+		assertEquals(ModCatalog.Status.DEGRADED, row.status(),
+				"runtime ClassProcessor failure must immediately mark published ModCatalog DEGRADED");
+		assertTrue(row.statusDetail().contains("live:boom"), row.statusDetail());
+		assertTrue(row.statusDetail().contains("probe.TargetBean"), row.statusDetail());
+		assertFalse(row.statusDetail().contains("probe.TargetBean2"),
+				"repeated runtime failures for the same (jar, id) must be deduplicated: " + row.statusDetail());
+		assertEquals(1, row.statusDetail().split("live:boom", -1).length - 1,
+				"repeated runtime failures for the same (jar, id) must be deduplicated: " + row.statusDetail());
+	}
+
+	@Test
+	void computeFramesClassProcessorHandlesArrayStackMerges() throws Exception {
+		Path carrier = requireCarrier();
+		Path mods = Files.createDirectories(root.resolve("mods"));
+
+		Map<String, byte[]> entries = new LinkedHashMap<>();
+		entries.put("META-INF/neoforge.mods.toml", toml("framesmod", "1.0.0").getBytes(StandardCharsets.UTF_8));
+		entries.put("META-INF/services/" + PROCESSOR_SPI,
+				"probe.FramesProcessor\n".getBytes(StandardCharsets.UTF_8));
+		entries.put("probe/FramesProcessor.class",
+				classProcessorClass("probe/FramesProcessor", "test", "frames", "DEFAULT", "frames", false,
+						List.of(), List.of(), "COMPUTE_FRAMES", "probe/ArrayMergeBean"));
+		entries.put("probe/ArrayMergeBean.class", arrayMergeBeanClass("probe/ArrayMergeBean"));
+		Path modJar = Files.write(mods.resolve("framesmod.jar"), zip(entries));
+
+		try (ForbricClassLoader loader = new ForbricClassLoader(
+				new URL[] {modJar.toUri().toURL(), carrier.toUri().toURL()},
+				LoggingStandIns.over(NeoEarlyLocatorsTest.class.getClassLoader()))) {
+			NeoGuestClassProcessors discovered = NeoGuestClassProcessors.discover(loader, List.of(modJar), j -> true);
+			TransformChain chain = new TransformChain();
+			discovered.registerPreMixin(chain);
+			TransformContext ctx = new TransformContext(EnvType.SERVER, false, "named");
+			loader.setTransformer((name, bytes) -> chain.applyBeforeMixin(name, bytes, ctx));
+
+			Class<?> loaded = Class.forName("probe.ArrayMergeBean", true, loader);
+			Method choose = loaded.getMethod("choose", boolean.class, String[].class, Object[].class);
+			Object[] res = (Object[]) choose.invoke(null, true, new String[] {"ok"}, new Object[] {"no"});
+			assertEquals("ok", res[0]);
+			Method choose2d = loaded.getMethod("choose2d", boolean.class, String[][].class, Object[][].class);
+			Object[][] res2d = (Object[][]) choose2d.invoke(null, true, new String[][] {{"ok2"}}, new Object[][] {{"no2"}});
+			assertEquals("ok2", res2d[0][0]);
+		}
+	}
+
+	@Test
+	void locatorAddedLibraryJarEntersForgeFamilyClasspathWhileRefusedAndFabricJarsDoNot() throws Exception {
+		Path carrier = requireCarrier();
+		Path mods = Files.createDirectories(root.resolve("mods"));
+		Path external = Files.createDirectories(root.resolve("external"));
+
+		Path libJar = Files.write(external.resolve("extra-lib.jar"), zip(Map.of(
+				"META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nFMLModType: LIBRARY\n".getBytes(StandardCharsets.UTF_8),
+				"probe/ExtraLibMarker.class", emptyClass("probe/ExtraLibMarker"))));
+		Path fabricJar = Files.write(external.resolve("extra-fabric.jar"), zip(Map.of(
+				"fabric.mod.json", "{\"schemaVersion\":1,\"id\":\"extrafabric\",\"version\":\"1.0.0\"}\n"
+						.getBytes(StandardCharsets.UTF_8))));
+		Path forgeJar = Files.write(external.resolve("extra-forge.jar"), zip(Map.of(
+				"META-INF/mods.toml", ("modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n"
+						+ "[[mods]]\nmodId=\"extraforge\"\nversion=\"1.0.0\"\n").getBytes(StandardCharsets.UTF_8))));
+		System.setProperty(TARGET_PROP, libJar.toAbsolutePath() + ";" + fabricJar.toAbsolutePath() + ";"
+				+ forgeJar.toAbsolutePath());
+
+		Map<String, byte[]> wrapper = new LinkedHashMap<>();
+		wrapper.put("META-INF/neoforge.mods.toml", toml("lib_locator_wrapper", "1.0.0").getBytes(StandardCharsets.UTF_8));
+		wrapper.put("META-INF/services/" + CANDIDATE_LOCATOR_SPI,
+				"probe.MultiPathCandidateLocator\n".getBytes(StandardCharsets.UTF_8));
+		wrapper.put("probe/MultiPathCandidateLocator.class",
+				multiPathCandidateLocatorClass("probe/MultiPathCandidateLocator"));
+		Files.write(mods.resolve("lib-locator-wrapper.jar"), zip(wrapper));
+
+		NeoEarlyLocators.configure(List.of(carrier), mcLibrariesIfPresent(), root, Side.DEDICATED_SERVER, "26.2");
+		DuplicateModArbiter.Decision decision = DuplicateModArbiter.arbitrate(mods, EnvType.SERVER);
+		List<Path> discovered = KernelBoot.discoverForgeFamilyModJars(mods, decision).jars().stream()
+				.map(p -> p.toAbsolutePath().normalize()).toList();
+
+		assertTrue(discovered.contains(libJar.toAbsolutePath().normalize()),
+				"locator-added pure library jar must enter forgeFamily.jars(): " + discovered);
+		assertFalse(discovered.contains(fabricJar.toAbsolutePath().normalize()),
+				"Fabric-owned jar added by locator must not enter forgeFamily.jars(): " + discovered);
+		assertFalse(discovered.contains(forgeJar.toAbsolutePath().normalize()),
+				"refused MinecraftForge jar added by locator must not enter forgeFamily.jars(): " + discovered);
+	}
+
+	@ExpectCaught({"EarlyLocators", "ClassProcessor"})
+	@Test
+	void attemptedButFailedStartupServicesAreNotDoubleReportedByAudit() throws Exception {
+		Path carrier = requireCarrier();
+		Path mods = Files.createDirectories(root.resolve("mods"));
+
+		Map<String, byte[]> badLocEntries = new LinkedHashMap<>();
+		badLocEntries.put("META-INF/neoforge.mods.toml", toml("bad_locator_mod", "1.0.0").getBytes(StandardCharsets.UTF_8));
+		badLocEntries.put("META-INF/services/" + CANDIDATE_LOCATOR_SPI,
+				"probe.ThrowingCandidateLocator\n".getBytes(StandardCharsets.UTF_8));
+		badLocEntries.put("probe/ThrowingCandidateLocator.class",
+				throwingCandidateLocatorClass("probe/ThrowingCandidateLocator"));
+		Path badLocJar = Files.write(mods.resolve("bad-locator.jar"), zip(badLocEntries));
+
+		Map<String, byte[]> badProvEntries = new LinkedHashMap<>();
+		badProvEntries.put("META-INF/neoforge.mods.toml", toml("bad_provider_mod", "1.0.0").getBytes(StandardCharsets.UTF_8));
+		badProvEntries.put("META-INF/services/" + PROCESSOR_PROVIDER_SPI,
+				"probe.ThrowingProcessorProvider\n".getBytes(StandardCharsets.UTF_8));
+		badProvEntries.put("probe/ThrowingProcessorProvider.class",
+				throwingProcessorProviderClass("probe/ThrowingProcessorProvider"));
+		Path badProvJar = Files.write(mods.resolve("bad-provider.jar"), zip(badProvEntries));
+
+		NeoEarlyLocators.configure(List.of(carrier), mcLibrariesIfPresent(), root, Side.DEDICATED_SERVER, "26.2");
+		DuplicateModArbiter.arbitrate(mods, EnvType.SERVER);
+
+		ModCatalog.publish(List.of(
+				new ModCatalog.Entry(Ecosystem.NEOFORGE, "bad_provider_mod", "bad_provider_mod", "1.0.0", "",
+						List.of(), "bad-provider.jar", "", "")));
+
+		try (ForbricClassLoader loader = new ForbricClassLoader(
+				new URL[] {badProvJar.toUri().toURL(), carrier.toUri().toURL()},
+				LoggingStandIns.over(NeoEarlyLocatorsTest.class.getClassLoader()))) {
+			NeoGuestClassProcessors.discover(loader, List.of(badProvJar), j -> true);
+		}
+		NeoEarlyLocators.applyFailures();
+		NeoGuestClassProcessors.applyFailures();
+
+		assertEquals(List.of(), NeoStartupServiceAudit.report(List.of(badLocJar, badProvJar), j -> true),
+				"attempted-but-failed startup services must not be double-reported as 'does not run'");
+		ModCatalog.Entry provRow = ModCatalog.everything().stream()
+				.filter(e -> "bad_provider_mod".equals(e.modId())).findFirst().orElseThrow();
+		assertEquals(ModCatalog.Status.DEGRADED, provRow.status());
+		assertFalse(provRow.statusDetail().contains("Forbric does not run"), provRow.statusDetail());
+	}
+
+	@Test
+	void launchContextReportsRealCarrierVersionOnceEcosystemVersionsRecorded() throws Exception {
+		Path carrier = requireCarrier();
+		Path mods = Files.createDirectories(root.resolve("mods"));
+
+		net.forbric.kernel.metadata.forge.EcosystemVersions.record(List.of(carrier));
+		String expectedNeo = net.forbric.kernel.metadata.forge.EcosystemVersions.provided("neoforge");
+		assertNotNull(expectedNeo, "staged carrier must record a real neoforge version");
+
+		Map<String, byte[]> wrapper = new LinkedHashMap<>();
+		wrapper.put("META-INF/neoforge.mods.toml", toml("ver_wrapper", "1.0.0").getBytes(StandardCharsets.UTF_8));
+		wrapper.put("META-INF/services/" + CANDIDATE_LOCATOR_SPI,
+				"probe.VersionReadingLocator\n".getBytes(StandardCharsets.UTF_8));
+		wrapper.put("probe/VersionReadingLocator.class",
+				versionReadingLocatorClass("probe/VersionReadingLocator"));
+		Files.write(mods.resolve("ver-wrapper.jar"), zip(wrapper));
+
+		NeoEarlyLocators.configure(List.of(carrier), mcLibrariesIfPresent(), root, Side.DEDICATED_SERVER, "26.2");
+		DuplicateModArbiter.arbitrate(mods, EnvType.SERVER);
+
+		assertEquals(expectedNeo, System.getProperty(VERSION_PROP),
+				"ILaunchContext.getVersions().neoForgeVersion() must report the recorded carrier version");
+	}
+
+	@Test
+	void classProcessorProviderSeesSeededFmlPaths() throws Exception {
+		Path carrier = requireCarrier();
+		Path mods = Files.createDirectories(root.resolve("mods"));
+
+		Map<String, byte[]> entries = new LinkedHashMap<>();
+		entries.put("META-INF/neoforge.mods.toml", toml("pathsprov", "1.0.0").getBytes(StandardCharsets.UTF_8));
+		entries.put("META-INF/services/" + PROCESSOR_PROVIDER_SPI,
+				"probe.FmlPathsReadingProvider\n".getBytes(StandardCharsets.UTF_8));
+		entries.put("probe/FmlPathsReadingProvider.class",
+				fmlPathsReadingProviderClass("probe/FmlPathsReadingProvider"));
+		Path modJar = Files.write(mods.resolve("pathsprov.jar"), zip(entries));
+
+		List<URL> libUrls = new ArrayList<>();
+		for (Path lib : mcLibrariesIfPresent()) libUrls.add(lib.toUri().toURL());
+		try (URLClassLoader libParent = new URLClassLoader(libUrls.toArray(URL[]::new),
+						NeoEarlyLocatorsTest.class.getClassLoader());
+				ForbricClassLoader loader = new ForbricClassLoader(
+						new URL[] {modJar.toUri().toURL(), carrier.toUri().toURL()}, libParent)) {
+			PassiveSeeder.seedNeoForgePaths(loader, root);
+			NeoGuestClassProcessors.discover(loader, List.of(modJar), j -> true);
+			assertEquals(root.toAbsolutePath().normalize().toString(), System.getProperty(GAMEDIR_PROP),
+					"ClassProcessorProvider.createProcessors() must see FMLPaths.GAMEDIR seeded before discovery");
+		}
+	}
+
+	@Test
 	void classlessModUnderNonPlatformLanguageGetsContainerOnlyWhenLanguageLoaderPresent() throws Exception {
 		assertFalse(KernelModLoader.getsAContainer(Ecosystem.NEOFORGE, "klf"),
 				"without a klf IModLanguageLoader jar present, classless klf mods must not get a container");
@@ -542,6 +841,13 @@ class NeoEarlyLocatorsTest {
 
 	private static byte[] classProcessorClass(String internalName, String ns, String path, String hintName,
 			String token, boolean shouldThrow) {
+		return classProcessorClass(internalName, ns, path, hintName, token, shouldThrow,
+				List.of(), List.of(), "SIMPLE_REWRITE", "probe/TargetBean");
+	}
+
+	private static byte[] classProcessorClass(String internalName, String ns, String path, String hintName,
+			String token, boolean shouldThrow, List<String> runsBeforeSpecs, List<String> runsAfterSpecs,
+			String computeFlagsName, String targetPrefix) {
 		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES) {
 			@Override
 			protected String getCommonSuperClass(String a, String b) {
@@ -574,6 +880,9 @@ class NeoEarlyLocatorsTest {
 		hint.visitMaxs(0, 0);
 		hint.visitEnd();
 
+		if (!runsBeforeSpecs.isEmpty()) emitProcessorNameSetMethod(cw, "runsBefore", runsBeforeSpecs);
+		if (!runsAfterSpecs.isEmpty()) emitProcessorNameSetMethod(cw, "runsAfter", runsAfterSpecs);
+
 		MethodVisitor handles = cw.visitMethod(Opcodes.ACC_PUBLIC, "handlesClass",
 				"(Lnet/neoforged/neoforgespi/transformation/ClassProcessor$SelectionContext;)Z", null, null);
 		handles.visitCode();
@@ -583,8 +892,8 @@ class NeoEarlyLocatorsTest {
 				"type", "()Lorg/objectweb/asm/Type;", false);
 		handles.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "org/objectweb/asm/Type",
 				"getInternalName", "()Ljava/lang/String;", false);
-		handles.visitLdcInsn("probe/TargetBean");
-		handles.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false);
+		handles.visitLdcInsn(targetPrefix);
+		handles.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false);
 		handles.visitInsn(Opcodes.IRETURN);
 		handles.visitMaxs(0, 0);
 		handles.visitEnd();
@@ -628,11 +937,250 @@ class NeoEarlyLocatorsTest {
 			process.visitInsn(Opcodes.POP);
 			process.visitLabel(done);
 			process.visitFieldInsn(Opcodes.GETSTATIC, "net/neoforged/neoforgespi/transformation/ClassProcessor$ComputeFlags",
-					"SIMPLE_REWRITE", "Lnet/neoforged/neoforgespi/transformation/ClassProcessor$ComputeFlags;");
+					computeFlagsName, "Lnet/neoforged/neoforgespi/transformation/ClassProcessor$ComputeFlags;");
 			process.visitInsn(Opcodes.ARETURN);
 		}
 		process.visitMaxs(0, 0);
 		process.visitEnd();
+
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static void emitProcessorNameSetMethod(ClassWriter cw, String methodName, List<String> specs) {
+		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, methodName, "()Ljava/util/Set;", null, null);
+		mv.visitCode();
+		mv.visitTypeInsn(Opcodes.NEW, "java/util/HashSet");
+		mv.visitInsn(Opcodes.DUP);
+		mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "()V", false);
+		mv.visitVarInsn(Opcodes.ASTORE, 1);
+		for (String spec : specs) {
+			mv.visitVarInsn(Opcodes.ALOAD, 1);
+			if ("MIXIN".equals(spec)) {
+				mv.visitFieldInsn(Opcodes.GETSTATIC,
+						"net/neoforged/neoforgespi/transformation/ClassProcessorIds",
+						"MIXIN", "Lnet/neoforged/neoforgespi/transformation/ProcessorName;");
+			} else {
+				String[] parts = spec.split(":", 2);
+				mv.visitTypeInsn(Opcodes.NEW, "net/neoforged/neoforgespi/transformation/ProcessorName");
+				mv.visitInsn(Opcodes.DUP);
+				mv.visitLdcInsn(parts[0]);
+				mv.visitLdcInsn(parts[1]);
+				mv.visitMethodInsn(Opcodes.INVOKESPECIAL,
+						"net/neoforged/neoforgespi/transformation/ProcessorName",
+						"<init>", "(Ljava/lang/String;Ljava/lang/String;)V", false);
+			}
+			mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/Set", "add", "(Ljava/lang/Object;)Z", true);
+			mv.visitInsn(Opcodes.POP);
+		}
+		mv.visitVarInsn(Opcodes.ALOAD, 1);
+		mv.visitInsn(Opcodes.ARETURN);
+		mv.visitMaxs(0, 0);
+		mv.visitEnd();
+	}
+
+	private static byte[] arrayMergeBeanClass(String internalName) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+		emitDefaultCtor(cw);
+
+		// public static Object[] choose(boolean flag, String[] a, Object[] b) { return flag ? a : b; }
+		MethodVisitor m1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "choose",
+				"(Z[Ljava/lang/String;[Ljava/lang/Object;)[Ljava/lang/Object;", null, null);
+		m1.visitCode();
+		org.objectweb.asm.Label else1 = new org.objectweb.asm.Label();
+		org.objectweb.asm.Label join1 = new org.objectweb.asm.Label();
+		m1.visitVarInsn(Opcodes.ILOAD, 0);
+		m1.visitJumpInsn(Opcodes.IFEQ, else1);
+		m1.visitVarInsn(Opcodes.ALOAD, 1);
+		m1.visitJumpInsn(Opcodes.GOTO, join1);
+		m1.visitLabel(else1);
+		m1.visitVarInsn(Opcodes.ALOAD, 2);
+		m1.visitLabel(join1);
+		m1.visitInsn(Opcodes.ARETURN);
+		m1.visitMaxs(0, 0);
+		m1.visitEnd();
+
+		// public static Object[][] choose2d(boolean flag, String[][] a, Object[][] b) { return flag ? a : b; }
+		MethodVisitor m2 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "choose2d",
+				"(Z[[Ljava/lang/String;[[Ljava/lang/Object;)[[Ljava/lang/Object;", null, null);
+		m2.visitCode();
+		org.objectweb.asm.Label else2 = new org.objectweb.asm.Label();
+		org.objectweb.asm.Label join2 = new org.objectweb.asm.Label();
+		m2.visitVarInsn(Opcodes.ILOAD, 0);
+		m2.visitJumpInsn(Opcodes.IFEQ, else2);
+		m2.visitVarInsn(Opcodes.ALOAD, 1);
+		m2.visitJumpInsn(Opcodes.GOTO, join2);
+		m2.visitLabel(else2);
+		m2.visitVarInsn(Opcodes.ALOAD, 2);
+		m2.visitLabel(join2);
+		m2.visitInsn(Opcodes.ARETURN);
+		m2.visitMaxs(0, 0);
+		m2.visitEnd();
+
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static byte[] multiPathCandidateLocatorClass(String internalName) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES) {
+			@Override
+			protected String getCommonSuperClass(String a, String b) {
+				return "java/lang/Object";
+			}
+		};
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+				new String[] {"net/neoforged/neoforgespi/locating/IModFileCandidateLocator"});
+		emitDefaultCtor(cw);
+
+		MethodVisitor find = cw.visitMethod(Opcodes.ACC_PUBLIC, "findCandidates",
+				"(Lnet/neoforged/neoforgespi/ILaunchContext;Lnet/neoforged/neoforgespi/locating/IDiscoveryPipeline;)V",
+				null, null);
+		find.visitCode();
+		// String[] parts = System.getProperty(TARGET_PROP).split(";");
+		find.visitLdcInsn(TARGET_PROP);
+		find.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperty",
+				"(Ljava/lang/String;)Ljava/lang/String;", false);
+		find.visitLdcInsn(";");
+		find.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "split",
+				"(Ljava/lang/String;)[Ljava/lang/String;", false);
+		find.visitVarInsn(Opcodes.ASTORE, 3);
+		find.visitInsn(Opcodes.ICONST_0);
+		find.visitVarInsn(Opcodes.ISTORE, 4);
+		org.objectweb.asm.Label loop = new org.objectweb.asm.Label();
+		org.objectweb.asm.Label end = new org.objectweb.asm.Label();
+		find.visitLabel(loop);
+		find.visitVarInsn(Opcodes.ILOAD, 4);
+		find.visitVarInsn(Opcodes.ALOAD, 3);
+		find.visitInsn(Opcodes.ARRAYLENGTH);
+		find.visitJumpInsn(Opcodes.IF_ICMPGE, end);
+		find.visitVarInsn(Opcodes.ALOAD, 2);
+		find.visitVarInsn(Opcodes.ALOAD, 3);
+		find.visitVarInsn(Opcodes.ILOAD, 4);
+		find.visitInsn(Opcodes.AALOAD);
+		find.visitInsn(Opcodes.ICONST_0);
+		find.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/String");
+		find.visitMethodInsn(Opcodes.INVOKESTATIC, "java/nio/file/Path", "of",
+				"(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", true);
+		find.visitFieldInsn(Opcodes.GETSTATIC, "net/neoforged/neoforgespi/locating/ModFileDiscoveryAttributes",
+				"DEFAULT", "Lnet/neoforged/neoforgespi/locating/ModFileDiscoveryAttributes;");
+		find.visitFieldInsn(Opcodes.GETSTATIC, "net/neoforged/neoforgespi/locating/IncompatibleFileReporting",
+				"WARN_ALWAYS", "Lnet/neoforged/neoforgespi/locating/IncompatibleFileReporting;");
+		find.visitMethodInsn(Opcodes.INVOKEINTERFACE, "net/neoforged/neoforgespi/locating/IDiscoveryPipeline",
+				"addPath",
+				"(Ljava/nio/file/Path;Lnet/neoforged/neoforgespi/locating/ModFileDiscoveryAttributes;"
+						+ "Lnet/neoforged/neoforgespi/locating/IncompatibleFileReporting;)Ljava/util/Optional;",
+				true);
+		find.visitInsn(Opcodes.POP);
+		find.visitIincInsn(4, 1);
+		find.visitJumpInsn(Opcodes.GOTO, loop);
+		find.visitLabel(end);
+		find.visitInsn(Opcodes.RETURN);
+		find.visitMaxs(0, 0);
+		find.visitEnd();
+
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static byte[] throwingCandidateLocatorClass(String internalName) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+				new String[] {"net/neoforged/neoforgespi/locating/IModFileCandidateLocator"});
+		emitDefaultCtor(cw);
+
+		MethodVisitor find = cw.visitMethod(Opcodes.ACC_PUBLIC, "findCandidates",
+				"(Lnet/neoforged/neoforgespi/ILaunchContext;Lnet/neoforged/neoforgespi/locating/IDiscoveryPipeline;)V",
+				null, null);
+		find.visitCode();
+		find.visitTypeInsn(Opcodes.NEW, "java/lang/IllegalStateException");
+		find.visitInsn(Opcodes.DUP);
+		find.visitLdcInsn("synthetic locator failure");
+		find.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/IllegalStateException",
+				"<init>", "(Ljava/lang/String;)V", false);
+		find.visitInsn(Opcodes.ATHROW);
+		find.visitMaxs(0, 0);
+		find.visitEnd();
+
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static byte[] throwingProcessorProviderClass(String internalName) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+				new String[] {"net/neoforged/neoforgespi/transformation/ClassProcessorProvider"});
+		emitDefaultCtor(cw);
+
+		MethodVisitor create = cw.visitMethod(Opcodes.ACC_PUBLIC, "createProcessors",
+				"(Lnet/neoforged/neoforgespi/transformation/ClassProcessorProvider$Context;"
+						+ "Lnet/neoforged/neoforgespi/transformation/ClassProcessorProvider$Collector;)V",
+				null, null);
+		create.visitCode();
+		create.visitTypeInsn(Opcodes.NEW, "java/lang/IllegalStateException");
+		create.visitInsn(Opcodes.DUP);
+		create.visitLdcInsn("synthetic provider failure");
+		create.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/IllegalStateException",
+				"<init>", "(Ljava/lang/String;)V", false);
+		create.visitInsn(Opcodes.ATHROW);
+		create.visitMaxs(0, 0);
+		create.visitEnd();
+
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static byte[] versionReadingLocatorClass(String internalName) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+				new String[] {"net/neoforged/neoforgespi/locating/IModFileCandidateLocator"});
+		emitDefaultCtor(cw);
+
+		MethodVisitor find = cw.visitMethod(Opcodes.ACC_PUBLIC, "findCandidates",
+				"(Lnet/neoforged/neoforgespi/ILaunchContext;Lnet/neoforged/neoforgespi/locating/IDiscoveryPipeline;)V",
+				null, null);
+		find.visitCode();
+		find.visitLdcInsn(VERSION_PROP);
+		find.visitVarInsn(Opcodes.ALOAD, 1);
+		find.visitMethodInsn(Opcodes.INVOKEINTERFACE, "net/neoforged/neoforgespi/ILaunchContext",
+				"getVersions", "()Lnet/neoforged/fml/loading/VersionInfo;", true);
+		find.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "net/neoforged/fml/loading/VersionInfo",
+				"neoForgeVersion", "()Ljava/lang/String;", false);
+		find.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "setProperty",
+				"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", false);
+		find.visitInsn(Opcodes.POP);
+		find.visitInsn(Opcodes.RETURN);
+		find.visitMaxs(0, 0);
+		find.visitEnd();
+
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static byte[] fmlPathsReadingProviderClass(String internalName) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+				new String[] {"net/neoforged/neoforgespi/transformation/ClassProcessorProvider"});
+		emitDefaultCtor(cw);
+
+		MethodVisitor create = cw.visitMethod(Opcodes.ACC_PUBLIC, "createProcessors",
+				"(Lnet/neoforged/neoforgespi/transformation/ClassProcessorProvider$Context;"
+						+ "Lnet/neoforged/neoforgespi/transformation/ClassProcessorProvider$Collector;)V",
+				null, null);
+		create.visitCode();
+		create.visitLdcInsn(GAMEDIR_PROP);
+		create.visitFieldInsn(Opcodes.GETSTATIC, "net/neoforged/fml/loading/FMLPaths",
+				"GAMEDIR", "Lnet/neoforged/fml/loading/FMLPaths;");
+		create.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "net/neoforged/fml/loading/FMLPaths",
+				"get", "()Ljava/nio/file/Path;", false);
+		create.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/nio/file/Path",
+				"toString", "()Ljava/lang/String;", true);
+		create.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "setProperty",
+				"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", false);
+		create.visitInsn(Opcodes.POP);
+		create.visitInsn(Opcodes.RETURN);
+		create.visitMaxs(0, 0);
+		create.visitEnd();
 
 		cw.visitEnd();
 		return cw.toByteArray();

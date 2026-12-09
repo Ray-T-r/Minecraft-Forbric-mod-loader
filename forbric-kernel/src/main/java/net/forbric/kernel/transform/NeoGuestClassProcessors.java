@@ -84,14 +84,15 @@ public final class NeoGuestClassProcessors {
 	public static final String PROVIDER_SPI = "net.neoforged.neoforgespi.transformation.ClassProcessorProvider";
 	public static final List<String> SERVICES = List.of(PROCESSOR_SPI, PROVIDER_SPI);
 
-	private static final String MIXIN_ID = "fml:mixin";
+	private static final String DEFAULT_MIXIN_ID = "neoforge:mixin";
 	private static final BiConsumer<String, String[]> NO_AUDIT = (a, b) -> { };
 
 	private record Failure(Path jar, String name, String detail) {
 	}
 
 	private static final Set<String> EXECUTED_SERVICES = ConcurrentHashMap.newKeySet();
-	private static final List<Failure> FAILURES = Collections.synchronizedList(new ArrayList<>());
+	private static final Set<String> FAILED_SERVICES = ConcurrentHashMap.newKeySet();
+	private static final Map<String, Failure> FAILURES = new ConcurrentHashMap<>();
 
 	private final List<GuestProcessorTransformer> preMixin;
 	private final List<GuestProcessorTransformer> postMixin;
@@ -108,6 +109,7 @@ public final class NeoGuestClassProcessors {
 	/** Clears recorded execution and failure state: at boot start and for tests. */
 	public static void reset() {
 		EXECUTED_SERVICES.clear();
+		FAILED_SERVICES.clear();
 		FAILURES.clear();
 	}
 
@@ -116,19 +118,38 @@ public final class NeoGuestClassProcessors {
 		return jar != null && spi != null && EXECUTED_SERVICES.contains(serviceKey(jar, spi));
 	}
 
+	/** Whether {@code spi} on {@code jar} was attempted and failed (and therefore already attributed). */
+	public static boolean failed(Path jar, String spi) {
+		return jar != null && spi != null && FAILED_SERVICES.contains(serviceKey(jar, spi));
+	}
+
+	/** Number of distinct {@code (jar, processor)} failures currently recorded (test helper). */
+	static int failureCount() {
+		return FAILURES.size();
+	}
+
+	/**
+	 * Records a failure deduplicated by {@code (key(jar), name)} and immediately attributes it to {@link ModCatalog}
+	 * when already published. Returns {@code true} only for the first failure of that key.
+	 */
+	private static boolean recordFailure(Path jar, String name, String detail) {
+		Path norm = key(jar);
+		Failure failure = new Failure(norm, name, detail);
+		if (FAILURES.putIfAbsent(norm + "\0" + name, failure) != null) return false;
+		attributeFailure(failure);
+		return true;
+	}
+
+	private static void attributeFailure(Failure failure) {
+		KernelModCatalog.markByJar(String.valueOf(failure.jar().getFileName()), ModCatalog.Status.DEGRADED,
+				"its NeoForge ClassProcessor " + failure.name() + " failed: " + failure.detail());
+	}
+
 	/** Marks any jars whose class processor failed to initialize or transform as DEGRADED on {@link ModCatalog}. */
 	public static void applyFailures() {
-		List<Failure> snapshot;
-		synchronized (FAILURES) {
-			if (FAILURES.isEmpty()) return;
-			snapshot = List.copyOf(FAILURES);
-		}
-		Set<String> marked = new HashSet<>();
-		for (Failure failure : snapshot) {
-			String key = key(failure.jar()) + "\0" + failure.name();
-			if (!marked.add(key)) continue;
-			KernelModCatalog.markByJar(String.valueOf(failure.jar().getFileName()), ModCatalog.Status.DEGRADED,
-					"its NeoForge ClassProcessor " + failure.name() + " failed: " + failure.detail());
+		if (FAILURES.isEmpty()) return;
+		for (Failure failure : FAILURES.values()) {
+			attributeFailure(failure);
 		}
 	}
 
@@ -231,9 +252,10 @@ public final class NeoGuestClassProcessors {
 				EXECUTED_SERVICES.add(serviceKey(decl.jar(), PROVIDER_SPI));
 			} catch (Throwable failed) {
 				Throwable cause = unwrap(failed);
+				FAILED_SERVICES.add(serviceKey(decl.jar(), PROVIDER_SPI));
+				recordFailure(decl.jar(), decl.className(), String.valueOf(cause));
 				Caught.warn(cause, "[Forbric/ClassProcessor] ClassProcessorProvider %s from %s failed",
 						decl.className(), decl.jar().getFileName());
-				FAILURES.add(new Failure(decl.jar(), decl.className(), String.valueOf(cause)));
 			}
 		}
 
@@ -246,15 +268,18 @@ public final class NeoGuestClassProcessors {
 				}
 				Object proc = cls.getDeclaredConstructor().newInstance();
 				CollectedProcessor cp = inspect(decl.jar(), proc, spi, collected.size());
-				if (cp != null && seenProcessorNames.add(cp.id())) {
-					collected.add(cp);
+				if (cp != null) {
+					if (seenProcessorNames.add(cp.id())) collected.add(cp);
+					EXECUTED_SERVICES.add(serviceKey(decl.jar(), PROCESSOR_SPI));
+				} else {
+					FAILED_SERVICES.add(serviceKey(decl.jar(), PROCESSOR_SPI));
 				}
-				EXECUTED_SERVICES.add(serviceKey(decl.jar(), PROCESSOR_SPI));
 			} catch (Throwable failed) {
 				Throwable cause = unwrap(failed);
+				FAILED_SERVICES.add(serviceKey(decl.jar(), PROCESSOR_SPI));
+				recordFailure(decl.jar(), decl.className(), String.valueOf(cause));
 				Caught.warn(cause, "[Forbric/ClassProcessor] ClassProcessor %s from %s failed to instantiate",
 						decl.className(), decl.jar().getFileName());
-				FAILURES.add(new Failure(decl.jar(), decl.className(), String.valueOf(cause)));
 			}
 		}
 
@@ -263,7 +288,7 @@ public final class NeoGuestClassProcessors {
 		}
 
 		// 3. Split pre-Mixin vs post-Mixin and topologically sort each partition per FML rules.
-		Set<String> postIds = determinePostMixin(collected);
+		Set<String> postIds = determinePostMixin(collected, spi.mixinId());
 		List<CollectedProcessor> preList = new ArrayList<>();
 		List<CollectedProcessor> postList = new ArrayList<>();
 		for (CollectedProcessor cp : collected) {
@@ -299,11 +324,18 @@ public final class NeoGuestClassProcessors {
 	/** Registers all pre-Mixin guest class processors into {@link TransformPhase#COREMOD}. */
 	public void registerPreMixin(TransformChain chain) {
 		if (chain == null || preMixin.isEmpty()) return;
+		String previous = null;
 		for (int i = 0; i < preMixin.size(); i++) {
-			// Negative base for EARLY, 0+ for DEFAULT, preserving exact FML topological order via sortIndex.
+			// Monotonic sortIndex + explicit predepends chaining preserves sortProcessors()'s exact topological order
+			// even when a DEFAULT processor declares runsBefore an EARLY processor.
 			GuestProcessorTransformer t = preMixin.get(i);
-			int sortIndex = (t.orderingRank() < 0 ? -1000 : 100) + i;
-			chain.register(TransformPhase.COREMOD, t, sortIndex);
+			int sortIndex = 100 + i;
+			if (previous == null) {
+				chain.register(TransformPhase.COREMOD, t, sortIndex);
+			} else {
+				chain.register(TransformPhase.COREMOD, t, sortIndex, previous);
+			}
+			previous = t.name();
 		}
 	}
 
@@ -367,7 +399,7 @@ public final class NeoGuestClassProcessors {
 			Throwable cause = unwrap(failed);
 			Caught.warn(cause, "[Forbric/ClassProcessor] could not inspect ClassProcessor %s from %s",
 					proc.getClass().getName(), jar.getFileName());
-			FAILURES.add(new Failure(jar, proc.getClass().getName(), String.valueOf(cause)));
+			recordFailure(jar, proc.getClass().getName(), String.valueOf(cause));
 			return null;
 		}
 	}
@@ -380,14 +412,14 @@ public final class NeoGuestClassProcessors {
 	}
 
 	/**
-	 * Processors with {@code OrderingHint.LATE} or {@code runsAfter(fml:mixin)}, plus any processor constrained to run
-	 * after one of them (unless explicitly constrained {@code runsBefore(fml:mixin)}).
+	 * Processors with {@code OrderingHint.LATE} or {@code runsAfter(ClassProcessorIds.MIXIN)}, plus any processor
+	 * constrained to run after one of them (unless explicitly constrained {@code runsBefore(ClassProcessorIds.MIXIN)}).
 	 */
-	private static Set<String> determinePostMixin(List<CollectedProcessor> all) {
+	private static Set<String> determinePostMixin(List<CollectedProcessor> all, String mixinId) {
 		Set<String> post = new LinkedHashSet<>();
 		for (CollectedProcessor cp : all) {
-			if (cp.runsBefore().contains(MIXIN_ID)) continue;
-			if (cp.orderingRank() > 0 || cp.runsAfter().contains(MIXIN_ID)) {
+			if (cp.runsBefore().contains(mixinId)) continue;
+			if (cp.orderingRank() > 0 || cp.runsAfter().contains(mixinId)) {
 				post.add(cp.id());
 			}
 		}
@@ -395,7 +427,7 @@ public final class NeoGuestClassProcessors {
 		while (changed) {
 			changed = false;
 			for (CollectedProcessor cp : all) {
-				if (post.contains(cp.id()) || cp.runsBefore().contains(MIXIN_ID)) continue;
+				if (post.contains(cp.id()) || cp.runsBefore().contains(mixinId)) continue;
 				boolean afterPost = cp.runsAfter().stream().anyMatch(post::contains);
 				if (!afterPost) {
 					for (CollectedProcessor other : all) {
@@ -496,9 +528,9 @@ public final class NeoGuestClassProcessors {
 				spi.link().invoke(cp.instance(), linkCtx);
 			} catch (Throwable failed) {
 				Throwable cause = unwrap(failed);
+				recordFailure(cp.jar(), cp.id(), "link failed: " + cause);
 				Caught.warn(cause, "[Forbric/ClassProcessor] link() failed for %s from %s",
 						cp.id(), cp.jar().getFileName());
-				FAILURES.add(new Failure(cp.jar(), cp.id(), "link failed: " + cause));
 			}
 		}
 	}
@@ -514,10 +546,6 @@ public final class NeoGuestClassProcessors {
 			this.meta = meta;
 			this.spi = spi;
 			this.gameLoader = gameLoader;
-		}
-
-		int orderingRank() {
-			return meta.orderingRank();
 		}
 
 		@Override
@@ -547,9 +575,12 @@ public final class NeoGuestClassProcessors {
 				return writer.toByteArray();
 			} catch (Throwable failed) {
 				Throwable cause = unwrap(failed);
+				if (!recordFailure(meta.jar(), meta.id(), "on " + className + ": " + cause)) {
+					Caught.expected(cause);
+					return classBytes;
+				}
 				Caught.warn(cause, "[Forbric/ClassProcessor] %s (from %s) failed on %s — leaving class unchanged",
 						meta.id(), meta.jar().getFileName(), className);
-				FAILURES.add(new Failure(meta.jar(), meta.id(), "on " + className + ": " + cause));
 				return classBytes;
 			} finally {
 				active.set(Boolean.FALSE);
@@ -569,10 +600,19 @@ public final class NeoGuestClassProcessors {
 
 	/**
 	 * {@link ClassWriter} for {@code COMPUTE_FRAMES} that resolves supertype hierarchies from class resources instead
-	 * of calling {@code Class.forName}, avoiding recursive class loading during transformation.
+	 * of calling {@code Class.forName}, avoiding recursive class loading during transformation. Handles array
+	 * dimensions/element types and bounds both cycles and traversal depth.
 	 */
-	private static final class ResourceClassWriter extends ClassWriter {
+	static final class ResourceClassWriter extends ClassWriter {
+		private static final int MAX_HIERARCHY_DEPTH = 64;
+		private static final int MAX_ARRAY_DEPTH = 255;
+		private static final int MAX_INTERFACE_VISITS = 256;
+
+		private record Header(String superName, boolean isInterface, String[] interfaces) {
+		}
+
 		private final ClassLoader loader;
+		private final Map<String, Header> headers = new HashMap<>();
 
 		ResourceClassWriter(int flags, ClassLoader loader) {
 			super(flags);
@@ -581,34 +621,104 @@ public final class NeoGuestClassProcessors {
 
 		@Override
 		protected String getCommonSuperClass(String type1, String type2) {
+			return commonSuperClass(type1, type2, 0);
+		}
+
+		private String commonSuperClass(String type1, String type2, int arrayDepth) {
 			if (type1.equals(type2)) return type1;
 			if ("java/lang/Object".equals(type1) || "java/lang/Object".equals(type2)) return "java/lang/Object";
-			Set<String> ancestors = new HashSet<>();
-			String cur = type1;
-			while (cur != null) {
-				ancestors.add(cur);
-				if (cur.equals(type2)) return type2;
-				cur = superNameOf(cur);
+			if (arrayDepth >= MAX_ARRAY_DEPTH) return "java/lang/Object";
+
+			boolean a1 = type1.startsWith("[");
+			boolean a2 = type2.startsWith("[");
+			if (a1 || a2) {
+				if (a1 && a2) {
+					String c1 = component(type1);
+					String c2 = component(type2);
+					if (c1 != null && c2 != null) {
+						String shared = commonSuperClass(c1, c2, arrayDepth + 1);
+						return shared.startsWith("[") ? "[" + shared : "[L" + shared + ";";
+					}
+					return "java/lang/Object";
+				}
+				String other = a1 ? type2 : type1;
+				if ("java/lang/Cloneable".equals(other) || "java/io/Serializable".equals(other)) return other;
+				return "java/lang/Object";
 			}
-			cur = type2;
-			while (cur != null) {
-				if (ancestors.contains(cur)) return cur;
-				cur = superNameOf(cur);
+
+			Header h1 = header(type1);
+			Header h2 = header(type2);
+			if (h1.isInterface() || h2.isInterface()) {
+				if (h1.isInterface() && implementsInterface(type2, type1)) return type1;
+				if (h2.isInterface() && implementsInterface(type1, type2)) return type2;
+				return "java/lang/Object";
+			}
+
+			Set<String> ancestors = new LinkedHashSet<>(chain(type2));
+			for (String candidate : chain(type1)) {
+				if (ancestors.contains(candidate)) return candidate;
 			}
 			return "java/lang/Object";
 		}
 
-		private String superNameOf(String internalName) {
-			if ("java/lang/Object".equals(internalName)) return null;
-			try (InputStream in = loader.getResourceAsStream(internalName + ".class")) {
-				if (in == null) return "java/lang/Object";
-				ClassReader cr = new ClassReader(in.readAllBytes());
-				if ((cr.getAccess() & Opcodes.ACC_INTERFACE) != 0) return "java/lang/Object";
-				return cr.getSuperName();
-			} catch (IOException | RuntimeException unreadable) {
-				Caught.expected(unreadable);
-				return "java/lang/Object";
+		private static String component(String array) {
+			String element = array.substring(1);
+			return element.startsWith("[") ? element
+					: element.startsWith("L") && element.endsWith(";") ? element.substring(1, element.length() - 1) : null;
+		}
+
+		private List<String> chain(String type) {
+			List<String> out = new ArrayList<>();
+			Set<String> seen = new HashSet<>();
+			String current = type;
+			for (int hop = 0; current != null && hop < MAX_HIERARCHY_DEPTH; hop++) {
+				if (!seen.add(current)) return List.of();
+				out.add(current);
+				if ("java/lang/Object".equals(current)) return out;
+				Header h = header(current);
+				if (h.isInterface()) {
+					out.add("java/lang/Object");
+					return out;
+				}
+				current = h.superName();
 			}
+			return out;
+		}
+
+		private boolean implementsInterface(String type, String targetInterface) {
+			java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+			Set<String> seen = new HashSet<>();
+			queue.add(type);
+			int visits = 0;
+			while (!queue.isEmpty() && visits < MAX_INTERFACE_VISITS) {
+				String cur = queue.poll();
+				if (cur == null || !seen.add(cur)) continue;
+				visits++;
+				if (cur.equals(targetInterface)) return true;
+				if ("java/lang/Object".equals(cur)) continue;
+				Header h = header(cur);
+				if (h.superName() != null && !seen.contains(h.superName())) queue.add(h.superName());
+				for (String iface : h.interfaces()) {
+					if (iface != null && !seen.contains(iface)) queue.add(iface);
+				}
+			}
+			return false;
+		}
+
+		private Header header(String internalName) {
+			return headers.computeIfAbsent(internalName, name -> {
+				if ("java/lang/Object".equals(name)) return new Header(null, false, new String[0]);
+				try (InputStream in = loader.getResourceAsStream(name + ".class")) {
+					if (in == null) return new Header("java/lang/Object", false, new String[0]);
+					ClassReader cr = new ClassReader(in.readAllBytes());
+					String[] ifaces = cr.getInterfaces();
+					return new Header(cr.getSuperName(), (cr.getAccess() & Opcodes.ACC_INTERFACE) != 0,
+							ifaces == null ? new String[0] : ifaces);
+				} catch (IOException | RuntimeException unreadable) {
+					Caught.expected(unreadable);
+					return new Header("java/lang/Object", false, new String[0]);
+				}
+			});
 		}
 	}
 
@@ -630,7 +740,8 @@ public final class NeoGuestClassProcessors {
 			Constructor<?> transformationContextCtor,
 			Constructor<?> afterProcessingContextCtor,
 			Constructor<?> linkContextCtor,
-			Class<?> bytecodeProviderCls) {
+			Class<?> bytecodeProviderCls,
+			String mixinId) {
 
 		static SpiHandle resolve(ClassLoader gameLoader) {
 			try {
@@ -658,6 +769,15 @@ public final class NeoGuestClassProcessors {
 				} catch (ClassNotFoundException | NoSuchMethodException absent) {
 					Caught.expected(absent);
 				}
+				String mixinId = DEFAULT_MIXIN_ID;
+				try {
+					Class<?> idsCls = Class.forName(
+							"net.neoforged.neoforgespi.transformation.ClassProcessorIds", true, gameLoader);
+					Object mixin = idsCls.getField("MIXIN").get(null);
+					if (mixin != null) mixinId = String.valueOf(mixin);
+				} catch (Throwable absent) {
+					Caught.expected(absent);
+				}
 				return new SpiHandle(
 						processor,
 						provider,
@@ -676,7 +796,8 @@ public final class NeoGuestClassProcessors {
 						txCtx.getConstructor(Type.class, ClassNode.class, boolean.class, BiConsumer.class, Supplier.class),
 						afterCtx == null ? null : afterCtx.getConstructor(Type.class),
 						linkCtx == null ? null : linkCtx.getConstructor(SequencedMap.class, bcProv),
-						bcProv);
+						bcProv,
+						mixinId);
 			} catch (ClassNotFoundException | NoSuchMethodException | LinkageError absent) {
 				Caught.expected(absent);
 				return null;

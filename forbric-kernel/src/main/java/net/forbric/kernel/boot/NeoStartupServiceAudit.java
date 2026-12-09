@@ -72,7 +72,10 @@ public final class NeoStartupServiceAudit {
 		for (Path jar : topLevelJars) {
 			if (jar == null || !neoForge.test(jar)) continue;
 			List<String> services = EarlyServiceJars.listed(jar, UNRUN).stream()
-					.filter(spi -> !NeoEarlyLocators.executed(jar, spi) && !NeoGuestClassProcessors.executed(jar, spi))
+					.filter(spi -> !NeoEarlyLocators.executed(jar, spi)
+							&& !NeoEarlyLocators.failed(jar, spi)
+							&& !NeoGuestClassProcessors.executed(jar, spi)
+							&& !NeoGuestClassProcessors.failed(jar, spi))
 					.toList();
 			if (services.isEmpty()) continue;
 			found.add(new Finding(jar, services));

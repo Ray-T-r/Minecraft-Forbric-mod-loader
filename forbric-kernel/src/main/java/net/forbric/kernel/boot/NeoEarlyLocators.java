@@ -89,6 +89,7 @@ public final class NeoEarlyLocators {
 	private static volatile Config config;
 	private static final Map<Path, List<Path>> LOCATED_BY_MODS_DIR = new ConcurrentHashMap<>();
 	private static final Set<String> EXECUTED_SERVICES = ConcurrentHashMap.newKeySet();
+	private static final Set<String> FAILED_SERVICES = ConcurrentHashMap.newKeySet();
 	private static final List<Failure> FAILURES = java.util.Collections.synchronizedList(new ArrayList<>());
 
 	private NeoEarlyLocators() {
@@ -114,6 +115,7 @@ public final class NeoEarlyLocators {
 		config = null;
 		LOCATED_BY_MODS_DIR.clear();
 		EXECUTED_SERVICES.clear();
+		FAILED_SERVICES.clear();
 		FAILURES.clear();
 	}
 
@@ -126,6 +128,11 @@ public final class NeoEarlyLocators {
 	/** Whether {@code spi} on {@code jar} was executed cleanly by this runner. */
 	public static boolean executed(Path jar, String spi) {
 		return jar != null && spi != null && EXECUTED_SERVICES.contains(serviceKey(jar, spi));
+	}
+
+	/** Whether {@code spi} on {@code jar} was attempted and failed (and therefore already attributed). */
+	public static boolean failed(Path jar, String spi) {
+		return jar != null && spi != null && FAILED_SERVICES.contains(serviceKey(jar, spi));
 	}
 
 	/** Marks any failed early-locator jars DEGRADED on {@link ModCatalog} after the catalog is published. */
@@ -275,6 +282,7 @@ public final class NeoEarlyLocators {
 					Caught.warn(cause, "[Forbric/EarlyLocators] IModFileCandidateLocator %s from %s threw — "
 							+ "falling back to existing discovery for its jar", loc.entry().className(),
 							loc.entry().jar().getFileName());
+					FAILED_SERVICES.add(serviceKey(loc.entry().jar(), loc.entry().spi()));
 					FAILURES.add(new Failure(loc.entry().jar(), loc.entry().spi(), loc.entry().className(),
 							String.valueOf(cause)));
 				}
@@ -321,6 +329,7 @@ public final class NeoEarlyLocators {
 						Caught.warn(cause, "[Forbric/EarlyLocators] IDependencyLocator %s from %s threw — "
 								+ "falling back to existing discovery for its jar", loc.entry().className(),
 								loc.entry().jar().getFileName());
+						FAILED_SERVICES.add(serviceKey(loc.entry().jar(), loc.entry().spi()));
 						FAILURES.add(new Failure(loc.entry().jar(), loc.entry().spi(), loc.entry().className(),
 								String.valueOf(cause)));
 					}
@@ -375,6 +384,7 @@ public final class NeoEarlyLocators {
 				Throwable cause = unwrap(failed);
 				Caught.warn(cause, "[Forbric/EarlyLocators] could not instantiate %s (%s) from %s",
 						spi.getSimpleName(), entry.className(), entry.jar().getFileName());
+				FAILED_SERVICES.add(serviceKey(entry.jar(), entry.spi()));
 				FAILURES.add(new Failure(entry.jar(), entry.spi(), entry.className(), String.valueOf(cause)));
 			}
 		}
