@@ -3,10 +3,13 @@ package net.forbric.kernel.mixin;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -18,6 +21,7 @@ import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
@@ -27,6 +31,7 @@ import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.TryCatchBlockNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.AnalyzerException;
@@ -50,14 +55,16 @@ import net.forbric.kernel.util.Caught;
  * <p>The read of the hook's result is the same step, and an injector that only wants the moment runs there. It is chosen
  * when all of this holds, read from the bytecode alone:
  * <ul>
- * <li>the injector is an {@code @Inject} that captures nothing: its handler takes the target's arguments and the callback,
- * nothing else (no captured locals, no {@code @Local}) — a value modifier or a handler reading a local has nothing to read at
- * the getter;</li>
+ * <li>the injector is an {@code @Inject} not in a {@code @Group} (a missing alternative in a callback group is expected while
+ * another alternative matches; moving it onto the getter would attach both and break a {@code max=1} group) that captures
+ * nothing: its handler takes the target's arguments and the callback, nothing else (no captured locals, no {@code @Local}) — a
+ * value modifier or a handler reading a local has nothing to read at the getter;</li>
  * <li>the native occurrence lies in a straight stretch of code no instruction of which the current body still has as the same
  * step, between two that it does ({@link CodeAlignment}); the stretch ends storing a value computed from the occurrence;</li>
  * <li>the current body has, between the counterparts of those two, exactly a read of a local through an argument-less
  * getter, stored the same way; the local holds only the result of a static call the native body never makes (the hook),
- * whose own body (as its jar has it) makes the same call, field access or constant as the native occurrence;</li>
+ * whose own body (as its jar has it) makes the same call, field access or constant as the native occurrence and writes the
+ * field the getter reads on its returned object from a value computed from that occurrence;</li>
  * <li>every branch condition that decides whether the native occurrence runs ({@link NativeCallInlining.Conditions}, the
  * analysis that guards a call put back) also decides whether the read runs, once the carrier's own decisions — the branches
  * that test what its hook returned — are taken one fixed way: a carrier event that allows a spawn past the native checks is
@@ -92,6 +99,7 @@ final class NativeHoistedReads {
 			MethodNode method, List<AbstractInsnNode> wanted, Map<AbstractInsnNode, AbstractInsnNode> aligned,
 			Function<String, ClassNode> classes) {
 		DECLINED.remove();
+		if (handler != null && MixinAtWidenedCall.inGroup(handler)) return declined("the injector is one alternative of a @Group");
 		if (!callbackOnly(injector, handler, method)) return declined("the injector reads more than its target's arguments");
 		Body before = Body.of(nativeOwner, nativeMethod), now = Body.of(owner, method);
 		if (before == null || now == null) return declined("a body cannot be analysed");
@@ -135,7 +143,8 @@ final class NativeHoistedReads {
 		for (AbstractInsnNode instruction : before.method.instructions)
 			if (instruction instanceof MethodInsnNode call && call.owner.equals(hook.owner) && call.name.equals(hook.name) && call.desc.equals(hook.desc))
 				return declined("the native body makes the hook's call too");
-		if (!makes(classes, hook, step)) return declined("the hook does not make the occurrence");
+		String hookIssue = hookComputesRead(classes, hook, getter, step);
+		if (hookIssue != null) return declined(hookIssue);
 		if (!guarded(nativeConditions.of(step), now, getter, hook)) return declined("the read is not made under the native conditions");
 		return new Read(getter, hook);
 	}
@@ -172,13 +181,127 @@ final class NativeHoistedReads {
 		return true;
 	}
 
-	/** Whether the hook's own body, as its jar has it, makes what the native occurrence makes (the same call, access or constant). */
-	private static boolean makes(Function<String, ClassNode> classes, MethodInsnNode hook, AbstractInsnNode occurrence) {
-		ClassNode owner = classes.apply(hook.owner);
-		MethodNode body = owner == null ? null : NativeCallInlining.method(owner, hook.name + hook.desc);
-		if (body == null || body.instructions == null) return false;
+	/**
+	 * Null when the hook's own body (as its jar has it) makes what the native occurrence makes (the same call, access or
+	 * constant) and writes the field {@code getter} reads on the object the hook returns from a value computed from that
+	 * occurrence; otherwise why not.
+	 */
+	private static String hookComputesRead(Function<String, ClassNode> classes, MethodInsnNode hook, MethodInsnNode getter,
+			AbstractInsnNode occurrence) {
+		ClassNode hookOwner = classes.apply(hook.owner);
+		MethodNode hookBody = hookOwner == null ? null : NativeCallInlining.method(hookOwner, hook.name + hook.desc);
+		if (hookBody == null || hookBody.instructions == null) return "the hook does not make the occurrence";
 		String wanted = CodeAlignment.token(occurrence);
-		for (AbstractInsnNode instruction : body.instructions) if (instruction.getOpcode() >= 0 && CodeAlignment.token(instruction).equals(wanted)) return true;
+		List<AbstractInsnNode> matches = new ArrayList<>();
+		for (AbstractInsnNode instruction : hookBody.instructions) {
+			if (instruction.getOpcode() >= 0 && CodeAlignment.token(instruction).equals(wanted)) matches.add(instruction);
+		}
+		if (matches.isEmpty()) return "the hook does not make the occurrence";
+		FieldInsnNode field = getterField(classes, getter);
+		if (field == null) return "the getter does not read a field of its receiver";
+		Body body = Body.of(hook.owner, hookBody);
+		if (body == null) return "the hook's body cannot be analysed";
+		Set<AbstractInsnNode> returned = body.returnedAllocations();
+		if (returned.isEmpty()) return "the hook does not return an object it allocates";
+		for (AbstractInsnNode instruction : hookBody.instructions) {
+			if (instruction instanceof FieldInsnNode put && put.getOpcode() == Opcodes.PUTFIELD && sameField(put, field)) {
+				Frame<SourceValue> frame = body.frame(put);
+				if (frame == null || frame.getStackSize() < 2) continue;
+				if (!derivesAny(body, frame.getStack(frame.getStackSize() - 2), returned)) continue;
+				if (derivesAny(body, frame.getStack(frame.getStackSize() - 1), matches)) return null;
+			} else if (instruction instanceof MethodInsnNode call && call.getOpcode() != Opcodes.INVOKESTATIC) {
+				Type[] args = Type.getArgumentTypes(call.desc);
+				Frame<SourceValue> frame = body.frame(call);
+				if (frame == null || frame.getStackSize() <= args.length) continue;
+				if (!derivesAny(body, frame.getStack(frame.getStackSize() - 1 - args.length), returned)) continue;
+				for (int param : parameterIndicesWritingField(classes, call.owner, call.name, call.desc, field, 0)) {
+					if (derivesAny(body, frame.getStack(frame.getStackSize() - args.length + param), matches)) return null;
+				}
+			}
+		}
+		return "the hook does not compute the getter's field from the occurrence";
+	}
+
+	private record OwnerMethod(String owner, MethodNode method) {
+	}
+
+	private static OwnerMethod declaredInHierarchy(Function<String, ClassNode> classes, String owner, String name, String desc) {
+		Set<String> seen = new HashSet<>();
+		for (String current = owner; current != null && seen.add(current) && seen.size() <= 16; ) {
+			ClassNode node = classes.apply(current);
+			if (node == null) return null;
+			MethodNode method = NativeCallInlining.method(node, name + desc);
+			if (method != null) return new OwnerMethod(current, method);
+			current = node.superName;
+		}
+		return null;
+	}
+
+	/** The single instance field of {@code this} that {@code getter} returns on every return path, or null. */
+	private static FieldInsnNode getterField(Function<String, ClassNode> classes, MethodInsnNode getter) {
+		OwnerMethod found = declaredInHierarchy(classes, getter.owner, getter.name, getter.desc);
+		if (found == null || found.method().instructions == null) return null;
+		Body body = Body.of(found.owner(), found.method());
+		if (body == null) return null;
+		FieldInsnNode field = null;
+		for (AbstractInsnNode instruction : found.method().instructions) {
+			int opcode = instruction.getOpcode();
+			if (opcode < Opcodes.IRETURN || opcode > Opcodes.ARETURN) continue;
+			Frame<SourceValue> frame = body.frame(instruction);
+			if (frame == null || frame.getStackSize() == 0) return null;
+			SourceValue returned = frame.getStack(frame.getStackSize() - 1);
+			if (returned.insns.size() != 1 || !(returned.insns.iterator().next() instanceof FieldInsnNode get)
+					|| get.getOpcode() != Opcodes.GETFIELD) return null;
+			Frame<SourceValue> atGet = body.frame(get);
+			if (atGet == null || atGet.getStackSize() == 0 || !body.isThis(atGet.getStack(atGet.getStackSize() - 1))) return null;
+			if (field != null && !sameField(field, get)) return null;
+			field = get;
+		}
+		return field;
+	}
+
+	/** Which 0-based argument indices of instance method/constructor {@code owner.name+desc} flow into a write of {@code field} on {@code this}. */
+	private static Set<Integer> parameterIndicesWritingField(Function<String, ClassNode> classes, String owner, String name, String desc,
+			FieldInsnNode field, int depth) {
+		if (depth > 3) return Set.of();
+		OwnerMethod found = declaredInHierarchy(classes, owner, name, desc);
+		if (found == null || found.method().instructions == null || (found.method().access & Opcodes.ACC_STATIC) != 0) return Set.of();
+		Body body = Body.of(found.owner(), found.method());
+		if (body == null) return Set.of();
+		Type[] args = Type.getArgumentTypes(desc);
+		int[] slots = new int[args.length];
+		int slot = 1;
+		for (int p = 0; p < args.length; p++) {
+			slots[p] = slot;
+			slot += args[p].getSize();
+		}
+		Set<Integer> out = new LinkedHashSet<>();
+		for (AbstractInsnNode instruction : found.method().instructions) {
+			if (instruction instanceof FieldInsnNode put && put.getOpcode() == Opcodes.PUTFIELD && sameField(put, field)) {
+				Frame<SourceValue> frame = body.frame(put);
+				if (frame == null || frame.getStackSize() < 2 || !body.isThis(frame.getStack(frame.getStackSize() - 2))) continue;
+				SourceValue value = frame.getStack(frame.getStackSize() - 1);
+				for (int p = 0; p < args.length; p++) if (body.derivesParameter(value, slots[p])) out.add(p);
+			} else if (instruction instanceof MethodInsnNode call && call.getOpcode() != Opcodes.INVOKESTATIC) {
+				Type[] innerArgs = Type.getArgumentTypes(call.desc);
+				Frame<SourceValue> frame = body.frame(call);
+				if (frame == null || frame.getStackSize() <= innerArgs.length
+						|| !body.isThis(frame.getStack(frame.getStackSize() - 1 - innerArgs.length))) continue;
+				for (int inner : parameterIndicesWritingField(classes, call.owner, call.name, call.desc, field, depth + 1)) {
+					SourceValue value = frame.getStack(frame.getStackSize() - innerArgs.length + inner);
+					for (int p = 0; p < args.length; p++) if (body.derivesParameter(value, slots[p])) out.add(p);
+				}
+			}
+		}
+		return out;
+	}
+
+	private static boolean sameField(FieldInsnNode a, FieldInsnNode b) {
+		return a.name.equals(b.name) && a.desc.equals(b.desc);
+	}
+
+	private static boolean derivesAny(Body body, SourceValue value, Collection<AbstractInsnNode> sources) {
+		for (AbstractInsnNode source : sources) if (body.derives(value, source)) return true;
 		return false;
 	}
 
@@ -418,46 +541,98 @@ final class NativeHoistedReads {
 			return "branch " + index.get(branch);
 		}
 
+		/** Whether {@code value} is solely a load of slot 0 ({@code this}) with no store to slot 0 reaching it. */
+		boolean isThis(SourceValue value) {
+			if (value == null || value.insns.size() != 1) return false;
+			AbstractInsnNode producer = value.insns.iterator().next();
+			if (!(producer instanceof VarInsnNode load) || load.getOpcode() != Opcodes.ALOAD || load.var != 0) return false;
+			Frame<SourceValue> frame = frame(load);
+			return frame != null && frame.getLocals() > 0 && frame.getLocal(0).insns.isEmpty();
+		}
+
+		/** Every {@code NEW} allocation that produces a value returned by this method, following locals, copies and casts. */
+		Set<AbstractInsnNode> returnedAllocations() {
+			Set<AbstractInsnNode> out = Collections.newSetFromMap(new IdentityHashMap<>());
+			Set<AbstractInsnNode> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+			Deque<SourceValue> pending = new ArrayDeque<>();
+			for (AbstractInsnNode instruction : method.instructions) {
+				if (instruction.getOpcode() != Opcodes.ARETURN) continue;
+				Frame<SourceValue> frame = frame(instruction);
+				if (frame != null && frame.getStackSize() > 0) pending.push(frame.getStack(frame.getStackSize() - 1));
+			}
+			while (!pending.isEmpty()) {
+				SourceValue value = pending.pop();
+				if (value == null) continue;
+				for (AbstractInsnNode producer : value.insns) {
+					if (!seen.add(producer)) continue;
+					int opcode = producer.getOpcode();
+					if (producer instanceof TypeInsnNode created && opcode == Opcodes.NEW) {
+						out.add(created);
+						continue;
+					}
+					Frame<SourceValue> frame = frame(producer);
+					if (frame == null) continue;
+					if (producer instanceof VarInsnNode load && opcode == Opcodes.ALOAD && load.var < frame.getLocals()) {
+						for (AbstractInsnNode store : frame.getLocal(load.var).insns) {
+							Frame<SourceValue> at = frame(store);
+							if (store instanceof VarInsnNode && store.getOpcode() == Opcodes.ASTORE && at != null && at.getStackSize() > 0) {
+								pending.push(at.getStack(at.getStackSize() - 1));
+							}
+						}
+					} else if ((opcode >= Opcodes.DUP && opcode <= Opcodes.SWAP || opcode == Opcodes.CHECKCAST) && frame.getStackSize() > 0) {
+						pending.push(frame.getStack(frame.getStackSize() - 1));
+					}
+				}
+			}
+			return out;
+		}
+
 		/**
 		 * Whether {@code value} is computed from what {@code source} produces: through the operands of each instruction that
 		 * produced it, the stores of each local it was loaded from, and — where several producers meet — the branches that
 		 * choose between them.
 		 */
 		boolean derives(SourceValue value, AbstractInsnNode source) {
-			return derives(value, source, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+			return derives(value, source, -1, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
 		}
 
-		private boolean derives(SourceValue value, AbstractInsnNode source, Set<AbstractInsnNode> seen, int depth) {
+		/** Whether {@code value} is computed from the initial value of parameter slot {@code paramSlot}. */
+		boolean derivesParameter(SourceValue value, int paramSlot) {
+			return derives(value, null, paramSlot, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+		}
+
+		private boolean derives(SourceValue value, AbstractInsnNode source, int paramSlot, Set<AbstractInsnNode> seen, int depth) {
 			if (value == null || depth > MAX_DEPTH) return false;
-			if (value.insns.size() > 1 && chosen(value.insns, source, seen, depth)) return true;
+			if (value.insns.size() > 1 && chosen(value.insns, source, paramSlot, seen, depth)) return true;
 			for (AbstractInsnNode producer : value.insns) {
-				if (producer == source) return true;
+				if (source != null && producer == source) return true;
 				if (!seen.add(producer)) continue;
 				Frame<SourceValue> frame = frame(producer);
 				if (frame == null) continue;
 				if (producer instanceof VarInsnNode load && load.getOpcode() >= Opcodes.ILOAD && load.getOpcode() <= Opcodes.ALOAD) {
 					if (load.var >= frame.getLocals()) continue;
 					SourceValue local = frame.getLocal(load.var);
-					if (local.insns.size() > 1 && chosen(local.insns, source, seen, depth)) return true;
+					if (paramSlot >= 0 && load.var == paramSlot && local.insns.isEmpty()) return true;
+					if (local.insns.size() > 1 && chosen(local.insns, source, paramSlot, seen, depth)) return true;
 					for (AbstractInsnNode store : local.insns) {
 						Frame<SourceValue> at = frame(store);
 						if (at == null) continue;
-						if (store instanceof VarInsnNode && at.getStackSize() > 0 && derives(at.getStack(at.getStackSize() - 1), source, seen, depth + 1))
-							return true;
+						if (store instanceof VarInsnNode && at.getStackSize() > 0
+								&& derives(at.getStack(at.getStackSize() - 1), source, paramSlot, seen, depth + 1)) return true;
 						if (store instanceof IincInsnNode increment && increment.var < at.getLocals()
-								&& derives(at.getLocal(increment.var), source, seen, depth + 1)) return true;
+								&& derives(at.getLocal(increment.var), source, paramSlot, seen, depth + 1)) return true;
 					}
 					continue;
 				}
 				int consumed = consumed(producer);
 				for (int k = 0; k < consumed && k < frame.getStackSize(); k++)
-					if (derives(frame.getStack(frame.getStackSize() - 1 - k), source, seen, depth + 1)) return true;
+					if (derives(frame.getStack(frame.getStackSize() - 1 - k), source, paramSlot, seen, depth + 1)) return true;
 			}
 			return false;
 		}
 
 		/** Whether a branch that sends control to some of {@code producers} and not the others tests a value from {@code source}. */
-		private boolean chosen(Set<AbstractInsnNode> producers, AbstractInsnNode source, Set<AbstractInsnNode> seen, int depth) {
+		private boolean chosen(Set<AbstractInsnNode> producers, AbstractInsnNode source, int paramSlot, Set<AbstractInsnNode> seen, int depth) {
 			for (AbstractInsnNode at : method.instructions) {
 				if (!(at instanceof JumpInsnNode branch) || branch.getOpcode() == Opcodes.GOTO || branch.getOpcode() == Opcodes.JSR || seen.contains(branch)) continue;
 				// A branch back to a loop's head chooses nothing for this execution: it starts the next one.
@@ -474,7 +649,7 @@ final class NativeHoistedReads {
 				if (frame == null) continue;
 				int operands = twoOperands(branch.getOpcode()) ? 2 : 1;
 				for (int k = 0; k < operands && k < frame.getStackSize(); k++)
-					if (derives(frame.getStack(frame.getStackSize() - 1 - k), source, seen, depth + 1)) return true;
+					if (derives(frame.getStack(frame.getStackSize() - 1 - k), source, paramSlot, seen, depth + 1)) return true;
 			}
 			return false;
 		}

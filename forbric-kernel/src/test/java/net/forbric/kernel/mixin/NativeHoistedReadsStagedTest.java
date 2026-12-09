@@ -49,6 +49,16 @@ class NativeHoistedReadsStagedTest {
 		}
 	}
 
+	/** A handler in a {@code @Group} is one of the mod's own alternatives and must not be moved onto the read. */
+	@Test void aGroupAlternativeIsLeftAsWritten() throws Exception {
+		Bodies bodies = bodies();
+		MethodNode grouped = handler(4);
+		grouped.invisibleAnnotations = List.of(new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Group;"));
+		assertNull(NativeHoistedReads.of(inject(), grouped, bodies.nativeOwner, bodies.nativeTick, SPAWNER, bodies.tick,
+				bodies.calls("getDifficulty"), bodies.aligned, NativeHoistedReadsStagedTest::carrierClass));
+		assertEquals("the injector is one alternative of a @Group", NativeHoistedReads.DECLINED.get());
+	}
+
 	/** The same handler with one slot more than its descriptor hands it, never stored: a {@code @Local} MixinExtras took off. */
 	@Test void aHandlerReadingAStrippedLocalIsLeftAsWritten() throws Exception {
 		Bodies bodies = bodies();
