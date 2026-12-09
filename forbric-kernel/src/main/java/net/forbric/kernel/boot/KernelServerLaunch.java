@@ -30,8 +30,9 @@ public final class KernelServerLaunch {
 
 	public static void main(String[] args) throws Throwable {
 		int code = CompatibilityLaunchBoundary.run(() -> KernelBoot.launch(KernelBoot.Side.SERVER, args));
-		// The game's Main logs a NeoForge mod-loading failure and returns; FML's Server.main then finds no server thread and
-		// exits with status 1, and so does this.
+		// Match FML's Server.main contract: once Main returns, join the live "Server thread" if startup launched it, or
+		// exit with status 1 when no server thread exists (mod loading failure, broken datapacks, EULA, --initSettings,
+		// etc.) so leftover non-daemon threads cannot keep the JVM hanging.
 		if (code == 0) code = RegistrationStop.serverExit();
 		if (code != 0) System.exit(code);
 	}

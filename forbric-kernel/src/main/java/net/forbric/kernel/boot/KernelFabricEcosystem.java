@@ -310,7 +310,7 @@ public final class KernelFabricEcosystem {
 		// classes of its own jar it names under a namespaced key as entrypoints of that key (CrossEcosystemDeclarations).
 		int foreign = 0;
 		int declaring = 0;
-		for (DiscoveredMod mod : ModPresence.forgeFamilyMods()) {
+		for (DiscoveredMod mod : ModPresence.forgeFamilyVisibleToFabric()) {
 			if (mod.getId() == null || mod.getId().isBlank()) continue;
 			if (fabric.getModContainer(mod.getId()).isPresent()) continue;
 			Map<String, List<KernelModMetadata.EntrypointDecl>> entrypoints =
@@ -1362,7 +1362,7 @@ public final class KernelFabricEcosystem {
 	static Path presenceSource(String id, DuplicateModArbiter.Decision dupes) {
 		Path winner = dupes.ownerByModId().get(id);
 		if (winner != null) return winner;
-		for (DiscoveredMod mod : ModPresence.forgeFamilyMods()) {
+		for (DiscoveredMod mod : ModPresence.forgeFamilyVisibleToFabric()) {
 			if (id.equals(mod.getId())) return loadedFrom(mod);
 		}
 		return null;
@@ -1392,7 +1392,7 @@ public final class KernelFabricEcosystem {
 	 */
 	private static Map<String, CustomValue> foreignCustomValues(String id) {
 		if (id == null) return Map.of();
-		for (DiscoveredMod mod : ModPresence.forgeFamilyMods()) {
+		for (DiscoveredMod mod : ModPresence.forgeFamilyVisibleToFabric()) {
 			if (id.equals(mod.getId())) return customValuesOf(mod);
 		}
 		return Map.of();
@@ -1401,7 +1401,7 @@ public final class KernelFabricEcosystem {
 	/** The winning Forge-family jar's declared entrypoints, for an alias; see {@link CrossEcosystemDeclarations}. */
 	private static Map<String, List<KernelModMetadata.EntrypointDecl>> foreignEntrypoints(String id) {
 		if (id == null) return Map.of();
-		for (DiscoveredMod mod : ModPresence.forgeFamilyMods()) {
+		for (DiscoveredMod mod : ModPresence.forgeFamilyVisibleToFabric()) {
 			if (id.equals(mod.getId())) return CrossEcosystemDeclarations.fabricEntrypoints(mod);
 		}
 		return Map.of();

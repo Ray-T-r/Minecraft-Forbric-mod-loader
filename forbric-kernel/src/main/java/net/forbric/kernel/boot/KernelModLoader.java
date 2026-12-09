@@ -712,8 +712,9 @@ public final class KernelModLoader {
 	 *     apart, so the named classes are counted;</li>
 	 * <li>ordering switched off ({@code -Dforbric.modOrder=name}): a line that says so and does not begin that way;</li>
 	 * <li>ordering failed: the warning below, and no verdict;</li>
-	 * <li>nothing to construct, or no order to apply because discovery published nothing: no line, as nothing was
-	 *     ordered.</li>
+	 * <li>nothing to construct: no line, as nothing was ordered;</li>
+	 * <li>no order to apply because discovery published nothing: a warning in the same format as {@code named == 0},
+	 *     never starting with {@link #ORDER_APPLIED}.</li>
 	 * </ul>
 	 */
 	static List<ModAnnotationScanner.ModClassInfo> orderByDependency(
@@ -729,7 +730,13 @@ public final class KernelModLoader {
 						ModConstructionOrder.SWITCH);
 				return claimed;
 			}
-			if (order.isEmpty()) return claimed;
+			if (order.isEmpty()) {
+				ForbricLog.warn("[Forbric/Order] construction order is the order the mods were found in: no dependency "
+						+ "order was published for the %d @Mod class(es) being constructed, so no dependency of theirs "
+						+ "was consulted and a mod may be constructed before one it needs: %s",
+						claimed.size(), claimed.stream().map(KernelModLoader::safeId).distinct().toList());
+				return claimed;
+			}
 
 			// What the order can speak of. A class it does not name has no place in it: the sort leaves such classes
 			// after the named ones, as found, and that is no statement about what they need.
@@ -788,8 +795,12 @@ public final class KernelModLoader {
 		try {
 			List<net.forbric.api.DiscoveredMod> known = new ArrayList<>(ModPresence.forgeFamilyMods());
 			known.addAll(ModPresence.fabricMods());
+			if (known.isEmpty()) {
+				dependencyAfter = null;
+				return List.of();
+			}
 			dependencyAfter = ModConstructionOrder.enabled() ? Map.copyOf(ModConstructionOrder.edges(known)) : null;
-			return known.isEmpty() ? List.of() : ModConstructionOrder.of(known);
+			return ModConstructionOrder.of(known);
 		} catch (Throwable t) {
 			// An order is an improvement, never a precondition — the same rule orderByDependency keeps.
 			Caught.warn(t, "[Forbric/Order] could not order mods by dependency; using the order they were found in");

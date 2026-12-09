@@ -335,18 +335,61 @@ public final class RegistrationStop {
 		}
 	}
 
+	/** What FML's {@code Server.main} looks up after {@code net.minecraft.server.Main.main} returns. */
+	static final String SERVER_THREAD_NAME = "Server thread";
+	/** Exact message FML's {@code Server.main} reports when no live {@value #SERVER_THREAD_NAME} is found. */
+	static final String NO_SERVER_THREAD = "Couldn't find Minecraft server thread. Startup likely failed.";
+
 	/**
-	 * After the server's {@code Main} returned: FML's {@code Server.main} finds no server thread when mod loading failed and
-	 * exits with status {@value #SERVER_EXIT} ("Couldn't find Minecraft server thread. Startup likely failed."). 0 when this
-	 * boot did not stop here.
+	 * Finds a live {@value #SERVER_THREAD_NAME}, picking the lowest {@code threadId()} if more than one shares the name,
+	 * matching FML's {@code Entrypoint.findThread}. Returns {@code null} when no such thread is alive.
+	 */
+	static Thread findServerThread() {
+		Thread found = null;
+		for (Thread thread : Thread.getAllStackTraces().keySet()) {
+			if (SERVER_THREAD_NAME.equals(thread.getName())
+					&& (found == null || thread.threadId() < found.threadId())) {
+				found = thread;
+			}
+		}
+		return found;
+	}
+
+	/**
+	 * After the server's {@code Main} returned: matches FML's {@code Server.main} contract — if no live
+	 * {@value #SERVER_THREAD_NAME} exists (mod loading failed, datapack loading failed, EULA not agreed,
+	 * {@code --initSettings}, etc.), reports the failure and returns {@value #SERVER_EXIT} so the launcher exits
+	 * instead of hanging on non-daemon helper threads; otherwise joins the server thread and returns 0.
 	 */
 	static int serverExit() {
-		if (!stopped()) return 0;
-		String line = "[Forbric/Boot] mod loading failed, so the server did not start (the error and its crash report are above)"
-				+ " — exiting with status " + SERVER_EXIT + ", as NeoForge's own launcher does";
-		ForbricLog.error("%s", line);
-		System.err.println(line);
-		return SERVER_EXIT;
+		return serverExit(findServerThread());
+	}
+
+	/** Testable core of {@link #serverExit()} given the looked-up server thread (or {@code null} when none is alive). */
+	static int serverExit(Thread serverThread) {
+		if (stopped()) {
+			String line = "[Forbric/Boot] mod loading failed, so the server did not start (the error and its crash report are above)"
+					+ " — exiting with status " + SERVER_EXIT + ", as NeoForge's own launcher does";
+			ForbricLog.error("%s", line);
+			System.err.println(line);
+			return SERVER_EXIT;
+		}
+		if (serverThread == null) {
+			String note = "[Forbric/Boot] server Main returned without a live \"" + SERVER_THREAD_NAME
+					+ "\" — exiting with status " + SERVER_EXIT + ", as NeoForge's own launcher does";
+			ForbricLog.error("%s", NO_SERVER_THREAD);
+			ForbricLog.error("%s", note);
+			System.err.println(NO_SERVER_THREAD);
+			System.err.println(note);
+			return SERVER_EXIT;
+		}
+		try {
+			serverThread.join();
+		} catch (InterruptedException interrupted) {
+			Caught.expected(interrupted);
+			Thread.currentThread().interrupt();
+		}
+		return 0;
 	}
 
 	/** Throws {@code failure} unchanged from a method that declares nothing. */

@@ -118,13 +118,34 @@ public final class ModPresence {
 		return List.copyOf(copy);
 	}
 
-	/** The Forge-family mods, for the Fabric side's presence registrations. Empty before the publish. */
+	/**
+	 * The Forge-family mods discovery published. Empty before the publish.
+	 *
+	 * <p>Deliberately NOT gated by {@link #SWITCH}: internal kernel consumers (construction ordering, nested presence
+	 * updates, datapacks, dependents, mod origins) read the discovered state regardless of whether ecosystems may see
+	 * each other. Cross-ecosystem visibility producers must call {@link #forgeFamilyVisibleToFabric()} instead.
+	 */
 	public static List<DiscoveredMod> forgeFamilyMods() {
+		return forgeFamily;
+	}
+
+	/**
+	 * The Fabric mods discovery published. Empty before the publish.
+	 *
+	 * <p>Deliberately NOT gated by {@link #SWITCH}; see {@link #forgeFamilyMods()}. Cross-ecosystem visibility
+	 * producers must call {@link #fabricVisibleToForgeFamily()} instead.
+	 */
+	public static List<DiscoveredMod> fabricMods() {
+		return fabric;
+	}
+
+	/** The Forge-family mods visible to the Fabric side's presence registrations. Empty when {@link #SWITCH} is off. */
+	public static List<DiscoveredMod> forgeFamilyVisibleToFabric() {
 		return enabled() ? forgeFamily : List.of();
 	}
 
-	/** The Fabric mods, for the Forge-family seeders. Empty before the publish. */
-	public static List<DiscoveredMod> fabricMods() {
+	/** The Fabric mods visible to the Forge-family seeders and declaration readers. Empty when {@link #SWITCH} is off. */
+	public static List<DiscoveredMod> fabricVisibleToForgeFamily() {
 		return enabled() ? fabric : List.of();
 	}
 
