@@ -1359,7 +1359,7 @@ public final class MixinFit {
 	 * How many {@code new} of the type a {@code NEW} point names {@code method} has -- with a constructor descriptor, only
 	 * those whose constructor call takes exactly those arguments.
 	 */
-	private static int constructions(MethodNode method, String target) {
+	static int constructions(MethodNode method, String target) {
 		if (target == null || target.isEmpty()) return 0;
 		String type;
 		Type[] wanted = null;

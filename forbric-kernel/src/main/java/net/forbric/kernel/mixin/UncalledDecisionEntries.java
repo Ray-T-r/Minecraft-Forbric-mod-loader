@@ -3,14 +3,19 @@ package net.forbric.kernel.mixin;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -85,6 +90,37 @@ public final class UncalledDecisionEntries {
 	private static final int DEPTH = 4;
 	/** The most assignments of the decision's arguments to the carrier's operands that are tried. */
 	private static final int ASSIGNMENTS = 64;
+	private static final int DEFAULT_ORDER = 1000;
+
+	/** A registered mixin in Mixin's own application order, for ranking companions on the same decision. */
+	record Peer(ClassNode mixin, int priority, int order) {
+	}
+
+	/** Native HEAD execution key: injector order, then mixin priority, then mixin registration order, then declaration order. */
+	record NativeOrder(int injectorOrder, int mixinPriority, int mixinOrder, int declarationOrder) implements Comparable<NativeOrder> {
+		@Override public int compareTo(NativeOrder other) {
+			int c = Integer.compare(injectorOrder, other.injectorOrder);
+			if (c != 0) return c;
+			c = Integer.compare(mixinPriority, other.mixinPriority);
+			if (c != 0) return c;
+			c = Integer.compare(mixinOrder, other.mixinOrder);
+			if (c != 0) return c;
+			return Integer.compare(declarationOrder, other.declarationOrder);
+		}
+	}
+
+	private record LiveHook(String id, NativeOrder key, List<AnnotationNode> wraps, boolean registered) {
+	}
+
+	/** Per target#decision live generated @WrapOperation annotations, for plugin-added mixins not in the config registry. */
+	private static final Map<String, List<LiveHook>> LIVE_HOOKS = new ConcurrentHashMap<>();
+	private static final AtomicInteger LATE_SEQUENCE = new AtomicInteger();
+
+	/** Clears remembered live hook orderings (called on service bind and in tests). */
+	static void reset() {
+		LIVE_HOOKS.clear();
+		LATE_SEQUENCE.set(0);
+	}
 
 	/** The census, as this rule reads it: the native callers of a method that never runs for the ecosystem's mods; null when it may run. */
 	interface Census {
@@ -107,30 +143,54 @@ public final class UncalledDecisionEntries {
 
 	/** Moves every eligible injector of {@code mixin}; returns how many. {@code code} must return nodes with code. */
 	public static int adapt(ClassNode mixin, Function<String, ClassNode> code, BiFunction<Ecosystem, String, ClassNode> natives) {
-		return adapt(mixin, code, natives, CENSUS);
+		return adapt(mixin, code, natives, CENSUS, List::of, false);
+	}
+
+	/** As above, with the run's registered mixins in Mixin's application order so multiple moved HEAD hooks keep native order. */
+	static int adapt(ClassNode mixin, Function<String, ClassNode> code, BiFunction<Ecosystem, String, ClassNode> natives,
+			Supplier<List<Peer>> peers, boolean rememberLive) {
+		return adapt(mixin, code, natives, CENSUS, peers, rememberLive);
 	}
 
 	static int adapt(ClassNode mixin, Function<String, ClassNode> code, BiFunction<Ecosystem, String, ClassNode> natives, Census census) {
+		return adapt(mixin, code, natives, census, List::of, false);
+	}
+
+	static int adapt(ClassNode mixin, Function<String, ClassNode> code, BiFunction<Ecosystem, String, ClassNode> natives,
+			Census census, Supplier<List<Peer>> peersSupplier, boolean rememberLive) {
 		if (!enabled() || mixin == null || mixin.methods == null || code == null || natives == null || census == null) return 0;
 		if ((mixin.access & Opcodes.ACC_INTERFACE) != 0) return 0;
 		Ecosystem ecosystem = MixinStubRebind.ecosystemOf(mixin.name);
 		if (ecosystem == null) return 0;
+		List<MethodNode> snapshot = List.copyOf(mixin.methods);
+		List<Peer> peers = null;
 		int moved = 0;
 		for (String target : MixinFit.mixinTargets(mixin)) {
 			ClassNode original = natives.apply(ecosystem, target), merged = null;
 			if (original == null) continue;
-			for (MethodNode handler : List.copyOf(mixin.methods)) {
-				AnnotationNode injector = MixinFit.injectorOf(handler);
-				if (injector == null || !INJECT.equals(injector.desc) || annotated(handler, CarrierDecisions.GROUP)
-						|| MixinFit.value(injector, "slice") != null || MixinFit.value(injector, "locals") != null) continue;
-				List<AnnotationNode> points = MixinFit.atNodes(injector);
-				if (points.size() != 1 || !"HEAD".equals(MixinFit.asString(MixinFit.value(points.getFirst(), "value")))) continue;
+			// Snapshot each handler's original injector annotation and decision BEFORE apply mutates earlier handlers.
+			Map<MethodNode, AnnotationNode> originalInjectors = new java.util.IdentityHashMap<>();
+			Map<MethodNode, MethodNode> originalDecisions = new java.util.IdentityHashMap<>();
+			Map<MethodNode, Integer> declarationIndices = new java.util.IdentityHashMap<>();
+			for (int idx = 0; idx < snapshot.size(); idx++) {
+				MethodNode handler = snapshot.get(idx);
+				declarationIndices.put(handler, idx);
+				AnnotationNode injector = eligibleHeadInjector(handler);
+				if (injector == null) continue;
 				if (merged == null) merged = code.apply(target);
 				if (merged == null) break;
 				MethodNode decision = MixinTargetSelectors.one(handler, merged), was = MixinTargetSelectors.one(handler, original);
 				if (decision == null || was == null || !decision.name.equals(was.name) || !decision.desc.equals(was.desc)) continue;
 				if ((decision.access & Opcodes.ACC_STATIC) == 0 || Type.getReturnType(decision.desc).getSort() == Type.VOID) continue;
 				if (!shaped(handler, decision)) continue;
+				originalInjectors.put(handler, injector);
+				originalDecisions.put(handler, decision);
+			}
+			if (originalDecisions.isEmpty()) continue;
+			for (MethodNode handler : snapshot) {
+				MethodNode decision = originalDecisions.get(handler);
+				if (decision == null) continue;
+				AnnotationNode injector = originalInjectors.get(handler);
 				List<String> callers = census.uncalledCallers(merged, decision, ecosystem);
 				if (callers == null) continue;
 				StringBuilder why = new StringBuilder();
@@ -141,8 +201,12 @@ public final class UncalledDecisionEntries {
 							decision.name, why);
 					continue;
 				}
+				if (peers == null) peers = peersSupplier == null ? List.of() : peersSupplier.get();
+				RankInfo rankInfo = computeRank(target, merged, decision, mixin, handler, injector,
+						declarationIndices.get(handler), originalInjectors, originalDecisions, declarationIndices, peers);
 				String name = handler.name;
-				String failed = apply(mixin, handler, injector, decision, entries, code);
+				List<AnnotationNode> generatedWraps = new ArrayList<>();
+				String failed = apply(mixin, handler, injector, decision, entries, code, rankInfo.rank(), generatedWraps);
 				if (failed != null) {
 					// The plan proved the injector never runs where it binds and must move; a move that cannot be made loses a hook.
 					ForbricLog.warn("[Forbric/Mixin] %s.%s: %s.%s never runs for this mod's ecosystem, and its HEAD injector was to wrap the "
@@ -150,6 +214,10 @@ public final class UncalledDecisionEntries {
 							mixin.name.replace('/', '.'), name, target.replace('/', '.'), decision.name,
 							String.join(", ", entries.stream().map(entry -> entry.host().name + entry.host().desc).toList()), failed);
 					continue;
+				}
+				if (rememberLive) {
+					rememberAndReorder(target + "#" + decision.name + decision.desc,
+							mixin.name + "#" + name + handler.desc, rankInfo, generatedWraps);
 				}
 				moved++;
 				for (Entry entry : entries) {
@@ -161,6 +229,113 @@ public final class UncalledDecisionEntries {
 			}
 		}
 		return moved;
+	}
+
+	private record RankInfo(int rank, NativeOrder key, boolean registered, List<NativeOrder> registeredPeerKeys) {
+	}
+
+	private static AnnotationNode eligibleHeadInjector(MethodNode handler) {
+		AnnotationNode injector = MixinFit.injectorOf(handler);
+		if (injector == null || !INJECT.equals(injector.desc) || annotated(handler, CarrierDecisions.GROUP)
+				|| MixinFit.value(injector, "slice") != null || MixinFit.value(injector, "locals") != null) return null;
+		List<AnnotationNode> points = MixinFit.atNodes(injector);
+		if (points.size() != 1 || !"HEAD".equals(MixinFit.asString(MixinFit.value(points.getFirst(), "value")))) return null;
+		return injector;
+	}
+
+	private static int injectorOrder(AnnotationNode injector) {
+		Object raw = MixinFit.value(injector, "order");
+		return raw instanceof Number n ? n.intValue() : DEFAULT_ORDER;
+	}
+
+	private static RankInfo computeRank(String target, ClassNode merged, MethodNode decision, ClassNode mixin,
+			MethodNode handler, AnnotationNode injector, int declarationIndex,
+			Map<MethodNode, AnnotationNode> ownInjectors, Map<MethodNode, MethodNode> ownDecisions,
+			Map<MethodNode, Integer> ownIndices, List<Peer> peers) {
+		Peer selfPeer = null;
+		for (Peer peer : peers) {
+			if (peer.mixin().name.equals(mixin.name)) { selfPeer = peer; break; }
+		}
+		boolean registered = selfPeer != null;
+		int selfPriority = registered ? selfPeer.priority() : MixinAddedMembers.priorityOf(mixin, DEFAULT_ORDER);
+		int selfOrder = registered ? selfPeer.order() : (Integer.MAX_VALUE / 2) + LATE_SEQUENCE.getAndIncrement();
+		NativeOrder selfKey = new NativeOrder(injectorOrder(injector), selfPriority, selfOrder, declarationIndex);
+
+		List<NativeOrder> allKeys = new ArrayList<>();
+		// Other registered mixins targeting the same decision.
+		for (Peer peer : peers) {
+			if (peer.mixin().name.equals(mixin.name)) continue;
+			if (!MixinFit.mixinTargets(peer.mixin()).contains(target)) continue;
+			if (peer.mixin().methods == null) continue;
+			for (int idx = 0; idx < peer.mixin().methods.size(); idx++) {
+				MethodNode other = peer.mixin().methods.get(idx);
+				AnnotationNode otherInj = eligibleHeadInjector(other);
+				if (otherInj == null) continue;
+				if (MixinTargetSelectors.one(other, merged) != decision) continue;
+				if (!shaped(other, decision)) continue;
+				allKeys.add(new NativeOrder(injectorOrder(otherInj), peer.priority(), peer.order(), idx));
+			}
+		}
+		// Same-mixin handlers targeting the same decision (including self).
+		for (var e : ownDecisions.entrySet()) {
+			if (e.getValue() != decision) continue;
+			MethodNode h = e.getKey();
+			NativeOrder key = h == handler ? selfKey
+					: new NativeOrder(injectorOrder(ownInjectors.get(h)), selfPriority, selfOrder, ownIndices.get(h));
+			allKeys.add(key);
+		}
+		Collections.sort(allKeys);
+		int rank = 0;
+		for (NativeOrder key : allKeys) {
+			if (key.compareTo(selfKey) < 0) rank++;
+		}
+		return new RankInfo(rank, selfKey, registered, allKeys);
+	}
+
+	/**
+	 * Records generated wraps in memory; when any plugin-added (unregistered) mixin joins a decision, rewrites the
+	 * {@code order} attribute in place across all live wraps for that decision so native order holds even for dynamic mixins.
+	 */
+	private static void rememberAndReorder(String decisionKey, String handlerId, RankInfo info,
+			List<AnnotationNode> wraps) {
+		List<LiveHook> hooks = LIVE_HOOKS.computeIfAbsent(decisionKey, k -> new ArrayList<>());
+		synchronized (hooks) {
+			hooks.removeIf(h -> h.id().equals(handlerId));
+			hooks.add(new LiveHook(handlerId, info.key(), wraps, info.registered()));
+			boolean anyDynamic = false;
+			for (LiveHook h : hooks) if (!h.registered()) { anyDynamic = true; break; }
+			if (!anyDynamic) return;
+			// Merge registered peer keys with dynamic hooks so every hook's rank is consistent.
+			List<NativeOrder> combined = new ArrayList<>(info.registeredPeerKeys());
+			for (LiveHook h : hooks) {
+				if (!h.registered() && !combined.contains(h.key())) combined.add(h.key());
+			}
+			Collections.sort(combined);
+			for (LiveHook h : hooks) {
+				int rank = 0;
+				for (NativeOrder key : combined) if (key.compareTo(h.key()) < 0) rank++;
+				for (AnnotationNode wrap : h.wraps()) applyOrder(wrap, rank);
+			}
+		}
+	}
+
+	private static void applyOrder(AnnotationNode wrap, int rank) {
+		if (wrap.values == null) wrap.values = new ArrayList<>();
+		for (int i = 0; i + 1 < wrap.values.size(); i += 2) {
+			if ("order".equals(wrap.values.get(i))) {
+				if (rank <= 0) {
+					wrap.values.remove(i + 1);
+					wrap.values.remove(i);
+				} else {
+					wrap.values.set(i + 1, DEFAULT_ORDER - rank);
+				}
+				return;
+			}
+		}
+		if (rank > 0) {
+			wrap.values.add("order");
+			wrap.values.add(DEFAULT_ORDER - rank);
+		}
 	}
 
 	/** One host: the current method, the carrier's call standing for the decision there, and which of its operands is which argument. */
@@ -328,7 +503,7 @@ public final class UncalledDecisionEntries {
 
 	/** Moves the injector; null when it moved, otherwise why it could not (and nothing of the mixin changed). */
 	private static String apply(ClassNode mixin, MethodNode handler, AnnotationNode injector, MethodNode decision, List<Entry> entries,
-			Function<String, ClassNode> code) {
+			Function<String, ClassNode> code, int rank, List<AnnotationNode> generatedWraps) {
 		// The body keeps the handler's name with the rule's suffix; MixinHandlerShim.markAsides gives it the mixin's mark once
 		// every rule has run, so a second mixin's same-named handler keeps a body of its own in the target.
 		String name = handler.name, original = name + CarrierDecisions.SUFFIX;
@@ -350,6 +525,8 @@ public final class UncalledDecisionEntries {
 			AnnotationNode wrap = new AnnotationNode(WRAP), at = new AnnotationNode(AT);
 			at.values = new ArrayList<>(List.of("value", "INVOKE", "target", member(entry.carrier())));
 			wrap.values = new ArrayList<>(List.of("method", new ArrayList<>(List.of(entry.host().name + entry.host().desc)), "at", at));
+			applyOrder(wrap, rank);
+			generatedWraps.add(wrap);
 			MethodNode wrapper = wrappers.get(i);
 			if (visible) wrapper.visibleAnnotations = new ArrayList<>(List.of(wrap));
 			else wrapper.invisibleAnnotations = new ArrayList<>(List.of(wrap));

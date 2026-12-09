@@ -37,13 +37,15 @@ import net.forbric.kernel.mixin.MixinHandlerShim;
  */
 class UncalledDecisionTwoMixinsWeaveTest {
 	private static final Path SOURCES = Path.of("src/test/resources/weave/uncalleddup");
-	private static final String CONFIG = "uncalleddup.mixins.json", BLOCKED = "uncalleddup-blocked.mixins.json";
+	private static final String CONFIG = "uncalleddup.mixins.json", BLOCKED = "uncalleddup-blocked.mixins.json",
+			PRIORITY = "uncalleddup-priority.mixins.json", BOTH_CANCEL = "uncalleddup-both-cancel.mixins.json";
 	private static final String TARGET = "net/minecraft/fixture/weir/Weir";
 	private static final String STONE = "Lnet/minecraft/fixture/weir/Stone;", FACE = "Lnet/minecraft/fixture/weir/Face;";
 
 	@TempDir static Path work;
 	private static Path fixture;
-	private static WeaveHarness.Result moved, unmarked, blocked, natively;
+	private static WeaveHarness.Result moved, unmarked, blocked, natively, off,
+			priorityMoved, priorityNatively, cancelMoved, cancelNatively;
 
 	@BeforeAll static void weave() throws Exception {
 		List<Path> sources;
@@ -53,7 +55,11 @@ class UncalledDecisionTwoMixinsWeaveTest {
 		List<Path> nativeSources = new ArrayList<>(sources);
 		nativeSources.remove(SOURCES.resolve("net/minecraft/fixture/weir/Weir.java"));
 		nativeSources.add(SOURCES.resolve("native/net/minecraft/fixture/weir/Weir.java"));
-		Map<String, Path> configs = Map.of(CONFIG, SOURCES.resolve(CONFIG), BLOCKED, SOURCES.resolve(BLOCKED));
+		Map<String, Path> configs = Map.of(
+				CONFIG, SOURCES.resolve(CONFIG),
+				BLOCKED, SOURCES.resolve(BLOCKED),
+				PRIORITY, SOURCES.resolve(PRIORITY),
+				BOTH_CANCEL, SOURCES.resolve(BOTH_CANCEL));
 		Path nativeFixture = WeaveHarness.fixture(work, "native", nativeSources, configs, List.of("-g"));
 		fixture = NativeWeaveReferences.with(work, WeaveHarness.fixture(work, "uncalleddup", sources, configs, List.of("-g")),
 				NativeWeaveReferences.classes(nativeFixture));
@@ -61,11 +67,17 @@ class UncalledDecisionTwoMixinsWeaveTest {
 		Path uncalled = work.resolve("uncalled-extra.txt");
 		Files.writeString(uncalled, TARGET + "#opens(" + STONE + ")Z | FABRIC | " + side + "\n"
 				+ TARGET + "#opens(" + STONE + FACE + ")Z | FABRIC | " + side + " " + TARGET + "#opens(" + STONE + ")Z | " + TARGET + "#opens(" + STONE + ")Z\n");
-		moved = run(fixture, "moved", Map.of(MergedBaseUncalledMethods.EXTRA_PROPERTY, uncalled.toString()));
-		unmarked = run(fixture, "unmarked", Map.of(MergedBaseUncalledMethods.EXTRA_PROPERTY, uncalled.toString(), MixinHandlerShim.MARK_PROPERTY, "off"));
-		blocked = WeaveHarness.run(work, "blocked", fixture, BLOCKED, "latch", Ecosystem.FABRIC, EnvType.CLIENT, "io.wren.latch.Probe", "probe",
-				Map.of(MergedBaseUncalledMethods.EXTRA_PROPERTY, uncalled.toString()));
-		natively = run(nativeFixture, "native", Map.of());
+		Map<String, String> extra = Map.of(MergedBaseUncalledMethods.EXTRA_PROPERTY, uncalled.toString());
+		moved = run(fixture, CONFIG, "moved", extra);
+		off = run(fixture, CONFIG, "off", Map.of(MergedBaseUncalledMethods.EXTRA_PROPERTY, uncalled.toString(),
+				net.forbric.kernel.mixin.UncalledDecisionEntries.PROPERTY, "off"));
+		unmarked = run(fixture, CONFIG, "unmarked", Map.of(MergedBaseUncalledMethods.EXTRA_PROPERTY, uncalled.toString(), MixinHandlerShim.MARK_PROPERTY, "off"));
+		blocked = run(fixture, BLOCKED, "blocked", extra);
+		natively = run(nativeFixture, CONFIG, "native", Map.of());
+		priorityMoved = run(fixture, PRIORITY, "priority-moved", extra);
+		priorityNatively = run(nativeFixture, PRIORITY, "priority-native", Map.of());
+		cancelMoved = run(fixture, BOTH_CANCEL, "cancel-moved", extra);
+		cancelNatively = run(nativeFixture, BOTH_CANCEL, "cancel-native", Map.of());
 	}
 
 	@Test void eachMixinKeepsItsOwnBodyAndEveryPlaceAnswersAsNatively() throws Exception {
@@ -86,10 +98,31 @@ class UncalledDecisionTwoMixinsWeaveTest {
 		WeaveHarness.assertWovenAndVerified(moved, TARGET, fixture);
 	}
 
-	/** What is not native yet (see the class comment): the order of the two moved hooks, and the second's run after the first cancels. */
-	@Test void theTwoMovedHooksRunInTheReverseOfTheNativeOrder() {
-		assertTrue(cases(natively).startsWith("latch/clay/clay/EAST -> SIDE [latch clay/null, latchB clay/null, latch latch/EAST]"), natively.describe());
-		assertTrue(cases(moved).startsWith("latch/clay/clay/EAST -> SIDE [latchB clay/null, latch clay/null, latchB latch/EAST, latch latch/EAST]"), moved.describe());
+	/** Moved HEAD hooks preserve native execution order and cancellation skipping across mixins. */
+	@Test void theTwoMovedHooksRunInTheNativeOrder() {
+		assertEquals(cases(natively), cases(moved), moved.describe() + "\n" + natively.describe());
+		assertTrue(cases(moved).startsWith("latch/clay/clay/EAST -> SIDE [latch clay/null, latchB clay/null, latch latch/EAST]"), moved.describe());
+	}
+
+	/** A lower @Mixin(priority = 900) runs before default priority 1000, matching native HEAD order. */
+	@Test void priorityOrdersMovedHooksAsNatively() throws Exception {
+		assertTrue(cases(priorityNatively).startsWith("latch/clay/clay/EAST -> SIDE [latchP clay/null, latch clay/null, latchP latch/EAST, latch latch/EAST]"),
+				priorityNatively.describe());
+		assertEquals(cases(priorityNatively), cases(priorityMoved), priorityMoved.describe() + "\n" + priorityNatively.describe());
+		WeaveHarness.assertWovenAndVerified(priorityMoved, TARGET, fixture);
+	}
+
+	/** When both moved hooks are cancellable, the natively-first hook cancels first and wins, skipping the second. */
+	@Test void twoCancellableMovedHooksPreserveWhoWins() throws Exception {
+		assertEquals(cases(cancelNatively), cases(cancelMoved), cancelMoved.describe() + "\n" + cancelNatively.describe());
+		assertTrue(cases(cancelMoved).contains("latch/clay/clay/NORTH -> NONE [latch clay/null, latchC clay/null, latch latch/NORTH"),
+				cancelMoved.describe());
+		WeaveHarness.assertWovenAndVerified(cancelMoved, TARGET, fixture);
+	}
+
+	@Test void switchedOffNeitherHookRuns() {
+		assertFalse(cases(off).contains("latch "), off.describe());
+		assertFalse(cases(off).contains("latchB "), off.describe());
 	}
 
 	@Test void unmarkedTheTwoBodiesCollideAndTheGameMethodThrows() {
@@ -124,7 +157,7 @@ class UncalledDecisionTwoMixinsWeaveTest {
 		return "<no cases printed>";
 	}
 
-	private static WeaveHarness.Result run(Path fixture, String label, Map<String, String> properties) throws Exception {
-		return WeaveHarness.run(work, label, fixture, CONFIG, "latch", Ecosystem.FABRIC, EnvType.CLIENT, "io.wren.latch.Probe", "probe", properties);
+	private static WeaveHarness.Result run(Path fixture, String config, String label, Map<String, String> properties) throws Exception {
+		return WeaveHarness.run(work, label, fixture, config, "latch", Ecosystem.FABRIC, EnvType.CLIENT, "io.wren.latch.Probe", "probe", properties);
 	}
 }

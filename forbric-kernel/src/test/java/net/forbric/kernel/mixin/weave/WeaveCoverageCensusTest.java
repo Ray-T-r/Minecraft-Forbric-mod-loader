@@ -119,7 +119,7 @@ class WeaveCoverageCensusTest {
 			Map.entry("NativeValueStores", Switch.own("forbric.nativeValueStores")), // NativeValueStoresWeaveTest
 			Map.entry("ReplacedDecisionValues", Switch.own("forbric.replacedDecisionValues")), // ReplacedDecisionValuesWeaveTest
 			Map.entry("CarrierDecisions", Switch.own("forbric.carrierDecisions")), // CarrierDecisionsWeaveTest
-			Map.entry("CarrierGuardedPoints", Switch.own("forbric.carrierGuardedPoints")), // CarrierGuardedPointsWeaveTest
+			Map.entry("CarrierGuardedPoints", Switch.own("forbric.carrierGuardedPoints", "forbric.carrierGuardedWraps")), // CarrierGuardedPointsWeaveTest, CarrierGuardedWrapsWeaveTest
 			Map.entry("CarrierDefaultChains", Switch.own("forbric.carrierDefaultChains")), // CarrierDefaultChainsWeaveTest
 			Map.entry("CarrierReturnedCalls", Switch.own("forbric.carrierReturnedCalls")), // CarrierReturnedCallsWeaveTest
 			Map.entry("NativeSliceOccurrences", Switch.own("forbric.nativeSliceOccurrences")), // NativeSliceOccurrencesWeaveTest

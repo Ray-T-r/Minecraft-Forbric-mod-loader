@@ -154,6 +154,18 @@ public final class CarrierRenames {
 	 */
 	static final String UNCALLED = "UNCALLED";
 
+	/** The native method ({@code name + descriptor}) a carrier renamed or split into {@code renamed} on {@code owner}, or null. */
+	static String originalOf(String owner, String renamed, Ecosystem ecosystem) {
+		if (owner == null || renamed == null || ecosystem == null) return null;
+		String found = null;
+		for (Row row : rows()) {
+			if (!row.owner().equals(owner) || !row.renamed().equals(renamed) || !row.ecosystems().contains(ecosystem)) continue;
+			if (found != null && !found.equals(row.method())) return null;
+			found = row.method();
+		}
+		return found;
+	}
+
 	private static volatile List<Row> rows;
 
 	private CarrierRenames() {

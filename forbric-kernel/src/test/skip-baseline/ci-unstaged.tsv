@@ -418,6 +418,7 @@ test	net.forbric.kernel.mixin.AddedCallOccurrencesTest	createsCommandsHookCounts
 test	net.forbric.kernel.mixin.AddedCallOccurrencesTest	createsUseItemOnInjectorCountsVanillasMainHandCallOnly()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.AddedCallOccurrencesTest	onVanillaOrSwitchedOffNothingIsNumbered()	[fixture:staged] actual game required
 test	net.forbric.kernel.mixin.AddedCallOccurrencesTest	puzzleslibsBreedingHookCountsVanillasStoreOnly()	[fixture:staged] game jar
+test	net.forbric.kernel.mixin.BareNameOverloadCensusTest	theFourFirstCallsVanillaOverloadsOnTheTwinnedBaseArePinned()	[fixture:staged] the staged base required
 test	net.forbric.kernel.mixin.BarrelRollCameraAdapterTest	actualModBindsOrdinaryMirroredAndBedCallsAndKeepsShareSlotValid()	[fixture:third-party] build/compat-inputs/c2me-barrel-20261001/do_a_barrel_roll-fabric-3.8.4+26.2.jar absent
 test	net.forbric.kernel.mixin.BarrelRollCameraAdapterTest	vanillaShapeOffSwitchAndUnexpectedCarrierShapeRemainUntouched()	[fixture:third-party] build/compat-inputs/c2me-barrel-20261001/do_a_barrel_roll-fabric-3.8.4+26.2.jar absent
 test	net.forbric.kernel.mixin.BlockBreakCallbackShapesTest	aShorterCaptureNoneOrLocalsByTypeAreServed()	[fixture:third-party] real fixture required: build/compat-inputs/carpet/mods/fabric-carpet-26.2+v260616.jar

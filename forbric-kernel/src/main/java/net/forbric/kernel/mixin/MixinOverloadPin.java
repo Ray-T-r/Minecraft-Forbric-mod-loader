@@ -18,14 +18,21 @@ package net.forbric.kernel.mixin;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.IntInsnNode;
+import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
+import net.forbric.api.Ecosystem;
+import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
 
 /**
@@ -82,11 +89,25 @@ public final class MixinOverloadPin {
 	static final String PROPERTY = "forbric.mixinOverloadPin";
 
 	private static final String INJECT_DESC = "Lorg/spongepowered/asm/mixin/injection/Inject;";
+	private static final String MODIFY_CONSTANT_DESC = "Lorg/spongepowered/asm/mixin/injection/ModifyConstant;";
+	private static final String MODIFY_VARIABLE_DESC = "Lorg/spongepowered/asm/mixin/injection/ModifyVariable;";
+	private static final String WRAP_METHOD_DESC = "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;";
+	private static final String OPERATION_DESC = "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;";
 	private static final String COERCE_DESC = "Lorg/spongepowered/asm/mixin/injection/Coerce;";
 	private static final String MIXIN_DESC = "Lorg/spongepowered/asm/mixin/Mixin;";
 	private static final String CALLBACK_INFO = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
 	private static final String CALLBACK_INFO_RETURNABLE =
 			"org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable";
+	private static final Set<String> SPONGE_FULL_CAPTURE = Set.of(
+			"Lorg/spongepowered/asm/mixin/injection/Redirect;",
+			"Lorg/spongepowered/asm/mixin/injection/ModifyArg;",
+			"Lorg/spongepowered/asm/mixin/injection/ModifyArgs;",
+			MODIFY_VARIABLE_DESC,
+			MODIFY_CONSTANT_DESC);
+	private static final Set<String> TRAILING_SUGAR = Set.of(
+			"Lcom/llamalad7/mixinextras/sugar/Local;",
+			"Lcom/llamalad7/mixinextras/sugar/Share;",
+			"Lcom/llamalad7/mixinextras/sugar/Cancellable;");
 
 	/**
 	 * Mixin class → why one of its injections cannot bind.
@@ -110,14 +131,21 @@ public final class MixinOverloadPin {
 	}
 
 	/**
-	 * Pins every name-only {@code @Inject} selector in {@code mixin} that Mixin would bind to an overload its handler
-	 * cannot take, when exactly one other overload fits; explains the ones that still cannot bind.
+	 * Pins every name-only injector selector in {@code mixin} that Mixin would bind to a carrier-added first overload
+	 * that cannot take the handler or drops its {@code @At} anchors, when vanilla's overload declared behind it fits;
+	 * explains the {@code @Inject} ones that still cannot bind.
 	 *
 	 * @param targets resolves a target class's internal name to its node, or null when it cannot be read; a
 	 *                target that cannot be read simply leaves its selectors alone
 	 * @return how many selectors were pinned
 	 */
 	public static int pin(ClassNode mixin, Function<String, ClassNode> targets) {
+		return pin(mixin, targets, NativeGameReferences::reference);
+	}
+
+	/** As above, with an explicit native-reference reader (used by {@link ForbricMixinService} and tests). */
+	public static int pin(ClassNode mixin, Function<String, ClassNode> targets,
+			BiFunction<Ecosystem, String, ClassNode> natives) {
 		if (!enabled() || mixin == null || mixin.methods == null || targets == null) return 0;
 
 		List<String> targetNames = targetsOf(mixin);
@@ -125,9 +153,9 @@ public final class MixinOverloadPin {
 
 		int pinned = 0;
 		for (MethodNode method : mixin.methods) {
-			AnnotationNode inject = annotation(method, INJECT_DESC);
-			if (inject == null) continue;
-			pinned += pinSelectors(mixin, method, inject, targetNames, targets);
+			AnnotationNode injector = MixinFit.injectorOf(method);
+			if (injector == null) continue;
+			pinned += pinSelectors(mixin, method, injector, targetNames, targets, natives);
 		}
 		return pinned;
 	}
@@ -144,14 +172,26 @@ public final class MixinOverloadPin {
 
 	/** As above, with the mixin that declares {@code handler}, whose {@code @Surrogate}s Mixin may bind instead of it. */
 	public static MethodNode destination(ClassNode mixin, MethodNode handler, String selector, ClassNode target) {
+		return destination(mixin, handler, selector, target, NativeGameReferences::reference);
+	}
+
+	/** As above, with an explicit native-reference reader. */
+	static MethodNode destination(ClassNode mixin, MethodNode handler, String selector, ClassNode target,
+			BiFunction<Ecosystem, String, ClassNode> natives) {
 		if (handler == null || selector == null || target == null || target.methods == null || !bareName(selector)) return null;
-		AnnotationNode inject = annotation(handler, INJECT_DESC);
-		if (inject == null || !pinnable(handler, inject)) return null;
-		String pinned = pinnedSelector(mixin, handler, selector.trim(), List.of(target.name), name -> target);
+		AnnotationNode injector = MixinFit.injectorOf(handler);
+		if (injector == null || !pinnable(handler, injector)) return null;
+		String name = selector.trim();
+		String pinned = INJECT_DESC.equals(injector.desc)
+				? pinnedSelector(mixin, handler, name, List.of(target.name), n -> target)
+				: null;
+		if (pinned == null) {
+			pinned = vanillaOverloadSelector(mixin, handler, injector, name, List.of(target.name), n -> target, natives);
+		}
 		if (pinned == null) return null;
 		String desc = pinned.substring(pinned.indexOf('('));
 		for (MethodNode method : target.methods) {
-			if (method.name.equals(selector.trim()) && method.desc.equals(desc)) return method;
+			if (method.name.equals(name) && method.desc.equals(desc)) return method;
 		}
 		return null;
 	}
@@ -181,11 +221,13 @@ public final class MixinOverloadPin {
 	}
 
 	@SuppressWarnings("unchecked")
-	private static int pinSelectors(ClassNode mixin, MethodNode handler, AnnotationNode inject,
-			List<String> targetNames, Function<String, ClassNode> targets) {
-		List<Object> values = inject.values;
+	private static int pinSelectors(ClassNode mixin, MethodNode handler, AnnotationNode injector,
+			List<String> targetNames, Function<String, ClassNode> targets,
+			BiFunction<Ecosystem, String, ClassNode> natives) {
+		List<Object> values = injector.values;
 		if (values == null) return 0;
-		boolean pinnable = pinnable(handler, inject);
+		boolean isInject = INJECT_DESC.equals(injector.desc);
+		boolean pinnable = pinnable(handler, injector);
 
 		int pinned = 0;
 		for (int i = 0; i + 1 < values.size(); i += 2) {
@@ -195,22 +237,336 @@ public final class MixinOverloadPin {
 			for (int j = 0; j < selectors.size(); j++) {
 				if (!(selectors.get(j) instanceof String selector) || !bareName(selector)) continue;
 				String name = selector.trim();
-				String explicit = pinnable ? pinnedSelector(mixin, handler, name, targetNames, targets) : null;
-				if (explicit == null) {
-					explain(mixin, handler, name, targetNames, targets);
+				String explicit = isInject && pinnable ? pinnedSelector(mixin, handler, name, targetNames, targets) : null;
+				if (explicit != null) {
+					selectors.set(j, explicit);
+					changed = true;
+					pinned++;
+					ForbricLog.warn("[Forbric/Mixin] %s.%s selects %s by name, and the current class declares more than one "
+							+ "method of that name: Mixin would bind the first, which does not take this handler's arguments, "
+							+ "and fail the whole mixin. Pinned to %s, the one overload the handler was written for",
+							mixin.name, handler.name, name, explicit);
 					continue;
 				}
-				selectors.set(j, explicit);
-				changed = true;
-				pinned++;
-				ForbricLog.warn("[Forbric/Mixin] %s.%s selects %s by name, and the current class declares more than one "
-						+ "method of that name: Mixin would bind the first, which does not take this handler's arguments, "
-						+ "and fail the whole mixin. Pinned to %s, the one overload the handler was written for",
-						mixin.name, handler.name, name, explicit);
+				String byVanilla = pinnable
+						? vanillaOverloadSelector(mixin, handler, injector, name, targetNames, targets, natives)
+						: null;
+				if (byVanilla != null) {
+					selectors.set(j, byVanilla);
+					changed = true;
+					pinned++;
+					ForbricLog.info("[Forbric/Mixin] %s.%s selects %s by name; the first declared overload differs from "
+							+ "vanilla's and drops its anchor or rejects its parameters — pinned to %s",
+							mixin.name, handler.name, name, byVanilla);
+					continue;
+				}
+				if (isInject) explain(mixin, handler, name, targetNames, targets);
 			}
 			if (changed) values.set(i + 1, selectors);
 		}
 		return pinned;
+	}
+
+	/**
+	 * For any Fabric injector with a single bare-name selector: when the target's first declared overload differs from
+	 * vanilla's first declared overload, vanilla's overload still exists and runs in the base (not listed as uncalled),
+	 * and binding the first overload would drop an {@code @At}/{@code @Constant} anchor or reject captured parameters
+	 * that vanilla's overload satisfies, returns {@code name + vanillaDesc}. Leaves working first overloads untouched.
+	 */
+	static String vanillaOverloadSelector(ClassNode mixin, MethodNode handler, AnnotationNode injector, String name,
+			List<String> targetNames, Function<String, ClassNode> targets,
+			BiFunction<Ecosystem, String, ClassNode> natives) {
+		if (!enabled() || mixin == null || natives == null || name.startsWith("lambda$")) return null;
+		if (MixinStubRebind.ecosystemOf(mixin.name) != Ecosystem.FABRIC) return null;
+		String chosen = null;
+		boolean needed = false;
+		for (String targetName : targetNames) {
+			ClassNode target = targets.apply(targetName);
+			if (target == null || target.methods == null) return null;
+			MethodNode first = firstDeclared(target, name);
+			if (first == null) continue;
+			ClassNode vanilla = natives.apply(Ecosystem.FABRIC, targetName);
+			if (vanilla == null || vanilla.methods == null) return null;
+			MethodNode vanillaFirst = firstDeclared(vanilla, name);
+			if (vanillaFirst == null) return null;
+			String here;
+			if (first.desc.equals(vanillaFirst.desc)) {
+				here = first.desc;
+			} else {
+				MethodNode vanillaInBase = declared(target, name, vanillaFirst.desc);
+				if (vanillaInBase == null) return null;
+				// Never pin onto a dead twin — leave it to MixinTwinRebind or an honest NEVER_RUNS report.
+				if (MergedBaseUncalledMethods.neverRuns(target, vanillaInBase, Ecosystem.FABRIC) != null) return null;
+				// An instance handler cannot bind a static target method.
+				if ((vanillaInBase.access & Opcodes.ACC_STATIC) != 0 && (handler.access & Opcodes.ACC_STATIC) == 0) return null;
+				AnchorCheck anchors = checkAnchors(injector, first, vanillaInBase);
+				if (anchors.checked > 0 && !anchors.allInVanilla) return null;
+				ParamCheck params = checkParameters(mixin, handler, injector, first, vanillaInBase);
+				if (!params.fitsVanilla) return null;
+				boolean losesAnchor = anchors.checked > 0 && anchors.anyMissInFirst && anchors.allInVanilla;
+				boolean losesParams = !params.fitsFirst && params.fitsVanilla && (anchors.checked == 0 || anchors.allInVanilla);
+				if (losesAnchor || losesParams) {
+					here = vanillaInBase.desc;
+					needed = true;
+				} else {
+					here = first.desc;
+				}
+			}
+			if (chosen != null && !chosen.equals(here)) return null;
+			chosen = here;
+		}
+		return needed ? name + chosen : null;
+	}
+
+	private record AnchorCheck(int checked, boolean anyMissInFirst, boolean allInVanilla) {
+	}
+
+	private record ParamCheck(boolean fitsFirst, boolean fitsVanilla) {
+	}
+
+	private static AnchorCheck checkAnchors(AnnotationNode injector, MethodNode first, MethodNode vanilla) {
+		if (first.instructions == null || first.instructions.size() == 0
+				|| vanilla.instructions == null || vanilla.instructions.size() == 0) {
+			return new AnchorCheck(0, false, false);
+		}
+		int checked = 0;
+		boolean anyMissInFirst = false;
+		boolean allInVanilla = true;
+		for (AnnotationNode at : MixinFit.atNodes(injector)) {
+			String value = MixinFit.asString(MixinFit.value(at, "value"));
+			if (value == null) continue;
+			Boolean inFirst = null, inVanilla = null;
+			if ("INVOKE".equals(value) || "INVOKE_ASSIGN".equals(value) || "FIELD".equals(value)) {
+				String target = MixinFit.asString(MixinFit.value(at, "target"));
+				if (target == null) continue;
+				inFirst = matchesMemberAt(first, value, target);
+				inVanilla = matchesMemberAt(vanilla, value, target);
+			} else if ("NEW".equals(value)) {
+				String target = MixinFit.asString(MixinFit.value(at, "target"));
+				if (target == null) continue;
+				inFirst = MixinFit.constructions(first, target) > 0;
+				inVanilla = MixinFit.constructions(vanilla, target) > 0;
+			} else if ("CONSTANT".equals(value)) {
+				List<String> args = MixinFit.stringList(MixinFit.value(at, "args"));
+				Boolean f = matchesConstantArgs(first, args);
+				Boolean v = matchesConstantArgs(vanilla, args);
+				if (f != null && v != null) { inFirst = f; inVanilla = v; }
+			}
+			if (inFirst != null && inVanilla != null) {
+				checked++;
+				if (!inFirst) anyMissInFirst = true;
+				if (!inVanilla) allInVanilla = false;
+			}
+		}
+		if (MODIFY_CONSTANT_DESC.equals(injector.desc)) {
+			Object constant = MixinFit.value(injector, "constant");
+			List<AnnotationNode> constants = new ArrayList<>();
+			if (constant instanceof AnnotationNode a) constants.add(a);
+			else if (constant instanceof List<?> list) {
+				for (Object o : list) if (o instanceof AnnotationNode a) constants.add(a);
+			}
+			for (AnnotationNode c : constants) {
+				Boolean f = matchesConstantAnnotation(first, c);
+				Boolean v = matchesConstantAnnotation(vanilla, c);
+				if (f != null && v != null) {
+					checked++;
+					if (!f) anyMissInFirst = true;
+					if (!v) allInVanilla = false;
+				}
+			}
+		}
+		return new AnchorCheck(checked, anyMissInFirst, allInVanilla);
+	}
+
+	private static boolean matchesMemberAt(MethodNode method, String atValue, String atTarget) {
+		Boolean selects = MixinTargetSelectors.selects(method, atValue, atTarget);
+		return selects != null ? selects : MixinFit.containsMember(method, atTarget);
+	}
+
+	private static Boolean matchesConstantArgs(MethodNode method, List<String> args) {
+		if (args.isEmpty()) return null;
+		boolean anyChecked = false;
+		for (String arg : args) {
+			int eq = arg.indexOf('=');
+			if (eq <= 0 || eq >= arg.length() - 1) continue;
+			String key = arg.substring(0, eq).trim();
+			String val = arg.substring(eq + 1).trim();
+			Boolean matched = matchConstantKeyValue(method, key, val);
+			if (matched == null) continue;
+			anyChecked = true;
+			if (!matched) return false;
+		}
+		return anyChecked ? true : null;
+	}
+
+	private static Boolean matchesConstantAnnotation(MethodNode method, AnnotationNode constant) {
+		if (constant == null || constant.values == null) return null;
+		boolean anyChecked = false;
+		for (int i = 0; i + 1 < constant.values.size(); i += 2) {
+			String key = String.valueOf(constant.values.get(i));
+			Object val = constant.values.get(i + 1);
+			Boolean matched = switch (key) {
+				case "nullValue" -> Boolean.TRUE.equals(val) ? hasNullConstant(method) : null;
+				case "intValue" -> val instanceof Number n ? hasIntConstant(method, n.intValue()) : null;
+				case "floatValue" -> val instanceof Number n ? hasFloatConstant(method, n.floatValue()) : null;
+				case "longValue" -> val instanceof Number n ? hasLongConstant(method, n.longValue()) : null;
+				case "doubleValue" -> val instanceof Number n ? hasDoubleConstant(method, n.doubleValue()) : null;
+				case "stringValue" -> val instanceof String s ? hasStringConstant(method, s) : null;
+				case "classValue" -> val instanceof Type t ? hasTypeConstant(method, t) : null;
+				default -> null;
+			};
+			if (matched == null) continue;
+			anyChecked = true;
+			if (!matched) return false;
+		}
+		return anyChecked ? true : null;
+	}
+
+	private static Boolean matchConstantKeyValue(MethodNode method, String key, String val) {
+		try {
+			return switch (key) {
+				case "nullValue" -> "true".equalsIgnoreCase(val) ? hasNullConstant(method) : null;
+				case "intValue" -> hasIntConstant(method, Integer.parseInt(val));
+				case "floatValue" -> hasFloatConstant(method, Float.parseFloat(val));
+				case "longValue" -> hasLongConstant(method, Long.parseLong(val));
+				case "doubleValue" -> hasDoubleConstant(method, Double.parseDouble(val));
+				case "stringValue" -> hasStringConstant(method, val);
+				case "classValue" -> hasTypeConstant(method, Type.getType(val.startsWith("L") ? val : "L" + val.replace('.', '/') + ";"));
+				default -> null;
+			};
+		} catch (RuntimeException malformed) {
+			Caught.expected(malformed);
+			return null;
+		}
+	}
+
+	private static boolean hasNullConstant(MethodNode method) {
+		for (AbstractInsnNode insn : method.instructions) if (insn.getOpcode() == Opcodes.ACONST_NULL) return true;
+		return false;
+	}
+
+	private static boolean hasIntConstant(MethodNode method, int want) {
+		for (AbstractInsnNode insn : method.instructions) {
+			int op = insn.getOpcode();
+			if (op >= Opcodes.ICONST_M1 && op <= Opcodes.ICONST_5 && (op - Opcodes.ICONST_0) == want) return true;
+			if (insn instanceof IntInsnNode i && (op == Opcodes.BIPUSH || op == Opcodes.SIPUSH) && i.operand == want) return true;
+			if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof Integer n && n == want) return true;
+		}
+		return false;
+	}
+
+	private static boolean hasFloatConstant(MethodNode method, float want) {
+		for (AbstractInsnNode insn : method.instructions) {
+			int op = insn.getOpcode();
+			if (op == Opcodes.FCONST_0 && Float.compare(0f, want) == 0) return true;
+			if (op == Opcodes.FCONST_1 && Float.compare(1f, want) == 0) return true;
+			if (op == Opcodes.FCONST_2 && Float.compare(2f, want) == 0) return true;
+			if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof Float f && Float.compare(f, want) == 0) return true;
+		}
+		return false;
+	}
+
+	private static boolean hasLongConstant(MethodNode method, long want) {
+		for (AbstractInsnNode insn : method.instructions) {
+			int op = insn.getOpcode();
+			if (op == Opcodes.LCONST_0 && want == 0L) return true;
+			if (op == Opcodes.LCONST_1 && want == 1L) return true;
+			if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof Long l && l == want) return true;
+		}
+		return false;
+	}
+
+	private static boolean hasDoubleConstant(MethodNode method, double want) {
+		for (AbstractInsnNode insn : method.instructions) {
+			int op = insn.getOpcode();
+			if (op == Opcodes.DCONST_0 && Double.compare(0d, want) == 0) return true;
+			if (op == Opcodes.DCONST_1 && Double.compare(1d, want) == 0) return true;
+			if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof Double d && Double.compare(d, want) == 0) return true;
+		}
+		return false;
+	}
+
+	private static boolean hasStringConstant(MethodNode method, String want) {
+		for (AbstractInsnNode insn : method.instructions) {
+			if (insn instanceof LdcInsnNode ldc && want.equals(ldc.cst)) return true;
+		}
+		return false;
+	}
+
+	private static boolean hasTypeConstant(MethodNode method, Type want) {
+		for (AbstractInsnNode insn : method.instructions) {
+			if (insn instanceof LdcInsnNode ldc && want.equals(ldc.cst)) return true;
+		}
+		return false;
+	}
+
+	private static ParamCheck checkParameters(ClassNode mixin, MethodNode handler, AnnotationNode injector,
+			MethodNode first, MethodNode vanilla) {
+		if (INJECT_DESC.equals(injector.desc)) {
+			boolean fitsFirst = MixinHandlerShim.binds(handler.desc, first.desc) || surrogateTakes(mixin, handler, first);
+			boolean fitsVanilla = MixinHandlerShim.binds(handler.desc, vanilla.desc) || surrogateTakes(mixin, handler, vanilla);
+			return new ParamCheck(fitsFirst, fitsVanilla);
+		}
+		Type[] params = Type.getArgumentTypes(handler.desc);
+		int plain = params.length;
+		for (int i = 0; i < params.length; i++) {
+			if (hasTrailingSugar(handler, i)) { plain = i; break; }
+		}
+		if (WRAP_METHOD_DESC.equals(injector.desc)) {
+			return new ParamCheck(wrapMethodFits(handler, params, plain, first), wrapMethodFits(handler, params, plain, vanilla));
+		}
+		int own = MODIFY_VARIABLE_DESC.equals(injector.desc) ? (plain >= 1 ? 1 : -1)
+				: MixinStubRebind.intrinsicArity(injector, params, plain, vanilla);
+		if (own < 0 || plain <= own) {
+			return new ParamCheck(true, true);
+		}
+		boolean fitsFirst = capturesFit(injector.desc, params, own, plain, first);
+		boolean fitsVanilla = capturesFit(injector.desc, params, own, plain, vanilla);
+		return new ParamCheck(fitsFirst, fitsVanilla);
+	}
+
+	private static boolean wrapMethodFits(MethodNode handler, Type[] params, int plain, MethodNode target) {
+		if (!Type.getReturnType(handler.desc).equals(Type.getReturnType(target.desc))) return false;
+		Type[] targetParams = Type.getArgumentTypes(target.desc);
+		if (plain != targetParams.length + 1) return false;
+		if (!OPERATION_DESC.equals(params[targetParams.length].getDescriptor())) return false;
+		for (int i = 0; i < targetParams.length; i++) {
+			if (!params[i].equals(targetParams[i])) return false;
+		}
+		return true;
+	}
+
+	private static boolean capturesFit(String injectorDesc, Type[] params, int own, int plain, MethodNode target) {
+		int captured = plain - own;
+		Type[] targetParams = Type.getArgumentTypes(target.desc);
+		if (SPONGE_FULL_CAPTURE.contains(injectorDesc)) {
+			if (captured != targetParams.length) return false;
+		} else if (captured > targetParams.length) {
+			return false;
+		}
+		for (int i = 0; i < captured; i++) {
+			if (!params[own + i].equals(targetParams[i])) return false;
+		}
+		return true;
+	}
+
+	private static boolean hasTrailingSugar(MethodNode handler, int index) {
+		for (List<AnnotationNode>[] table : java.util.Arrays.asList(handler.visibleParameterAnnotations,
+				handler.invisibleParameterAnnotations)) {
+			if (table == null || index >= table.length || table[index] == null) continue;
+			for (AnnotationNode a : table[index]) if (TRAILING_SUGAR.contains(a.desc)) return true;
+		}
+		return false;
+	}
+
+	private static MethodNode firstDeclared(ClassNode type, String name) {
+		for (MethodNode m : type.methods) if (m.name.equals(name)) return m;
+		return null;
+	}
+
+	private static MethodNode declared(ClassNode type, String name, String desc) {
+		for (MethodNode m : type.methods) if (m.name.equals(name) && m.desc.equals(desc)) return m;
+		return null;
 	}
 
 	/**
