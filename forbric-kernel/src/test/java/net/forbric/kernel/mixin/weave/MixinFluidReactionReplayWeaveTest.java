@@ -55,10 +55,12 @@ class MixinFluidReactionReplayWeaveTest {
 		try (Stream<Path> walk = Files.walk(SOURCES)) {
 			sources = walk.filter(p -> p.toString().endsWith(".java") && !SOURCES.relativize(p).startsWith("native")).sorted().toList();
 		}
-		assertEquals(18, sources.size(), "the fixture's sources changed; update this test with it: " + sources);
+		assertEquals(19, sources.size(), "the fixture's sources changed; update this test with it: " + sources);
 		Map<String, Path> configs = Map.of(GLOW_CONFIG, SOURCES.resolve(GLOW_CONFIG), SLUICE_CONFIG, SOURCES.resolve(SLUICE_CONFIG));
 		List<Path> nativeSources = new ArrayList<>(sources);
 		nativeSources.remove(SOURCES.resolve("net/minecraft/world/level/block/LiquidBlock.java"));
+		nativeSources.remove(SOURCES.resolve("net/neoforged/neoforge/fluids/FluidInteractionRegistry.java"));
+		nativeSources.remove(SOURCES.resolve("net/neoforged/neoforge/event/EventHooks.java"));
 		nativeSources.add(SOURCES.resolve("native/net/minecraft/world/level/block/LiquidBlock.java"));
 		// The game jar keeps its LocalVariableTable, and the captured handler is written against vanilla's locals.
 		natives = WeaveHarness.fixture(work, "fluidreplay-native", nativeSources, configs, List.of("-g"));
@@ -107,10 +109,10 @@ class MixinFluidReactionReplayWeaveTest {
 	/**
 	 * The per-handler wraps ({@code -Dforbric.fluidReactionNeighbourChange.replay=off}) still serve the HEAD hook, but no
 	 * wrap of the registry question can hand the captured handler vanilla's locals: on a neighbour change it never runs and
-	 * the registry makes obsidian.
+	 * the registry makes obsidian (firing NeoForge's FluidPlaceBlockEvent).
 	 */
 	@Test void withoutTheReplayTheCapturedHandlerRunsOnPlacementAlone() throws Exception {
-		assertEquals("neighbor gold: head" + CELL + ", registry" + CELL + ", set obsidian" + CELL + ", event1501" + CELL + "; block=obsidian",
+		assertEquals("neighbor gold: head" + CELL + ", registry" + CELL + ", fluidPlaceEvent obsidian" + CELL + ", set obsidian" + CELL + ", event1501" + CELL + "; block=obsidian",
 				update(arms, "neighbor gold"), arms.describe());
 		assertEquals("neighbor sponge: head" + CELL + "; block=lava", update(arms, "neighbor sponge"), arms.describe());
 		assertTrue(update(arms, "place gold").endsWith("block=crying_obsidian"), arms.describe());
@@ -119,13 +121,42 @@ class MixinFluidReactionReplayWeaveTest {
 
 	/** With the neighbour-change wraps off neither hook runs on a neighbour change: the registry alone decides. */
 	@Test void switchedOffNeitherHookRunsOnANeighbourChange() throws Exception {
-		assertEquals("neighbor gold: registry" + CELL + ", set obsidian" + CELL + ", event1501" + CELL + "; block=obsidian",
+		assertEquals("neighbor gold: registry" + CELL + ", fluidPlaceEvent obsidian" + CELL + ", set obsidian" + CELL + ", event1501" + CELL + "; block=obsidian",
 				update(off, "neighbor gold"), off.describe());
-		assertEquals("neighbor sponge: registry" + CELL + ", set obsidian" + CELL + ", event1501" + CELL + "; block=obsidian",
+		assertEquals("neighbor sponge: registry" + CELL + ", fluidPlaceEvent obsidian" + CELL + ", set obsidian" + CELL + ", event1501" + CELL + "; block=obsidian",
 				update(off, "neighbor sponge"), off.describe());
 		assertTrue(update(off, "place gold").endsWith("block=crying_obsidian"), off.describe());
 		assertFalse(calls(woven(off), "shouldSpreadLiquid", false), off.describe());
 		WeaveHarness.assertWovenAndVerified(off, TARGET, genuine);
+	}
+
+	/**
+	 * Replayed vanilla reactions must still fire NeoForge's {@code BlockEvent.FluidPlaceBlockEvent} once on a neighbour
+	 * change (matching the registry path) and on placement too; a cancelled capture reaction or vetoed/open cell fires none.
+	 */
+	@Test void replayedVanillaReactionsStillFireFluidPlaceBlockEventOnce() {
+		for (WeaveHarness.Result run : List.of(glowFirst, sluiceFirst)) {
+			assertEquals(1, count(update(run, "neighbor stone"), "fluidPlaceEvent obsidian" + CELL), run.describe());
+			assertEquals(1, count(update(run, "place stone"), "fluidPlaceEvent obsidian" + CELL), run.describe());
+			assertEquals(0, count(update(run, "neighbor gold"), "fluidPlaceEvent"), run.describe());
+			assertEquals(0, count(update(run, "place gold"), "fluidPlaceEvent"), run.describe());
+			assertEquals(0, count(update(run, "neighbor open"), "fluidPlaceEvent"), run.describe());
+			assertEquals(0, count(update(run, "neighbor sponge"), "fluidPlaceEvent"), run.describe());
+		}
+		assertEquals(1, count(update(arms, "neighbor stone"), "fluidPlaceEvent obsidian" + CELL), arms.describe());
+		assertEquals(1, count(update(off, "neighbor stone"), "fluidPlaceEvent obsidian" + CELL), off.describe());
+	}
+
+	/** A NeoForge FluidPlaceBlockEvent listener that changes the resulting state takes effect on both paths. */
+	@Test void fluidPlaceBlockEventListenerCanOverrideResultingBlockState() throws Exception {
+		var glow = new WeaveHarness.Config(GLOW_CONFIG, "glow", Ecosystem.FABRIC);
+		var sluice = new WeaveHarness.Config(SLUICE_CONFIG, "sluice", Ecosystem.FABRIC);
+		WeaveHarness.Result overridden = WeaveHarness.run(work, "event-override", genuine, List.of(glow, sluice), List.of(),
+				EnvType.SERVER, "fixture.fluidreplay.Probe", "probeEventOverride", Map.of());
+		assertEquals("place override: head" + CELL + ", glow obsidian" + CELL + ", fluidPlaceEvent obsidian" + CELL + ", set basalt" + CELL + ", event1501" + CELL + "; block=basalt",
+				update(overridden, "place override"), overridden.describe());
+		assertEquals("neighbor override: head" + CELL + ", glow obsidian" + CELL + ", fluidPlaceEvent obsidian" + CELL + ", set basalt" + CELL + ", event1501" + CELL + "; block=basalt",
+				update(overridden, "neighbor override"), overridden.describe());
 	}
 
 	@Test void theControlsFlipTheNeighbourChange() throws Exception {
@@ -140,9 +171,9 @@ class MixinFluidReactionReplayWeaveTest {
 	 */
 	private static boolean matchesNative(WeaveHarness.Result run, WeaveHarness.Result oracle) throws Exception {
 		String[] updates = trail(run).split(" \\| "), nativeUpdates = trail(oracle).split(" \\| ");
-		if (updates.length != 5 || nativeUpdates.length != 5) return false;
+		if (updates.length != 6 || nativeUpdates.length != 6) return false;
 		for (int i = 0; i < updates.length; i++) {
-			if (!withoutRegistry(updates[i]).equals(nativeUpdates[i])) return false;
+			if (!withoutCarrierHooks(updates[i]).equals(nativeUpdates[i])) return false;
 			boolean asked = updates[i].contains("registry" + CELL), ticked = nativeUpdates[i].contains("tick" + CELL);
 			if (updates[i].startsWith("neighbor") ? asked != ticked : asked) return false;
 			if (count(updates[i], "head" + CELL) != 1) return false;
@@ -156,10 +187,11 @@ class MixinFluidReactionReplayWeaveTest {
 		return n;
 	}
 
-	/** One update's trail without NeoForge's registry question. */
-	private static String withoutRegistry(String update) {
+	/** One update's trail without NeoForge's registry question and FluidPlaceBlockEvent hook. */
+	private static String withoutCarrierHooks(String update) {
 		int colon = update.indexOf(": "), semicolon = update.lastIndexOf("; ");
-		String steps = Arrays.stream(update.substring(colon + 2, semicolon).split(", ")).filter(step -> !step.equals("registry" + CELL))
+		String steps = Arrays.stream(update.substring(colon + 2, semicolon).split(", "))
+				.filter(step -> !step.equals("registry" + CELL) && !step.startsWith("fluidPlaceEvent "))
 				.collect(Collectors.joining(", "));
 		return update.substring(0, colon + 2) + (steps.isEmpty() ? "-" : steps) + update.substring(semicolon);
 	}

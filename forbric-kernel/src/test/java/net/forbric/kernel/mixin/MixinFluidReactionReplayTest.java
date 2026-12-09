@@ -198,4 +198,87 @@ class MixinFluidReactionReplayTest {
 				"the base's own neighbour change, which asks the registry, as the native one");
 		assertArrayEquals(before, CarpetMixinAdapterTest.bytes(c));
 	}
+
+	/**
+	 * Post-Mixin on the staged NeoForge LiquidBlock: both vanilla reaction {@code setBlockAndUpdate} calls inside
+	 * {@code shouldSpreadLiquid} are routed through {@code forbric$setFluidBlock} -> {@code EventHooks.fireFluidPlaceBlockEvent}.
+	 */
+	@Test void afterMixinRoutesShouldSpreadLiquidsSetBlockThroughFluidPlaceEvent() throws Exception {
+		ClassNode liquid = CarpetMixinAdapterTest.target(MixinFluidReactionAdapter.LIQUID);
+		byte[] original = CarpetMixinAdapterTest.bytes(liquid);
+		byte[] hooksBytes = CarpetMixinAdapterTest.bytes(CarpetMixinAdapterTest.target(MixinFluidReactionAdapter.EVENT_HOOKS));
+		byte[] patched = MixinFluidReactionAdapter.afterMixin(MixinFluidReactionAdapter.LIQUID, original,
+				name -> MixinFluidReactionAdapter.EVENT_HOOKS.equals(name) ? hooksBytes : null);
+		assertNotSame(original, patched);
+		ClassNode after = new ClassNode();
+		new org.objectweb.asm.ClassReader(patched).accept(after, 0);
+		MethodNode spread = after.methods.stream()
+				.filter(m -> (m.name + m.desc).equals(MixinFluidReactionAdapter.SPREAD)).findFirst().orElseThrow();
+		int routed = 0, direct = 0;
+		for (var insn : spread.instructions) {
+			if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call) {
+				if (call.owner.equals(MixinFluidReactionAdapter.LIQUID) && call.name.equals(MixinFluidReactionAdapter.SET_FLUID_BLOCK)) routed++;
+				if (call.owner.equals(MixinPlayerWorldCallbackAdapter.LEVEL) && call.name.equals(MixinFluidReactionAdapter.SET_BLOCK)) direct++;
+			}
+		}
+		assertEquals(2, routed, "both obsidian/cobblestone and basalt reaction placements");
+		assertEquals(0, direct, "no unhooked setBlockAndUpdate left in shouldSpreadLiquid");
+		MethodNode helper = CarpetMixinAdapterTest.method(after, MixinFluidReactionAdapter.SET_FLUID_BLOCK);
+		assertNotNull(helper, "forbric$setFluidBlock helper");
+		int eventCall = CarpetMixinAdapterTest.at(helper, call -> call.owner.equals(MixinFluidReactionAdapter.EVENT_HOOKS)
+				&& call.name.equals(MixinFluidReactionAdapter.FIRE_FLUID_PLACE)
+				&& call.desc.equals(MixinFluidReactionAdapter.FIRE_FLUID_PLACE_DESC));
+		int setCall = CarpetMixinAdapterTest.at(helper, call -> call.owner.equals(MixinPlayerWorldCallbackAdapter.LEVEL)
+				&& call.name.equals(MixinFluidReactionAdapter.SET_BLOCK)
+				&& call.desc.equals(MixinFluidReactionAdapter.SET_BLOCK_DESC));
+		assertTrue(0 <= eventCall && eventCall < setCall, "fireFluidPlaceBlockEvent then setBlockAndUpdate");
+		CarpetMixinAdapterTest.verify(after);
+		// Idempotent, and stands down when EventHooks is absent or replay is switched off.
+		assertSame(patched, MixinFluidReactionAdapter.afterMixin(MixinFluidReactionAdapter.LIQUID, patched,
+				name -> MixinFluidReactionAdapter.EVENT_HOOKS.equals(name) ? hooksBytes : null));
+		assertSame(original, MixinFluidReactionAdapter.afterMixin(MixinFluidReactionAdapter.LIQUID, original, name -> null));
+		for (String property : List.of(REPLAY_PROPERTY, MixinFluidReactionAdapter.NEIGHBOUR_PROPERTY)) {
+			String old = System.setProperty(property, "off");
+			try {
+				assertSame(original, MixinFluidReactionAdapter.afterMixin(MixinFluidReactionAdapter.LIQUID, original,
+						name -> MixinFluidReactionAdapter.EVENT_HOOKS.equals(name) ? hooksBytes : null), property);
+			} finally {
+				if (old == null) System.clearProperty(property);
+				else System.setProperty(property, old);
+			}
+		}
+	}
+
+	/** An inner wrap given an equal copy (such as {@code pos.immutable()}) on the same level is still deduplicated. */
+	@Test void kernelFluidReplayDeduplicatesEqualPosOnSameLevel(@org.junit.jupiter.api.io.TempDir Path work) throws Exception {
+		String source = java.nio.file.Files.readString(Path.of("src/runtime/java/net/forbric/kernel/runtime/KernelFluidReplay.java"));
+		Class<?> replay = net.forbric.kernel.transform.InjectorExecution.load(
+				net.forbric.kernel.transform.InjectorExecution.compile(work, java.util.Map.of("net.forbric.kernel.runtime.KernelFluidReplay", source)))
+				.loadClass("net.forbric.kernel.runtime.KernelFluidReplay");
+		var replayed = replay.getMethod("replayed", Object.class, Object.class);
+		var replaying = replay.getMethod("replaying", Object.class, Object.class);
+		var replayDone = replay.getMethod("replayDone", Object.class);
+		Object levelA = new Object(), levelB = new Object();
+		record Pos(int x, int y, int z) { }
+		Pos pos1 = new Pos(0, 64, 0), pos1Copy = new Pos(0, 64, 0), pos2 = new Pos(1, 64, 0);
+		assertEquals(false, replayed.invoke(null, levelA, pos1));
+		Object outer = replaying.invoke(null, levelA, pos1);
+		try {
+			assertEquals(true, replayed.invoke(null, levelA, pos1));
+			assertEquals(true, replayed.invoke(null, levelA, pos1Copy), "equal copy such as pos.immutable()");
+			assertEquals(false, replayed.invoke(null, levelA, pos2), "neighbouring cell");
+			assertEquals(false, replayed.invoke(null, levelB, pos1Copy), "different level");
+			Object nested = replaying.invoke(null, levelA, pos2);
+			try {
+				assertEquals(true, replayed.invoke(null, levelA, new Pos(1, 64, 0)));
+				assertEquals(false, replayed.invoke(null, levelA, pos1));
+			} finally {
+				replayDone.invoke(null, nested);
+			}
+			assertEquals(true, replayed.invoke(null, levelA, pos1Copy), "outer restored");
+		} finally {
+			replayDone.invoke(null, outer);
+		}
+		assertEquals(false, replayed.invoke(null, levelA, pos1), "cleaned up");
+	}
 }

@@ -81,6 +81,8 @@ public final class PostMixinFixups {
 		if (MAPPED_REGISTRY.equals(internal)) bytes = askTheRegistryWhetherAnAliasTargetExists(bytes);
 		// The fuel table a native build hands its caller, after every return hook (FabricFuelValuesInjector.afterMixin).
 		bytes = net.forbric.kernel.transform.FabricFuelValuesInjector.afterMixin(internal, bytes);
+		// Replayed vanilla lava reactions in LiquidBlock.shouldSpreadLiquid still fire NeoForge's FluidPlaceBlockEvent.
+		bytes = MixinFluidReactionAdapter.afterMixin(internal, bytes, ForbricMixinService::rawClassBytes);
 		return replayDelegatedConstructorInjections(internal, bytes, NativeGameReferences::reference, MixinStubRebind::ecosystemOf);
 	}
 

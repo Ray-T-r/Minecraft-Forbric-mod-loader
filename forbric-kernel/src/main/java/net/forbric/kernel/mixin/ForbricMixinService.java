@@ -106,6 +106,18 @@ public final class ForbricMixinService
 
 		return l;
 	}
+
+	/** Raw bytes of {@code internalName} from the active loader without defining the class, or null if unbound/absent. */
+	static byte[] rawClassBytes(String internalName) {
+		ForbricClassLoader l = gameLoader;
+		if (l == null) return null;
+		try (InputStream in = l.getResourceAsStream(internalName + ".class")) {
+			return in == null ? null : in.readAllBytes();
+		} catch (IOException unreadable) {
+			Caught.warn(unreadable, "[Forbric/Mixin] could not read %s; taken as absent", internalName);
+			return null;
+		}
+	}
 	/** Late structural plans register against their derived target, never a table of target names. Both bytecode
 	 * views share the loader's generation, so an in-flight old adapter reader cannot republish stale bytes. */
 	public static boolean registerBeforeDefinition(String target,Runnable registration){java.util.Objects.requireNonNull(registration);String binary=target.replace('/','.');ForbricClassLoader current=loader();return current.registerBeforeDefinition(binary,()->{try{registration.run();}finally{ADAPTER_CLASS_CACHE.remove(binary.replace('.','/')+".class");}});}

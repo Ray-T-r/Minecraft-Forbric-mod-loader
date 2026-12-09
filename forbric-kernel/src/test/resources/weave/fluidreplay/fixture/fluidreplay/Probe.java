@@ -20,10 +20,24 @@ public class Probe {
 		List<String> out = new ArrayList<>();
 		out.add(run("place gold", Blocks.GOLD_BLOCK, true, false));
 		out.add(run("neighbor gold", Blocks.GOLD_BLOCK, true, true));
+		out.add(run("place stone", Blocks.STONE, true, false));
 		out.add(run("neighbor stone", Blocks.STONE, true, true));
 		out.add(run("neighbor open", Blocks.STONE, false, true));
 		out.add(run("neighbor sponge", Blocks.SPONGE, true, true));
 		return String.join(" | ", out);
+	}
+
+	/** Exercises a NeoForge FluidPlaceBlockEvent listener overriding obsidian to basalt on placement and neighbour change. */
+	public String probeEventOverride() throws Exception {
+		Class<?> hooks = Class.forName("net.neoforged.neoforge.event.EventHooks");
+		var field = hooks.getField("override");
+		java.util.function.UnaryOperator<net.minecraft.world.level.block.state.BlockState> swap = state -> Blocks.BASALT.defaultBlockState();
+		field.set(null, swap);
+		try {
+			return run("place override", Blocks.STONE, true, false) + " | " + run("neighbor override", Blocks.STONE, true, true);
+		} finally {
+			field.set(null, null);
+		}
 	}
 
 	private static String run(String name, Block below, boolean water, boolean neighbour) {

@@ -6,6 +6,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.*;
 import net.forbric.api.Ecosystem;
@@ -19,6 +21,27 @@ import net.forbric.kernel.util.ForbricLog;
  * captures the method's locals (Better Nether's blue obsidian) as much as a HEAD, TAIL or reaction-point one; with
  * {@link #REPLAY_PROPERTY} off, by a per-handler wrap that runs a copy of one TAIL, reaction-point or HEAD handler
  * (fabric-block-api's flow veto, Create Fly's fluid reaction).
+ *
+ * <p>Because NeoForge's {@code LiquidBlock.shouldSpreadLiquid} is vanilla's bytecode and does not post
+ * {@code BlockEvent.FluidPlaceBlockEvent} (whereas NeoForge's {@code FluidInteractionRegistry} does), {@link #afterMixin}
+ * routes {@code shouldSpreadLiquid}'s own {@code Level.setBlockAndUpdate} calls through
+ * {@code EventHooks.fireFluidPlaceBlockEvent(level, pos, pos, state)} after Mixin weaving, preserving every injection
+ * point and local slot during weaving while ensuring replayed (and placed) vanilla lava reactions still fire NeoForge's
+ * event and honour a listener's state override.
+ *
+ * <p>Known semantic differences when the replay is active (any Fabric mixin binds {@code shouldSpreadLiquid}):
+ * <ul>
+ *   <li>Vanilla's {@code shouldSpreadLiquid} tests water by {@code FluidTags.WATER}, whereas NeoForge's
+ *       {@code FluidInteractionRegistry} tests by {@code FluidType}. A NeoForge mod fluid tagged
+ *       {@code #minecraft:water} therefore triggers vanilla's obsidian/cobblestone reaction on a neighbour change too
+ *       (matching placement, where NeoForge's base already calls {@code shouldSpreadLiquid}), whereas native NeoForge's
+ *       neighbour change does not trigger it.</li>
+ *   <li>Vanilla's lava reactions (and Fabric hooks in {@code shouldSpreadLiquid}) decide across all
+ *       {@code POSSIBLE_FLOW_DIRECTIONS} before NeoForge's registry runs on a neighbour change (matching placement),
+ *       whereas native NeoForge's registry checks every interaction per direction.</li>
+ *   <li>A NeoForge mod's own injector on {@code shouldSpreadLiquid}, which native NeoForge runs on placement alone,
+ *       also runs on a neighbour change when a Fabric mixin enables the replay.</li>
+ * </ul>
  *
  * <p>Two older rewrites served the merged base, whose placement asked MinecraftForge's registry and whose neighbour change
  * asked NeoForge's, so neither host called {@code shouldSpreadLiquid}: a TAIL handler wrapped into both registry calls, and
@@ -66,6 +89,13 @@ public final class MixinFluidReactionAdapter {
 	static final String REPLAYS = "net/forbric/kernel/runtime/KernelFluidReplay";
 	static final String REACHES = "(L" + LIQUID + ";L" + LEVEL + ";" + POS + ")Z";
 	static final String TICK = "L" + LEVEL + ";scheduleTick(" + POS + "Lnet/minecraft/world/level/material/Fluid;I)V";
+	static final String EVENT_HOOKS = "net/neoforged/neoforge/event/EventHooks";
+	static final String FIRE_FLUID_PLACE = "fireFluidPlaceBlockEvent";
+	static final String LEVEL_ACCESSOR = "net/minecraft/world/level/LevelAccessor";
+	static final String FIRE_FLUID_PLACE_DESC = "(L" + LEVEL_ACCESSOR + ";" + POS + POS + STATE + ")" + STATE;
+	static final String SET_BLOCK = "setBlockAndUpdate";
+	static final String SET_BLOCK_DESC = "(" + POS + STATE + ")Z";
+	static final String SET_FLUID_BLOCK = "forbric$setFluidBlock";
 	private MixinFluidReactionAdapter() { }
 
 	static boolean neighbourChangeEnabled() {
@@ -219,11 +249,16 @@ public final class MixinFluidReactionAdapter {
 	 * <p>Every Fabric mixin of the block with a member Mixin binds to the method (any injector, or an {@code @Overwrite})
 	 * carries the same {@code @WrapOperation} ({@link #REPLAY}), and the per-handler wraps are not written: the replay
 	 * already runs those handlers, and both would run them twice. The wraps chain on the one call; the outermost asks and
-	 * marks the position it let through ({@code KernelFluidReplay}), so the others hand the question on unasked,
-	 * and no mixin that fails to apply takes the replay with it. Where the class the mod was compiled against is at hand,
-	 * its neighbour change must ask the method, once: that is what makes the replay native. One consequence of asking the
-	 * method: a NeoForge mod's own injector in it, which NeoForge's base runs on placement alone, then also runs on a
-	 * neighbour change, as vanilla's method runs on one.
+	 * marks the {@code (level, pos)} pair it let through ({@code KernelFluidReplay}, matched by level identity and
+	 * {@code Objects.equals} on {@code pos} so an intervening wrap passing {@code pos.immutable()} still hands on), so the
+	 * others hand the question on unasked and no mixin that fails to apply takes the replay with it. Where the class the mod
+	 * was compiled against is at hand, its neighbour change must ask the method, once: that is what makes the replay native.
+	 * Known semantic differences vs native NeoForge on a neighbour change when replay is active: (1) vanilla's method tests
+	 * water by {@code FluidTags.WATER} while NeoForge's registry tests by {@code FluidType}, so a NeoForge mod fluid tagged
+	 * {@code #minecraft:water} reacts to obsidian/cobblestone on a neighbour change too (as on placement); (2) vanilla's
+	 * lava rules and Fabric hooks decide across all flow directions before NeoForge's registry runs; (3) a NeoForge mod's
+	 * own injector in {@code shouldSpreadLiquid} also runs on a neighbour change. NeoForge's
+	 * {@code BlockEvent.FluidPlaceBlockEvent} is preserved by {@link #afterMixin}.
 	 */
 	private static int replay(ClassNode mixin, ClassNode liquid, MethodNode changed, MethodInsnNode call, Function<String, ClassNode> natives) {
 		if (liquid.methods.stream().noneMatch(m -> (m.name + m.desc).equals(SPREAD) && (m.access & Opcodes.ACC_STATIC) == 0)) return 0;
@@ -268,8 +303,9 @@ public final class MixinFluidReactionAdapter {
 		wrap.visibleAnnotations = new ArrayList<>(List.of(wrapOperation(host.name+host.desc,at("L"+call.owner+";"+call.name+call.desc))));
 		InsnList code=wrap.instructions;
 		LabelNode handOn=new LabelNode(),ask=new LabelNode(),start=new LabelNode(),end=new LabelNode(),thrown=new LabelNode();
-		// An outer copy of this wrap, in another mixin, asked vanilla's method for this question already: hand it on.
-		code.add(new VarInsnNode(Opcodes.ALOAD,2));code.add(new MethodInsnNode(Opcodes.INVOKESTATIC,REPLAYS,"replayed","(Ljava/lang/Object;)Z",false));
+		// An outer copy of this wrap, in another mixin, asked vanilla's method for this (level, pos) already: hand it on.
+		code.add(new VarInsnNode(Opcodes.ALOAD,1));code.add(new VarInsnNode(Opcodes.ALOAD,2));
+		code.add(new MethodInsnNode(Opcodes.INVOKESTATIC,REPLAYS,"replayed","(Ljava/lang/Object;Ljava/lang/Object;)Z",false));
 		code.add(new JumpInsnNode(Opcodes.IFNE,handOn));
 		code.add(new VarInsnNode(Opcodes.ALOAD,0));code.add(new TypeInsnNode(Opcodes.CHECKCAST,LIQUID));
 		code.add(new VarInsnNode(Opcodes.ALOAD,1));code.add(new VarInsnNode(Opcodes.ALOAD,2));state(code,1,2);
@@ -280,7 +316,8 @@ public final class MixinFluidReactionAdapter {
 		code.add(handOn);code.add(new FrameNode(Opcodes.F_SAME,0,null,0,null));
 		askRegistry(code);code.add(new InsnNode(Opcodes.IRETURN));
 		code.add(ask);code.add(new FrameNode(Opcodes.F_SAME,0,null,0,null));
-		code.add(new VarInsnNode(Opcodes.ALOAD,2));code.add(new MethodInsnNode(Opcodes.INVOKESTATIC,REPLAYS,"replaying","(Ljava/lang/Object;)Ljava/lang/Object;",false));
+		code.add(new VarInsnNode(Opcodes.ALOAD,1));code.add(new VarInsnNode(Opcodes.ALOAD,2));
+		code.add(new MethodInsnNode(Opcodes.INVOKESTATIC,REPLAYS,"replaying","(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",false));
 		code.add(new VarInsnNode(Opcodes.ASTORE,4));
 		code.add(start);
 		askRegistry(code);
@@ -347,6 +384,78 @@ public final class MixinFluidReactionAdapter {
 		if(!MixinCallbackShape.beforePoint(m,"INVOKE","L"+FLUID_STATE+";isSource()Z"))return false;
 		Object ordinal=MixinFit.value(MixinFit.atNodes(MixinFit.injectorOf(m)).getFirst(),"ordinal");
 		return ordinal==null||Integer.valueOf(-1).equals(ordinal)||Integer.valueOf(0).equals(ordinal);
+	}
+
+	/**
+	 * Post-Mixin repair for {@code LiquidBlock.shouldSpreadLiquid}: routes its reaction {@code Level.setBlockAndUpdate}
+	 * calls through NeoForge's {@code EventHooks.fireFluidPlaceBlockEvent(level, pos, pos, state)}, matching what
+	 * NeoForge's {@code FluidInteractionRegistry} does when it handles a neighbour change.
+	 *
+	 * <p>Runs after Mixin weaving so every guest injector anchored on {@code INVOKE Level.setBlockAndUpdate} (including
+	 * {@code LocalCapture} handlers such as Better Nether's blue obsidian) binds against vanilla's untouched bytecode and
+	 * runs before the event; a handler that cancels and places its own block does not emit a spurious event for the
+	 * cancelled vanilla block. Only applies structurally when {@code onPlace} calls {@code shouldSpreadLiquid}, the class
+	 * calls NeoForge's {@code FluidInteractionRegistry.canInteract}, {@code shouldSpreadLiquid} does not already call
+	 * {@code fireFluidPlaceBlockEvent}, and {@code EventHooks.fireFluidPlaceBlockEvent} is present on the classpath.
+	 */
+	static byte[] afterMixin(String internalName, byte[] bytes, Function<String, byte[]> classBytes) {
+		if (bytes == null || !LIQUID.equals(internalName)) return bytes;
+		if (!MixinPlayerWorldCallbackAdapter.enabled() || !neighbourChangeEnabled() || !replayEnabled()) return bytes;
+		ClassNode liquid = new ClassNode();
+		new ClassReader(bytes).accept(liquid, 0);
+		if (liquid.methods.stream().anyMatch(m -> m.name.equals(SET_FLUID_BLOCK))) return bytes;
+		MethodNode spread = liquid.methods.stream()
+				.filter(m -> (m.name + m.desc).equals(SPREAD) && (m.access & Opcodes.ACC_STATIC) == 0).findFirst().orElse(null);
+		MethodNode onPlace = named(liquid, "onPlace"), changed = named(liquid, "neighborChanged");
+		if (spread == null || onPlace == null || changed == null || spreadCalls(onPlace) != 1 || !registryCalls(onPlace).isEmpty()) return bytes;
+		// After MixinExtras wraps neighborChanged's canInteract, the INVOKESTATIC moves into a synthetic bridge method of LiquidBlock.
+		if (liquid.methods.stream().allMatch(m -> registryCalls(m).isEmpty())) return bytes;
+		for (var insn : spread.instructions) {
+			if (insn instanceof MethodInsnNode c && c.owner.equals(EVENT_HOOKS) && c.name.equals(FIRE_FLUID_PLACE)) return bytes;
+		}
+		if (!hasFluidPlaceEventHook(classBytes)) return bytes;
+		int replaced = 0;
+		for (var insn : spread.instructions) {
+			if (insn instanceof MethodInsnNode c && c.getOpcode() == Opcodes.INVOKEVIRTUAL
+					&& c.owner.equals(LEVEL) && c.name.equals(SET_BLOCK) && c.desc.equals(SET_BLOCK_DESC)) {
+				c.setOpcode(Opcodes.INVOKESTATIC);
+				c.owner = LIQUID;
+				c.name = SET_FLUID_BLOCK;
+				c.desc = "(L" + LEVEL + ";" + POS + STATE + ")Z";
+				c.itf = false;
+				replaced++;
+			}
+		}
+		if (replaced == 0) return bytes;
+		MethodNode helper = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+				SET_FLUID_BLOCK, "(L" + LEVEL + ";" + POS + STATE + ")Z", null, null);
+		InsnList code = helper.instructions;
+		code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		code.add(new VarInsnNode(Opcodes.ALOAD, 1));
+		code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		code.add(new VarInsnNode(Opcodes.ALOAD, 1));
+		code.add(new VarInsnNode(Opcodes.ALOAD, 1));
+		code.add(new VarInsnNode(Opcodes.ALOAD, 2));
+		code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, EVENT_HOOKS, FIRE_FLUID_PLACE, FIRE_FLUID_PLACE_DESC, false));
+		code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, LEVEL, SET_BLOCK, SET_BLOCK_DESC, false));
+		code.add(new InsnNode(Opcodes.IRETURN));
+		helper.maxStack = 6;
+		helper.maxLocals = 3;
+		liquid.methods.add(helper);
+		ClassWriter writer = new ClassWriter(0);
+		liquid.accept(writer);
+		ForbricLog.info("[Forbric/Mixin] %s.shouldSpreadLiquid now fires EventHooks.fireFluidPlaceBlockEvent at its %d reaction placement(s)",
+				LIQUID.replace('/', '.'), replaced);
+		return writer.toByteArray();
+	}
+
+	private static boolean hasFluidPlaceEventHook(Function<String, byte[]> classBytes) {
+		byte[] hooksBytes = classBytes == null ? null : classBytes.apply(EVENT_HOOKS);
+		if (hooksBytes == null) return false;
+		ClassNode hooks = new ClassNode();
+		new ClassReader(hooksBytes).accept(hooks, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+		return hooks.methods.stream().anyMatch(m -> m.name.equals(FIRE_FLUID_PLACE) && m.desc.equals(FIRE_FLUID_PLACE_DESC)
+				&& (m.access & (Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC)) == (Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC));
 	}
 
 	private static void callback(InsnList c,int slot) {

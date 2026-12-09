@@ -124,25 +124,26 @@ servers on `GATE_PORT` to `GATE_PORT+2`) and asserts 21/34, 34/34 and 32/34.
 
 `fluid-head-gate.py --fabric-api <fabric-api-0.161.0+26.2.jar> [--create <create-fly.jar>] [--staged-root <stage/run>]
 [--output DIR]` compiles the fluid HEAD-handler probe (a NeoForge driver) and the Fabric capture probe and runs their
-cases in three isolated dedicated servers (ports from `GATE_PORT`, else any free one). fabric-block-api's
-`FluidFlowEvents` veto (block-api 3.1.0, fabric-api 0.161.0 or later) and Create Fly's lava + honey reaction are
-cancellable HEAD injectors on vanilla's `LiquidBlock.shouldSpreadLiquid`; the capture probe is a reaction inside that
-method, at its first `setBlockAndUpdate`, with the method's locals captured (`CAPTURE_FAILSOFT`), plus a HEAD hook that
-counts entries. NeoForge's `onPlace` asks the method but its `neighborChanged` does not (it asks NeoForge's fluid
-interaction registry), so `MixinFluidReactionAdapter` asks vanilla's method again from a wrap of that registry question
-(the replay). The run with `-Dforbric.fluidReactionNeighbourChange=off` must fail exactly the neighbour-change cases
-(`neighbor.veto`, `neighbor.veto.reaction`, `neighbor.capture.open`, `neighbor.capture.reaction`, and
-`create.neighbor.reaction` with Create) and announce nothing; the run with
-`-Dforbric.fluidReactionNeighbourChange.replay=off` (one copied handler per mixin) must fail exactly
-`neighbor.capture.reaction`, whose captured locals no copied handler can be handed; the placement and un-vetoed cases
-pass in every run. The fixed run uses strict compatibility policy, must pass every case — the method entered once per
-neighbour change, however many mixins wrap the question — and must announce the replay of each loaded mixin. `--off
-<switch>` replaces the first negative run's switch and then only reports which cases fail. Every run must save and shut
-down normally; reports stay under the output directory. See [the probe's instructions](../../canary/fluidhead/README.md).
-`gate-m61-fluid-head.sh` runs it in the gate list (fabric-api 0.161.0 and Create Fly from `build/purefabric-2026-10-03`
-and `build/compat-inputs/create-fly`, `M61_FABRIC_API` / `M61_CREATE` override; servers on `GATE_PORT` to
-`GATE_PORT+2`) and asserts the three runs' lines. The capture probe compiles against vanilla's `26.2.jar` and the
-launcher's sponge-mixin jar (`FORBRIC_SPONGE_MIXIN` overrides).
+cases in isolated dedicated servers (ports from `GATE_PORT`, else any free one). fabric-block-api's `FluidFlowEvents`
+veto (block-api 3.1.0, fabric-api 0.161.0 or later) and Create Fly's lava + honey reaction are cancellable HEAD
+injectors on vanilla's `LiquidBlock.shouldSpreadLiquid`; the capture probe is a reaction inside that method, at its first
+`setBlockAndUpdate`, with the method's locals captured (`CAPTURE_FAILSOFT`), plus a HEAD hook that counts entries.
+NeoForge's `onPlace` asks the method but its `neighborChanged` does not (it asks NeoForge's fluid-interaction registry),
+so `MixinFluidReactionAdapter` asks vanilla's method again from a wrap of that registry question (the replay) and routes
+vanilla's reaction placements in `shouldSpreadLiquid` through `EventHooks.fireFluidPlaceBlockEvent` post-Mixin. Because
+Create Fly's HEAD injector handles lava + water in its own registry ahead of fabric-block-api's veto and vanilla's
+`setBlockAndUpdate` (verified on native Fabric 0.19.5), the vanilla+capture world runs without Create Fly across three
+phases: `off` (`-Dforbric.fluidReactionNeighbourChange=off`, 4/8 passed, failing the four neighbour-change cases
+`neighbor.veto`, `neighbor.veto.reaction`, `neighbor.capture.open`, `neighbor.capture.reaction`), `replay-off`
+(`-Dforbric.fluidReactionNeighbourChange.replay=off`, 7/8 passed, failing only `neighbor.capture.reaction`), and `fixed`
+(strict, 8/8 passed, including NeoForge's `FluidPlaceBlockEvent` count and state override on neighbour changes). With
+`--create`, two additional Create Fly runs (`create-off` 4/6, `create-fixed` strict 6/6) verify Create Fly's honey
+reaction and native HEAD ordering. `--off <switch>` replaces the negative runs' switch and then only reports which cases
+fail. Every run must save and shut down normally; reports stay under the output directory. See [the probe's
+instructions](../../canary/fluidhead/README.md). `gate-m61-fluid-head.sh` runs it in the gate list (fabric-api 0.161.0
+and Create Fly from `build/purefabric-2026-10-03` and `build/compat-inputs/create-fly`, `M61_FABRIC_API` / `M61_CREATE`
+override; servers on `GATE_PORT` to `GATE_PORT+4`) and asserts all five runs' lines. The capture probe compiles against
+vanilla's `26.2.jar` and the launcher's sponge-mixin jar (`FORBRIC_SPONGE_MIXIN` overrides).
 
 ## Fabric item and shears adaptations
 
