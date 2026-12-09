@@ -503,6 +503,367 @@ class CandidateContractScannerTest {
 		}
 	}
 
+	@Test void invokespecialConstructorAndSuperHelperAreStaticallyBound() throws Exception {
+		// Shape 1: new app/Helper(); INVOKESPECIAL <init>()V on a non-final class with a public ctor.
+		ClassWriter main = new ClassWriter(0);
+		main.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor init = main.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); init.visitCode();
+		init.visitTypeInsn(Opcodes.NEW, "app/Helper"); init.visitInsn(Opcodes.DUP);
+		init.visitMethodInsn(Opcodes.INVOKESPECIAL, "app/Helper", "<init>", "()V", false); init.visitInsn(Opcodes.POP);
+		init.visitInsn(Opcodes.RETURN); init.visitMaxs(2, 1); init.visitEnd(); main.visitEnd();
+		ClassWriter helper = new ClassWriter(0);
+		helper.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Helper", null, "java/lang/Object", null);
+		MethodVisitor ctor = helper.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null); ctor.visitCode();
+		ctor.visitVarInsn(Opcodes.ALOAD, 0); ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		ctor.visitMethodInsn(Opcodes.INVOKESTATIC, "dep/Api", "needed", "()V", false);
+		ctor.visitInsn(Opcodes.RETURN); ctor.visitMaxs(1, 1); ctor.visitEnd(); helper.visitEnd();
+		Path app = fabric("ctor-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}",
+				Map.of("app/Main.class", main.toByteArray(), "app/Helper.class", helper.toByteArray()));
+		Path neo = neo("ctor-dep-neo.jar", "dep", "1", Map.of("dep/Api.class", api("dep/Api", false)));
+		Path fab = fabric("ctor-dep-fab.jar", "dep", "2", "", Map.of("dep/Api.class", api("dep/Api", true)));
+		var claims = claims(app, neo, fab);
+		var rules = CandidateContractScanner.scan(claims, EnvType.CLIENT);
+		var result = JointCandidateSelector.solve(claims, rules, List.of(Ecosystem.NEOFORGE, Ecosystem.FABRIC), Map.of(), 1000);
+		assertEquals(JointCandidateSelector.Status.SOLVED, result.status(), rules.toString());
+		assertFalse(result.selected().contains(neo.toAbsolutePath().normalize()), "neo build missing dep/Api#needed must be suppressed");
+		assertTrue(result.selected().contains(fab.toAbsolutePath().normalize()));
+		assertTrue(rules.stream().anyMatch(r -> r.hard() && r.id().contains("dep/Api#needed()V")), rules.toString());
+		assertTrue(rules.stream().noneMatch(r -> r.id().startsWith("entry-closure:")), rules.toString());
+
+		// Shape 2: INVOKESPECIAL super.setup()V calling a protected non-final method in an in-jar superclass in another package.
+		reset();
+		ClassWriter base = new ClassWriter(0);
+		base.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/base/Base", null, "java/lang/Object", null);
+		MethodVisitor setup = base.visitMethod(Opcodes.ACC_PROTECTED, "setup", "()V", null, null); setup.visitCode();
+		setup.visitMethodInsn(Opcodes.INVOKESTATIC, "dep/Api", "needed", "()V", false);
+		setup.visitInsn(Opcodes.RETURN); setup.visitMaxs(0, 1); setup.visitEnd(); base.visitEnd();
+		ClassWriter sub = new ClassWriter(0);
+		sub.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/sub/Main", null, "app/base/Base", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor onInit = sub.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); onInit.visitCode();
+		onInit.visitVarInsn(Opcodes.ALOAD, 0); onInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "app/base/Base", "setup", "()V", false);
+		onInit.visitInsn(Opcodes.RETURN); onInit.visitMaxs(1, 1); onInit.visitEnd(); sub.visitEnd();
+		Path superApp = fabric("super-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.sub.Main\"]}",
+				Map.of("app/base/Base.class", base.toByteArray(), "app/sub/Main.class", sub.toByteArray()));
+		var superClaims = claims(superApp, neo, fab);
+		var superRules = CandidateContractScanner.scan(superClaims, EnvType.CLIENT);
+		var superResult = JointCandidateSelector.solve(superClaims, superRules, List.of(Ecosystem.NEOFORGE, Ecosystem.FABRIC), Map.of(), 1000);
+		assertEquals(JointCandidateSelector.Status.SOLVED, superResult.status(), superRules.toString());
+		assertTrue(superResult.selected().contains(fab.toAbsolutePath().normalize()));
+		assertTrue(superRules.stream().noneMatch(r -> r.id().startsWith("entry-closure:")), superRules.toString());
+	}
+
+	@Test void aProtectedSuperclassConstructorInADependencyIsAccessibleToItsSubclass() throws Exception {
+		ClassWriter main = new ClassWriter(0);
+		main.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor onInit = main.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); onInit.visitCode();
+		onInit.visitTypeInsn(Opcodes.NEW, "app/Sub"); onInit.visitInsn(Opcodes.DUP);
+		onInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "app/Sub", "<init>", "()V", false); onInit.visitInsn(Opcodes.POP);
+		onInit.visitInsn(Opcodes.RETURN); onInit.visitMaxs(2, 1); onInit.visitEnd(); main.visitEnd();
+		ClassWriter sub = new ClassWriter(0);
+		sub.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Sub", null, "dep/Base", null);
+		MethodVisitor subCtor = sub.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null); subCtor.visitCode();
+		subCtor.visitVarInsn(Opcodes.ALOAD, 0); subCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "dep/Base", "<init>", "()V", false);
+		subCtor.visitInsn(Opcodes.RETURN); subCtor.visitMaxs(1, 1); subCtor.visitEnd(); sub.visitEnd();
+		ClassWriter neoBase = new ClassWriter(0);
+		neoBase.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "dep/Base", null, "java/lang/Object", null);
+		MethodVisitor neoCtor = neoBase.visitMethod(Opcodes.ACC_PROTECTED, "<init>", "(I)V", null, null); neoCtor.visitCode();
+		neoCtor.visitVarInsn(Opcodes.ALOAD, 0); neoCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		neoCtor.visitInsn(Opcodes.RETURN); neoCtor.visitMaxs(1, 2); neoCtor.visitEnd(); neoBase.visitEnd();
+		ClassWriter fabBase = new ClassWriter(0);
+		fabBase.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "dep/Base", null, "java/lang/Object", null);
+		MethodVisitor fabCtor = fabBase.visitMethod(Opcodes.ACC_PROTECTED, "<init>", "()V", null, null); fabCtor.visitCode();
+		fabCtor.visitVarInsn(Opcodes.ALOAD, 0); fabCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		fabCtor.visitInsn(Opcodes.RETURN); fabCtor.visitMaxs(1, 1); fabCtor.visitEnd(); fabBase.visitEnd();
+
+		Path app = fabric("prot-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}",
+				Map.of("app/Main.class", main.toByteArray(), "app/Sub.class", sub.toByteArray()));
+		Path neo = neo("prot-dep-neo.jar", "dep", "1", Map.of("dep/Base.class", neoBase.toByteArray()));
+		Path fab = fabric("prot-dep-fab.jar", "dep", "2", "", Map.of("dep/Base.class", fabBase.toByteArray()));
+		var claims = claims(app, neo, fab);
+		var rules = CandidateContractScanner.scan(claims, EnvType.CLIENT);
+		var ctorRule = rules.stream().filter(r -> r.id().contains("dep/Base#<init>()V")).findFirst()
+				.orElseThrow(() -> new AssertionError(rules.toString()));
+		assertEquals(Set.of(fab.toAbsolutePath().normalize()), ctorRule.providers(), ctorRule.toString());
+		assertTrue(ctorRule.uncertainProviders().isEmpty(), ctorRule.toString());
+		var result = JointCandidateSelector.solve(claims, rules, List.of(Ecosystem.NEOFORGE, Ecosystem.FABRIC), Map.of(), 1000);
+		assertEquals(JointCandidateSelector.Status.SOLVED, result.status(), rules.toString());
+		assertTrue(result.selected().contains(fab.toAbsolutePath().normalize()));
+	}
+
+	@Test void anInheritedHelperIsResolvedTheWayTheJvmResolvesIt() throws Exception {
+		// 1) inherited-static in same jar: app/Helpers extends app/Base, INVOKESTATIC app/Helpers.h0()V -> app/Base.h0()V -> dep/Api.needed()V
+		ClassWriter main = new ClassWriter(0);
+		main.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor onInit = main.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); onInit.visitCode();
+		onInit.visitMethodInsn(Opcodes.INVOKESTATIC, "app/Helpers", "h0", "()V", false);
+		onInit.visitInsn(Opcodes.RETURN); onInit.visitMaxs(0, 1); onInit.visitEnd(); main.visitEnd();
+		ClassWriter base = new ClassWriter(0);
+		base.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Base", null, "java/lang/Object", null);
+		MethodVisitor h0 = base.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "h0", "()V", null, null); h0.visitCode();
+		h0.visitMethodInsn(Opcodes.INVOKESTATIC, "dep/Api", "needed", "()V", false);
+		h0.visitInsn(Opcodes.RETURN); h0.visitMaxs(0, 0); h0.visitEnd(); base.visitEnd();
+		ClassWriter helpers = new ClassWriter(0);
+		helpers.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Helpers", null, "app/Base", null); helpers.visitEnd();
+		Path app = fabric("inh-static-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}",
+				Map.of("app/Main.class", main.toByteArray(), "app/Base.class", base.toByteArray(), "app/Helpers.class", helpers.toByteArray()));
+		Path neo = neo("inh-static-dep-neo.jar", "dep", "1", Map.of("dep/Api.class", api("dep/Api", false)));
+		Path fab = fabric("inh-static-dep-fab.jar", "dep", "2", "", Map.of("dep/Api.class", api("dep/Api", true)));
+		var claims = claims(app, neo, fab);
+		var rules = CandidateContractScanner.scan(claims, EnvType.CLIENT);
+		assertTrue(rules.stream().noneMatch(r -> r.id().contains("resolution is not unique")), rules.toString());
+		var decision = DuplicateModArbiter.arbitrateJoint(claims, List.of(), EnvType.CLIENT);
+		assertTrue(decision.suppressed(neo), "inherited static helper must constrain dep/Api#needed");
+		assertTrue(CompatibilityFindings.all().isEmpty(), CompatibilityFindings.all().toString());
+
+		// 2) inherited-from-dependency: app/Config extends dep/Base, INVOKESTATIC app/Config.reg()V -> dep/Base.reg()V
+		reset();
+		ClassWriter cfgMain = new ClassWriter(0);
+		cfgMain.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor cfgInit = cfgMain.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); cfgInit.visitCode();
+		cfgInit.visitMethodInsn(Opcodes.INVOKESTATIC, "app/Config", "reg", "()V", false);
+		cfgInit.visitInsn(Opcodes.RETURN); cfgInit.visitMaxs(0, 1); cfgInit.visitEnd(); cfgMain.visitEnd();
+		ClassWriter cfg = new ClassWriter(0);
+		cfg.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Config", null, "dep/Base", null); cfg.visitEnd();
+		ClassWriter neoDepBase = new ClassWriter(0);
+		neoDepBase.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "dep/Base", null, "java/lang/Object", null); neoDepBase.visitEnd();
+		ClassWriter fabDepBase = new ClassWriter(0);
+		fabDepBase.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "dep/Base", null, "java/lang/Object", null);
+		MethodVisitor reg = fabDepBase.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "reg", "()V", null, null);
+		reg.visitCode(); reg.visitInsn(Opcodes.RETURN); reg.visitMaxs(0, 0); reg.visitEnd(); fabDepBase.visitEnd();
+		Path cfgApp = fabric("inh-dep-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}",
+				Map.of("app/Main.class", cfgMain.toByteArray(), "app/Config.class", cfg.toByteArray()));
+		Path cfgNeo = neo("inh-dep-neo.jar", "dep", "1", Map.of("dep/Base.class", neoDepBase.toByteArray()));
+		Path cfgFab = fabric("inh-dep-fab.jar", "dep", "2", "", Map.of("dep/Base.class", fabDepBase.toByteArray()));
+		var cfgClaims = claims(cfgApp, cfgNeo, cfgFab);
+		var cfgRules = CandidateContractScanner.scan(cfgClaims, EnvType.CLIENT);
+		assertTrue(cfgRules.stream().noneMatch(r -> r.id().contains("resolution is not unique")), cfgRules.toString());
+		assertTrue(DuplicateModArbiter.arbitrateJoint(cfgClaims, List.of(), EnvType.CLIENT).suppressed(cfgNeo),
+				"inherited static call leaving jar to a dependency superclass must constrain that dependency");
+
+		// 3) inherited non-final virtual (balm shape): resolved to superclass body (no "resolution is not unique"),
+		//    still reports dispatch uncertainty because non-final, and walks the superclass method body.
+		reset();
+		ClassWriter vMain = new ClassWriter(0);
+		vMain.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor vInit = vMain.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); vInit.visitCode();
+		vInit.visitInsn(Opcodes.ACONST_NULL);
+		vInit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "app/SubRuntime", "initializeRuntime", "()V", false);
+		vInit.visitInsn(Opcodes.RETURN); vInit.visitMaxs(1, 1); vInit.visitEnd(); vMain.visitEnd();
+		ClassWriter vBase = new ClassWriter(0);
+		vBase.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/CommonRuntime", null, "java/lang/Object", null);
+		MethodVisitor vRun = vBase.visitMethod(Opcodes.ACC_PUBLIC, "initializeRuntime", "()V", null, null); vRun.visitCode();
+		vRun.visitMethodInsn(Opcodes.INVOKESTATIC, "dep/Api", "needed", "()V", false);
+		vRun.visitInsn(Opcodes.RETURN); vRun.visitMaxs(0, 1); vRun.visitEnd(); vBase.visitEnd();
+		ClassWriter vSub = new ClassWriter(0);
+		vSub.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/SubRuntime", null, "app/CommonRuntime", null); vSub.visitEnd();
+		Path vApp = fabric("inh-virt-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}",
+				Map.of("app/Main.class", vMain.toByteArray(), "app/CommonRuntime.class", vBase.toByteArray(), "app/SubRuntime.class", vSub.toByteArray()));
+		var vClaims = claims(vApp, neo, fab);
+		var vRules = CandidateContractScanner.scan(vClaims, EnvType.CLIENT);
+		assertTrue(vRules.stream().noneMatch(r -> r.id().contains("resolution is not unique")), vRules.toString());
+		assertTrue(vRules.stream().anyMatch(r -> r.id().contains("app/CommonRuntime#initializeRuntime()V:local helper dispatch may select another body")), vRules.toString());
+		assertTrue(vRules.stream().anyMatch(r -> !r.hard() && r.id().contains("dep/Api#needed()V")), "superclass body must still be walked: " + vRules);
+
+		// 4) inherited interface default method on a final receiver class is uniquely dispatched.
+		reset();
+		ClassWriter dMain = new ClassWriter(0);
+		dMain.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor dInit = dMain.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); dInit.visitCode();
+		dInit.visitInsn(Opcodes.ACONST_NULL);
+		dInit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "app/Impl", "run", "()V", false);
+		dInit.visitInsn(Opcodes.RETURN); dInit.visitMaxs(1, 1); dInit.visitEnd(); dMain.visitEnd();
+		ClassWriter dIface = new ClassWriter(0);
+		dIface.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT, "app/Iface", null, "java/lang/Object", null);
+		MethodVisitor dDef = dIface.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null); dDef.visitCode();
+		dDef.visitMethodInsn(Opcodes.INVOKESTATIC, "dep/Api", "needed", "()V", false);
+		dDef.visitInsn(Opcodes.RETURN); dDef.visitMaxs(0, 1); dDef.visitEnd(); dIface.visitEnd();
+		ClassWriter dImpl = new ClassWriter(0);
+		dImpl.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "app/Impl", null, "java/lang/Object", new String[] {"app/Iface"}); dImpl.visitEnd();
+		Path dApp = fabric("inh-def-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}",
+				Map.of("app/Main.class", dMain.toByteArray(), "app/Iface.class", dIface.toByteArray(), "app/Impl.class", dImpl.toByteArray()));
+		var dClaims = claims(dApp, neo, fab);
+		var dResult = helperSelection(dClaims);
+		assertEquals(JointCandidateSelector.Status.SOLVED, dResult.status(), dResult.uncertain().toString());
+		assertTrue(dResult.selected().contains(fab.toAbsolutePath().normalize()));
+
+		// 5) ambiguous maximally-specific default methods across two in-jar superinterfaces must stay unproved.
+		reset();
+		ClassWriter ambMain = new ClassWriter(0);
+		ambMain.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor ambInit = ambMain.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); ambInit.visitCode();
+		ambInit.visitInsn(Opcodes.ACONST_NULL);
+		ambInit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "app/Both", "run", "()V", false);
+		ambInit.visitInsn(Opcodes.RETURN); ambInit.visitMaxs(1, 1); ambInit.visitEnd(); ambMain.visitEnd();
+		ClassWriter i1 = new ClassWriter(0);
+		i1.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT, "app/I1", null, "java/lang/Object", null);
+		MethodVisitor i1m = i1.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null); i1m.visitCode(); i1m.visitInsn(Opcodes.RETURN); i1m.visitMaxs(0, 1); i1m.visitEnd(); i1.visitEnd();
+		ClassWriter i2 = new ClassWriter(0);
+		i2.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT, "app/I2", null, "java/lang/Object", null);
+		MethodVisitor i2m = i2.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null); i2m.visitCode(); i2m.visitInsn(Opcodes.RETURN); i2m.visitMaxs(0, 1); i2m.visitEnd(); i2.visitEnd();
+		ClassWriter both = new ClassWriter(0);
+		both.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "app/Both", null, "java/lang/Object", new String[] {"app/I1", "app/I2"}); both.visitEnd();
+		Path ambApp = fabric("inh-amb-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}",
+				Map.of("app/Main.class", ambMain.toByteArray(), "app/I1.class", i1.toByteArray(), "app/I2.class", i2.toByteArray(), "app/Both.class", both.toByteArray()));
+		var ambResult = helperSelection(claims(ambApp, neo, fab));
+		assertEquals(JointCandidateSelector.Status.UNPROVED, ambResult.status(), ambResult.uncertain().toString());
+		assertTrue(ambResult.uncertain().stream().anyMatch(r -> r.detail().contains("ambiguous across superinterfaces")), ambResult.uncertain().toString());
+
+		// 6) Object.toString() on an in-jar class implementing a dependency marker interface must not demand toString() on the dependency interface.
+		reset();
+		ClassWriter objMain = new ClassWriter(0);
+		objMain.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor objInit = objMain.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); objInit.visitCode();
+		objInit.visitInsn(Opcodes.ACONST_NULL);
+		objInit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "app/Tagged", "toString", "()Ljava/lang/String;", false);
+		objInit.visitInsn(Opcodes.POP); objInit.visitInsn(Opcodes.RETURN); objInit.visitMaxs(1, 1); objInit.visitEnd(); objMain.visitEnd();
+		ClassWriter tagged = new ClassWriter(0);
+		tagged.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "app/Tagged", null, "java/lang/Object", new String[] {"dep/Marker"}); tagged.visitEnd();
+		ClassWriter marker = new ClassWriter(0);
+		marker.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT, "dep/Marker", null, "java/lang/Object", null); marker.visitEnd();
+		Path objApp = fabric("inh-obj-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}",
+				Map.of("app/Main.class", objMain.toByteArray(), "app/Tagged.class", tagged.toByteArray()));
+		Path objNeo = neo("inh-obj-neo.jar", "dep", "1", Map.of("dep/Marker.class", marker.toByteArray()));
+		Path objFab = fabric("inh-obj-fab.jar", "dep", "2", "", Map.of("dep/Marker.class", marker.toByteArray()));
+		var objResult = helperSelection(claims(objApp, objNeo, objFab));
+		assertEquals(JointCandidateSelector.Status.SOLVED, objResult.status(), objResult.toString());
+		assertTrue(objResult.unsatisfied().isEmpty(), objResult.unsatisfied().toString());
+		assertTrue(objResult.uncertain().isEmpty(), objResult.uncertain().toString());
+	}
+
+	@Test void aMemberInheritedFromAnAncestorInAnotherCandidateResolvesWithoutUncertainty() throws Exception {
+		// app calls INVOKEVIRTUAL mid/Host.isValid()Z; mid/Host extends base/ItemHost (in base.jar) which declares isValid()Z.
+		ClassWriter main = new ClassWriter(0);
+		main.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor onInit = main.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); onInit.visitCode();
+		onInit.visitInsn(Opcodes.ACONST_NULL);
+		onInit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "mid/Host", "isValid", "()Z", false);
+		onInit.visitInsn(Opcodes.POP); onInit.visitInsn(Opcodes.RETURN); onInit.visitMaxs(1, 1); onInit.visitEnd(); main.visitEnd();
+		ClassWriter host = new ClassWriter(0);
+		host.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "mid/Host", null, "base/ItemHost", null); host.visitEnd();
+		ClassWriter itemHostWith = new ClassWriter(0);
+		itemHostWith.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "base/ItemHost", null, "java/lang/Object", null);
+		MethodVisitor isValid = itemHostWith.visitMethod(Opcodes.ACC_PUBLIC, "isValid", "()Z", null, null); isValid.visitCode();
+		isValid.visitInsn(Opcodes.ICONST_1); isValid.visitInsn(Opcodes.IRETURN); isValid.visitMaxs(1, 1); isValid.visitEnd(); itemHostWith.visitEnd();
+		ClassWriter itemHostWithout = new ClassWriter(0);
+		itemHostWithout.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "base/ItemHost", null, "java/lang/Object", null); itemHostWithout.visitEnd();
+
+		Path app = fabric("xinv-app.jar", "app", "1", ",\"depends\":{\"mid\":\"*\"},\"entrypoints\":{\"main\":[\"app.Main\"]}",
+				Map.of("app/Main.class", main.toByteArray()));
+		Path mid = fabric("xinv-mid.jar", "mid", "1", ",\"depends\":{\"base\":\"*\"}", Map.of("mid/Host.class", host.toByteArray()));
+		Path baseWith = fabric("xinv-base-yes.jar", "base", "1", "", Map.of("base/ItemHost.class", itemHostWith.toByteArray()));
+		Path otherNeo = neo("xinv-other-neo.jar", "other", "1", Map.of());
+		Path otherFab = fabric("xinv-other-fab.jar", "other", "2", "", Map.of());
+		var claimsWith = List.of(
+				new DuplicateModArbiter.Claim(app, Ecosystem.FABRIC, List.of("app"), Map.of("app", "1")),
+				new DuplicateModArbiter.Claim(mid, Ecosystem.FABRIC, List.of("mid"), Map.of("mid", "1")),
+				new DuplicateModArbiter.Claim(baseWith, Ecosystem.FABRIC, List.of("base"), Map.of("base", "1")),
+				new DuplicateModArbiter.Claim(otherNeo, Ecosystem.NEOFORGE, List.of("other"), Map.of("other", "1")),
+				new DuplicateModArbiter.Claim(otherFab, Ecosystem.FABRIC, List.of("other"), Map.of("other", "2")));
+		var rulesWith = CandidateContractScanner.scan(claimsWith, EnvType.CLIENT);
+		var validRule = rulesWith.stream().filter(r -> r.id().contains("mid/Host#isValid()Z")).findFirst()
+				.orElseThrow(() -> new AssertionError(rulesWith.toString()));
+		assertEquals(Set.of(mid.toAbsolutePath().normalize()), validRule.providers(), validRule.toString());
+		assertTrue(validRule.uncertainProviders().isEmpty(), validRule.toString());
+
+		// Safety: when the ancestor in the other candidate lacks the member, it MUST stay UNKNOWN, never NO.
+		Path baseWithout = fabric("xinv-base-no.jar", "base", "1", "", Map.of("base/ItemHost.class", itemHostWithout.toByteArray()));
+		var claimsWithout = List.of(
+				new DuplicateModArbiter.Claim(app, Ecosystem.FABRIC, List.of("app"), Map.of("app", "1")),
+				new DuplicateModArbiter.Claim(mid, Ecosystem.FABRIC, List.of("mid"), Map.of("mid", "1")),
+				new DuplicateModArbiter.Claim(baseWithout, Ecosystem.FABRIC, List.of("base"), Map.of("base", "1")),
+				new DuplicateModArbiter.Claim(otherNeo, Ecosystem.NEOFORGE, List.of("other"), Map.of("other", "1")),
+				new DuplicateModArbiter.Claim(otherFab, Ecosystem.FABRIC, List.of("other"), Map.of("other", "2")));
+		var rulesWithout = CandidateContractScanner.scan(claimsWithout, EnvType.CLIENT);
+		var unknownRule = rulesWithout.stream().filter(r -> r.id().contains("mid/Host#isValid()Z")).findFirst()
+				.orElseThrow(() -> new AssertionError(rulesWithout.toString()));
+		assertTrue(unknownRule.providers().isEmpty(), unknownRule.toString());
+		assertEquals(Set.of(mid.toAbsolutePath().normalize()), unknownRule.uncertainProviders(),
+				"cross-inventory lookup must never invent Match.NO: " + unknownRule);
+	}
+
+	@Test void eachEntrypointGetsItsOwnHelperNodeBudget() throws Exception {
+		// 300 entrypoints each calling 2 helpers (900 total visits > 256); the last calls dep/Api.needed().
+		int entries = CandidateContractScanner.HELPER_NODE_LIMIT + 44;
+		ClassWriter w = new ClassWriter(0);
+		w.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Entries", null, "java/lang/Object", null);
+		List<String> mainList = new ArrayList<>();
+		for (int i = 0; i < entries; i++) {
+			mainList.add("\"app.Entries::e" + i + "\"");
+			MethodVisitor e = w.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "e" + i, "()V", null, null); e.visitCode();
+			e.visitMethodInsn(Opcodes.INVOKESTATIC, "app/Entries", "a" + i, "()V", false);
+			e.visitMethodInsn(Opcodes.INVOKESTATIC, "app/Entries", "b" + i, "()V", false);
+			e.visitInsn(Opcodes.RETURN); e.visitMaxs(0, 0); e.visitEnd();
+			MethodVisitor a = w.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "a" + i, "()V", null, null);
+			a.visitCode(); a.visitInsn(Opcodes.RETURN); a.visitMaxs(0, 0); a.visitEnd();
+			MethodVisitor b = w.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "b" + i, "()V", null, null);
+			b.visitCode();
+			if (i == entries - 1) b.visitMethodInsn(Opcodes.INVOKESTATIC, "dep/Api", "needed", "()V", false);
+			b.visitInsn(Opcodes.RETURN); b.visitMaxs(0, 0); b.visitEnd();
+		}
+		w.visitEnd();
+		Path app = fabric("many-entries-app.jar", "app", "1",
+				",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[" + String.join(",", mainList) + "]}",
+				Map.of("app/Entries.class", w.toByteArray()));
+		Path neo = neo("many-entries-dep-neo.jar", "dep", "1", Map.of("dep/Api.class", api("dep/Api", false)));
+		Path fab = fabric("many-entries-dep-fab.jar", "dep", "2", "", Map.of("dep/Api.class", api("dep/Api", true)));
+		var claims = claims(app, neo, fab);
+		var rules = CandidateContractScanner.scan(claims, EnvType.CLIENT);
+		assertTrue(rules.stream().noneMatch(r -> r.detail().contains("closure limit (depth=0")), rules.toString());
+		var result = JointCandidateSelector.solve(claims, rules, List.of(Ecosystem.NEOFORGE, Ecosystem.FABRIC), Map.of(), 1000);
+		assertEquals(JointCandidateSelector.Status.SOLVED, result.status(), result.uncertain().toString());
+		assertTrue(result.selected().contains(fab.toAbsolutePath().normalize()));
+	}
+
+	@Test void anUncontestedModsPolymorphicClosureDoesNotPolluteArbitration() throws Exception {
+		// Unrelated id 'other' is contested; 'app' does not depend on 'other' and has a polymorphic local helper.
+		ClassWriter w = new ClassWriter(0);
+		w.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "app/Main", null, "java/lang/Object", new String[] {"net/fabricmc/api/ModInitializer"});
+		MethodVisitor onInit = w.visitMethod(Opcodes.ACC_PUBLIC, "onInitialize", "()V", null, null); onInit.visitCode();
+		onInit.visitVarInsn(Opcodes.ALOAD, 0); onInit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "app/Main", "poly", "()V", false);
+		onInit.visitInsn(Opcodes.RETURN); onInit.visitMaxs(1, 1); onInit.visitEnd();
+		MethodVisitor poly = w.visitMethod(Opcodes.ACC_PUBLIC, "poly", "()V", null, null);
+		poly.visitCode(); poly.visitInsn(Opcodes.RETURN); poly.visitMaxs(0, 1); poly.visitEnd();
+		w.visitEnd();
+		Path app = fabric("unrel-app.jar", "app", "1", ",\"entrypoints\":{\"main\":[\"app.Main\"]}", Map.of("app/Main.class", w.toByteArray()));
+		Path otherNeo = neo("unrel-other-neo.jar", "other", "1", Map.of());
+		Path otherFab = fabric("unrel-other-fab.jar", "other", "2", "", Map.of());
+		var claims = List.of(
+				new DuplicateModArbiter.Claim(app, Ecosystem.FABRIC, List.of("app"), Map.of("app", "1")),
+				new DuplicateModArbiter.Claim(otherNeo, Ecosystem.NEOFORGE, List.of("other"), Map.of("other", "1")),
+				new DuplicateModArbiter.Claim(otherFab, Ecosystem.FABRIC, List.of("other"), Map.of("other", "2")));
+		var rules = CandidateContractScanner.scan(claims, EnvType.CLIENT);
+		assertTrue(rules.stream().noneMatch(r -> r.id().startsWith("entry-closure:")), rules.toString());
+		var result = JointCandidateSelector.solve(claims, rules, List.of(Ecosystem.NEOFORGE, Ecosystem.FABRIC), Map.of(), 1000);
+		assertEquals(JointCandidateSelector.Status.SOLVED, result.status(), result.uncertain().toString());
+		DuplicateModArbiter.arbitrateJoint(claims, List.of(), EnvType.CLIENT);
+		assertTrue(CompatibilityFindings.all().isEmpty(), CompatibilityFindings.all().toString());
+	}
+
+	@Test void aBundledEntrypointClassIsFoundInPhysicalScan() throws Exception {
+		ClassWriter boot = new ClassWriter(0);
+		boot.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "bundled/Boot", null, "java/lang/Object", null);
+		MethodVisitor init = boot.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "init", "()V", null, null); init.visitCode();
+		init.visitMethodInsn(Opcodes.INVOKESTATIC, "dep/Api", "needed", "()V", false);
+		init.visitInsn(Opcodes.RETURN); init.visitMaxs(0, 0); init.visitEnd(); boot.visitEnd();
+		Path app = fabric("bundled-app.jar", "app", "1", ",\"depends\":{\"dep\":\"*\"},\"entrypoints\":{\"main\":[\"bundled.Boot::init\"]}", Map.of());
+		Path lib = jar("bundled-lib.jar", Map.of("bundled/Boot.class", boot.toByteArray()));
+		Path neo = neo("bundled-dep-neo.jar", "dep", "1", Map.of("dep/Api.class", api("dep/Api", false)));
+		Path fab = fabric("bundled-dep-fab.jar", "dep", "2", "", Map.of("dep/Api.class", api("dep/Api", true)));
+		var claims = List.of(
+				new DuplicateModArbiter.Claim(app, Ecosystem.FABRIC, List.of("app"), Map.of("app", "1")),
+				new DuplicateModArbiter.Claim(lib, null, List.of(), Map.of()),
+				new DuplicateModArbiter.Claim(neo, Ecosystem.NEOFORGE, List.of("dep"), Map.of("dep", "1")),
+				new DuplicateModArbiter.Claim(fab, Ecosystem.FABRIC, List.of("dep"), Map.of("dep", "2")));
+		Map<Path, Set<String>> symbolOwners = new LinkedHashMap<>();
+		symbolOwners.put(app.toAbsolutePath().normalize(), Set.of("app"));
+		symbolOwners.put(lib.toAbsolutePath().normalize(), Set.of("app"));
+		symbolOwners.put(neo.toAbsolutePath().normalize(), Set.of("dep"));
+		symbolOwners.put(fab.toAbsolutePath().normalize(), Set.of("dep"));
+		var rules = CandidateContractScanner.scanPhysical(claims, EnvType.CLIENT, symbolOwners);
+		assertTrue(rules.stream().noneMatch(r -> r.id().startsWith("entry-closure:")), rules.toString());
+		assertTrue(rules.stream().anyMatch(r -> r.hard() && r.id().contains("dep/Api#needed()V")), rules.toString());
+	}
+
 	private static JointCandidateSelector.Result helperSelection(List<DuplicateModArbiter.Claim> claims) {
 		return JointCandidateSelector.solve(claims, CandidateContractScanner.scan(claims, EnvType.CLIENT),
 				List.of(Ecosystem.NEOFORGE, Ecosystem.FABRIC), Map.of(), 1000);
