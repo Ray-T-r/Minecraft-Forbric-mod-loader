@@ -55,6 +55,7 @@ public final class EditedMethodFrames {
 		} catch (TypeNotPresentException absent) {
 			// The answer that the class is written method by method; what is thrown from there on is the caller's to report.
 			Caught.expected(absent);
+			resetLabels(edited);
 			return byMethod(edited, original, hierarchy, absent);
 		}
 	}
@@ -91,13 +92,19 @@ public final class EditedMethodFrames {
 
 	/** {@code method}'s frames and maximums computed in a class with {@code host}'s header and no other method. */
 	private static MethodNode alone(ClassNode host, MethodNode method, MergedBaseFrameRecomputer hierarchy) {
-		ClassWriter writer = writer(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, hierarchy);
-		writer.visit(host.version, host.access, host.name, null, host.superName, host.interfaces.toArray(String[]::new));
-		method.accept(writer);
-		writer.visitEnd();
-		ClassNode written = new ClassNode();
-		new ClassReader(writer.toByteArray()).accept(written, ClassReader.EXPAND_FRAMES);
-		return written.methods.getFirst();
+		method.instructions.resetLabels();
+		try {
+			ClassWriter writer = writer(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, hierarchy);
+			String[] interfaces = host.interfaces == null ? null : host.interfaces.toArray(String[]::new);
+			writer.visit(host.version, host.access, host.name, null, host.superName, interfaces);
+			method.accept(writer);
+			writer.visitEnd();
+			ClassNode written = new ClassNode();
+			new ClassReader(writer.toByteArray()).accept(written, ClassReader.EXPAND_FRAMES);
+			return written.methods.getFirst();
+		} finally {
+			method.instructions.resetLabels();
+		}
 	}
 
 	/**
@@ -106,15 +113,30 @@ public final class EditedMethodFrames {
 	 * depend on, so a member the transform made more visible still counts as unchanged.
 	 */
 	private static byte[] code(MethodNode method) {
-		ClassWriter writer = new ClassWriter(0);
-		writer.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "code", null, "java/lang/Object", null);
-		MethodVisitor visitor = writer.visitMethod(method.access & Opcodes.ACC_STATIC, method.name, method.desc, null, null);
-		method.accept(new MethodVisitor(Opcodes.ASM9, visitor) {
-			@Override public void visitFrame(int type, int numLocal, Object[] local, int numStack, Object[] stack) {
-			}
-		});
-		writer.visitEnd();
-		return writer.toByteArray();
+		method.instructions.resetLabels();
+		try {
+			ClassWriter writer = new ClassWriter(0);
+			writer.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "code", null, "java/lang/Object", null);
+			MethodVisitor visitor = writer.visitMethod(method.access & Opcodes.ACC_STATIC, method.name, method.desc, null, null);
+			method.accept(new MethodVisitor(Opcodes.ASM9, visitor) {
+				@Override public void visitFrame(int type, int numLocal, Object[] local, int numStack, Object[] stack) {
+				}
+			});
+			writer.visitEnd();
+			return writer.toByteArray();
+		} finally {
+			method.instructions.resetLabels();
+		}
+	}
+
+	/**
+	 * Discards any {@link org.objectweb.asm.Label} state left behind by a visitor that threw before
+	 * {@link MethodNode#accept} set {@code visited = true}.
+	 */
+	private static void resetLabels(ClassNode node) {
+		for (MethodNode method : node.methods) {
+			if (method.instructions != null) method.instructions.resetLabels();
+		}
 	}
 
 	/** Gives {@code into} the code of {@code from}: instructions with their frames, handlers, variables and maximums. */

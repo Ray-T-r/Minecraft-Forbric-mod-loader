@@ -196,4 +196,119 @@ class EditedMethodFramesTest {
 				() -> EditedMethodFrames.write(node, original, hierarchy(classes, "q/Gone")));
 		assertEquals("q/Gone", thrown.typeName());
 	}
+
+	private static String bigHostSource() {
+		StringBuilder source = new StringBuilder("""
+				package q;
+
+				public class BigHost {
+				""");
+		// Enough String constants to push the class's constant pool past 255 before any method is visited,
+		// so a string LDC inside sibling uses 3-byte LDC_W in the whole-class pass but 2-byte LDC in code(method).
+		for (int i = 0; i < 160; i++) {
+			source.append("\tpublic static final String C").append(i).append(" = \"pad-").append(i).append("\";\n");
+		}
+		source.append("""
+					public static Object sibling(boolean first, boolean branch) {
+						if (branch) {
+							return "after-cp-255-marker";
+						}
+						if ("before-cp-255-marker".length() == 0) {
+							return null;
+						}
+						return first ? new Gone() : new Here();
+					}
+
+					public static Object edited(boolean first) {
+						return "before the edit";
+					}
+				}
+				""");
+		return source.toString();
+	}
+
+	@Test void anUneditedSiblingWithAForwardBranchAcrossALdcPastConstant255KeepsItsFrames(@TempDir Path work) throws Throwable {
+		Map<String, String> sources = new java.util.LinkedHashMap<>(SOURCES);
+		sources.put("q.BigHost", bigHostSource());
+		Map<String, byte[]> classes = InjectorExecution.compile(work, sources);
+		byte[] original = classes.get("q/BigHost");
+		assertTrue(new ClassReader(original).getItemCount() > 255, "premise: constant pool exceeds 255 entries");
+
+		MergedBaseFrameRecomputer hierarchy = hierarchy(classes, "q/Gone");
+		ClassWriter whole = new ClassWriter(ClassWriter.COMPUTE_FRAMES) {
+			@Override protected String getCommonSuperClass(String a, String b) { return hierarchy.commonSuperClass(a, b); }
+		};
+		assertThrows(TypeNotPresentException.class, () -> edit(original).accept(whole), "premise: whole-class computation fails");
+
+		// Fresh ClassNode: first pass inside write() throws in sibling's visitMaxs before MethodNode.visited is set.
+		ClassNode node = edit(original);
+		byte[] out = EditedMethodFrames.write(node, original, hierarchy);
+
+		assertEquals(listing(original, "sibling"), listing(out, "sibling"), "sibling keeps its instructions, frames and maximums");
+		assertTrue(joinsAt(method(read(out, ClassReader.EXPAND_FRAMES), "edited"), "q/Base"), "edited method's join was computed");
+
+		Map<String, byte[]> run = new java.util.HashMap<>(classes);
+		run.put("q/BigHost", out);
+		ClassLoader loader = InjectorExecution.load(run);
+		assertEquals("", InjectorExecution.verify(out, loader));
+		Class<?> host = loader.loadClass("q.BigHost");
+		assertEquals("q.Left", InjectorExecution.invokeStatic(host, "edited", true).getClass().getName());
+		assertEquals("q.Gone", host.getMethod("sibling", boolean.class, boolean.class).invoke(null, true, false).getClass().getName());
+		assertEquals("after-cp-255-marker", host.getMethod("sibling", boolean.class, boolean.class).invoke(null, false, true));
+	}
+
+	@Test void aFailedWriteLeavesEditedLabelsCleanForSubsequentUse(@TempDir Path work) throws Throwable {
+		Map<String, String> sources = new java.util.LinkedHashMap<>(SOURCES);
+		sources.put("q.BigHost", bigHostSource());
+		Map<String, byte[]> classes = InjectorExecution.compile(work, sources);
+		byte[] original = classes.get("q/BigHost");
+		assertTrue(new ClassReader(original).getItemCount() > 255, "premise: constant pool exceeds 255 entries");
+
+		ClassNode node = edit(original);
+		// Change superclass so byMethod refuses before calling code(sibling), leaving sibling.visited == false.
+		node.superName = "q/Base";
+		MethodNode sibling = method(node, "sibling");
+		assertThrows(TypeNotPresentException.class,
+				() -> EditedMethodFrames.write(node, original, hierarchy(classes, "q/Gone")));
+
+		// If dirty Label state remained on sibling (visited == false), writing sibling in a small CP ClassWriter
+		// with 2-byte LDC would corrupt the forward branch offset across the LDC.
+		ClassWriter singleMethod = new ClassWriter(ClassWriter.COMPUTE_FRAMES) {
+			@Override protected String getCommonSuperClass(String a, String b) { return hierarchy(classes, null).commonSuperClass(a, b); }
+		};
+		singleMethod.visit(node.version, node.access, node.name, null, "java/lang/Object", null);
+		sibling.accept(singleMethod);
+		singleMethod.visitEnd();
+		byte[] singleBytes = singleMethod.toByteArray();
+
+		Map<String, byte[]> run = new java.util.HashMap<>(classes);
+		run.put("q/BigHost", singleBytes);
+		ClassLoader loader = InjectorExecution.load(run);
+		assertEquals("", InjectorExecution.verify(singleBytes, loader));
+		Class<?> host = loader.loadClass("q.BigHost");
+		assertEquals("q.Gone", host.getMethod("sibling", boolean.class, boolean.class).invoke(null, true, false).getClass().getName());
+		assertEquals("after-cp-255-marker", host.getMethod("sibling", boolean.class, boolean.class).invoke(null, false, true));
+
+		// Also verify an added method (kept == null, skips code()) that throws in alone() leaves its labels clean.
+		ClassNode withAdded = edit(original);
+		MethodNode added = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "added", "(ZZ)Ljava/lang/Object;", null, null);
+		method(read(original, ClassReader.SKIP_FRAMES), "sibling").accept(added);
+		withAdded.methods.addFirst(added);
+		assertThrows(TypeNotPresentException.class,
+				() -> EditedMethodFrames.write(withAdded, original, hierarchy(classes, "q/Gone")));
+		ClassWriter addedWriter = new ClassWriter(ClassWriter.COMPUTE_FRAMES) {
+			@Override protected String getCommonSuperClass(String a, String b) { return hierarchy(classes, null).commonSuperClass(a, b); }
+		};
+		addedWriter.visit(withAdded.version, withAdded.access, withAdded.name, null, withAdded.superName, null);
+		added.accept(addedWriter);
+		addedWriter.visitEnd();
+		byte[] addedBytes = addedWriter.toByteArray();
+		Map<String, byte[]> addedRun = new java.util.HashMap<>(classes);
+		addedRun.put("q/BigHost", addedBytes);
+		ClassLoader addedLoader = InjectorExecution.load(addedRun);
+		assertEquals("", InjectorExecution.verify(addedBytes, addedLoader));
+		Class<?> addedHost = addedLoader.loadClass("q.BigHost");
+		assertEquals("q.Gone", addedHost.getMethod("added", boolean.class, boolean.class).invoke(null, true, false).getClass().getName());
+		assertEquals("after-cp-255-marker", addedHost.getMethod("added", boolean.class, boolean.class).invoke(null, false, true));
+	}
 }
