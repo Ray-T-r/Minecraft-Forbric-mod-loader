@@ -207,6 +207,39 @@ class NativeTagTrackerSourceInjectorTest {
 		validates.put("a changed body beside the observers",validatesWoven(work.resolve("changed"),input,observed(output,false,Opcodes.ICONST_0,false,true),key));
 		assertEquals(Map.of("as transformed",true,"tail and cell observers",true,"a cell observer writing its tracker",false,"a cell observer calling its tracker",false,"a cancellable tail callback",false,"a changed body beside the observers",false),validates);
 	}
+	/**
+	 * An observing callback that hands the captured tracker or controller to an external helper (typed or upcasted to
+	 * {@code Object}), or reads the controller's mutable tracker map, cannot be proved not to mutate the view's state from
+	 * outside the class and must decline the view.
+	 */
+	@Test void anObserverThatEscapesTrackerOwnerOrMapDeclinesTheView(@TempDir Path work)throws Throwable{
+		Inputs input=inputs();byte[]output=InjectorExecution.transform(new NativeTagTrackerSourceInjector(input.original(),input.classes()),OWNER.replace('/','.'),bytes(input.classes().apply(OWNER)),EnvType.SERVER);
+		String key=key(parse(output));assertNotNull(key);
+		Map<String,byte[]>helper=Map.of("probe/EscapeHelper",escapeHelperBytes());
+		Map<String,Boolean>validates=new LinkedHashMap<>();
+		validates.put("external helper taking tracker",validatesWoven(work.resolve("esc-tracker"),input,escaped(output,"tracker"),key,helper,null));
+		validates.put("external helper taking owner",validatesWoven(work.resolve("esc-owner"),input,escaped(output,"owner"),key,helper,null));
+		validates.put("external helper taking tracker as Object",validatesWoven(work.resolve("esc-object"),input,escaped(output,"object"),key,helper,null));
+		validates.put("observer clearing owner tracker map",validatesWoven(work.resolve("esc-map"),input,escaped(output,"map"),key,helper,null));
+		assertEquals(Map.of("external helper taking tracker",false,"external helper taking owner",false,"external helper taking tracker as Object",false,"observer clearing owner tracker map",false),validates);
+	}
+	/**
+	 * The {@code finalImmaterial} window proof assumes no guest callback runs inside the flow window. Once an observing
+	 * callback is woven into {@code update}, stripping {@code final} from {@code Vec3}'s coordinates (e.g. a
+	 * {@code @Mutable} shadow) must decline the view instead of trusting the unwoven window proof.
+	 */
+	@Test void aVectorWhoseCoordinatesLostFinalDeclinesWhenAnObserverIsWoven(@TempDir Path work)throws Throwable{
+		Inputs input=inputs();byte[]output=InjectorExecution.transform(new NativeTagTrackerSourceInjector(input.original(),input.classes()),OWNER.replace('/','.'),bytes(input.classes().apply(OWNER)),EnvType.SERVER);
+		String key=key(parse(output));assertNotNull(key);
+		byte[]woven=observed(output,false,Opcodes.ICONST_0,false,false);
+		ClassNode mutable=input.classes().apply("net/minecraft/world/phys/Vec3");
+		int stripped=0;for(FieldNode field:mutable.fields)if((field.access&Opcodes.ACC_STATIC)==0&&field.desc.equals("D")){field.access&=~Opcodes.ACC_FINAL;stripped++;}
+		assertEquals(3,stripped);
+		byte[]mutableVec=bytes(mutable);
+		assertTrue(validatesWoven(work.resolve("final-vec-woven"),input,woven,key,Map.of(),null),"premise: woven observer passes with final Vec3");
+		assertTrue(validatesWoven(work.resolve("mutable-vec-plain"),input,output,key,Map.of(),mutableVec),"premise: unwoven update passes with mutable Vec3");
+		assertFalse(validatesWoven(work.resolve("mutable-vec-woven"),input,woven,key,Map.of(),mutableVec),"woven observer must not inherit the unwoven finalImmaterial relaxation");
+	}
 	private static final String MERGED="Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;",INFO="org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
 	/**
 	 * {@code output} with two callbacks woven into its update the way Mixin weaves a non-cancellable {@code @Inject}: one at
@@ -238,9 +271,38 @@ class NativeTagTrackerSourceInjectorTest {
 		return frames(node);
 	}
 	private static MethodNode handler(String name,String desc,String mixin){MethodNode handler=new MethodNode(Opcodes.ACC_PRIVATE,name,desc,null,null);AnnotationNode merged=new AnnotationNode(MERGED);merged.values=new ArrayList<>(List.of("mixin",mixin,"priority",1000,"sessionId","probe"));handler.visibleAnnotations=new ArrayList<>(List.of(merged));return handler;}
+	private static byte[]escapeHelperBytes(){
+		ClassNode node=new ClassNode();node.version=Opcodes.V21;node.access=Opcodes.ACC_PUBLIC;node.name="probe/EscapeHelper";node.superName="java/lang/Object";
+		MethodNode t=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"touchTracker","(L"+TRACKER+";)V",null,null);t.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));t.instructions.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL,TRACKER,"reset","()V",false));t.instructions.add(new InsnNode(Opcodes.RETURN));
+		MethodNode o=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"touchOwner","(L"+OWNER+";)V",null,null);o.instructions.add(new InsnNode(Opcodes.RETURN));
+		MethodNode a=new MethodNode(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"touchAny","(Ljava/lang/Object;)V",null,null);a.instructions.add(new InsnNode(Opcodes.RETURN));
+		node.methods.addAll(List.of(t,o,a));return bytes(node);
+	}
+	/** {@code transformed} with an observing callback woven before {@code accumulateCurrent} that escapes a sensitive reference. */
+	private static byte[]escaped(byte[]transformed,String mode)throws Exception{
+		ClassNode node=parse(transformed);MethodNode update=node.methods.stream().filter(m->m.name.equals("update")&&m.desc.equals("(Lnet/minecraft/world/entity/Entity;Ljava/util/function/Predicate;)V")).findFirst().orElseThrow();
+		String entity="Lnet/minecraft/world/entity/Entity;Ljava/util/function/Predicate;L"+INFO+";";
+		MethodNode cell=handler("handler$zzc000$probe$escape","("+entity+"L"+TRACKER+";)V","probe.mixin.EscapeMixin");
+		switch(mode){
+			case "tracker" -> {cell.instructions.add(new VarInsnNode(Opcodes.ALOAD,4));cell.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC,"probe/EscapeHelper","touchTracker","(L"+TRACKER+";)V",false));}
+			case "owner" -> {cell.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));cell.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC,"probe/EscapeHelper","touchOwner","(L"+OWNER+";)V",false));}
+			case "object" -> {cell.instructions.add(new VarInsnNode(Opcodes.ALOAD,4));cell.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC,"probe/EscapeHelper","touchAny","(Ljava/lang/Object;)V",false));}
+			case "map" -> {cell.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));cell.instructions.add(new FieldInsnNode(Opcodes.GETFIELD,OWNER,"trackerByFluid","Ljava/util/Map;"));cell.instructions.add(new MethodInsnNode(Opcodes.INVOKEINTERFACE,"java/util/Map","clear","()V",true));}
+			default -> throw new IllegalArgumentException(mode);
+		}
+		cell.instructions.add(new InsnNode(Opcodes.RETURN));node.methods.add(cell);
+		MethodInsnNode accumulate=null;for(var i:update.instructions)if(i instanceof MethodInsnNode call&&call.owner.equals(TRACKER)&&call.name.equals("accumulateCurrent"))accumulate=call;
+		AbstractInsnNode receiver=accumulate.getPrevious();while(receiver.getOpcode()<0)receiver=receiver.getPrevious();receiver=receiver.getPrevious();while(receiver.getOpcode()<0)receiver=receiver.getPrevious();int trackerSlot=((VarInsnNode)receiver).var;
+		InsnList inCell=new InsnList();for(int slot:new int[]{0,1,2})inCell.add(new VarInsnNode(Opcodes.ALOAD,slot));inCell.add(new InsnNode(Opcodes.ACONST_NULL));inCell.add(new VarInsnNode(Opcodes.ALOAD,trackerSlot));inCell.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,OWNER,cell.name,cell.desc,false));update.instructions.insertBefore(accumulate,inCell);
+		return frames(node);
+	}
 	/** Whether a {@code transformed} controller, defined as woven, keeps its view: observed as the game's loader observes it. */
 	private boolean validatesWoven(Path work,Inputs input,byte[]controller,String key)throws Throwable{
-		ClassLoader loader=viewLoader(Files.createDirectories(work),input,controller,bytes(input.classes().apply(TRACKER)));assertEquals("",InjectorExecution.verify(controller,loader));
+		return validatesWoven(work,input,controller,key,Map.of(),null);
+	}
+	private boolean validatesWoven(Path work,Inputs input,byte[]controller,String key,Map<String,byte[]>extra,byte[]customVec)throws Throwable{
+		ClassLoader loader=viewLoader(Files.createDirectories(work),input,controller,bytes(input.classes().apply(TRACKER)),extra,customVec);
+		if(extra.isEmpty()&&customVec==null)assertEquals("",InjectorExecution.verify(controller,loader));
 		Class<?>type=loader.loadClass(OWNER.replace('/','.'));Class<?>unsafeClass=Class.forName("sun.misc.Unsafe");Field singleton=unsafeClass.getDeclaredField("theUnsafe");singleton.setAccessible(true);
 		Object interaction=unsafeClass.getMethod("allocateInstance",Class.class).invoke(singleton.get(null),type);
 		return KernelTagSourceContracts.validates(interaction,key);
@@ -250,10 +312,15 @@ class NativeTagTrackerSourceInjectorTest {
 	private static final String BEHAVIORS="package net.forbric.kernel.runtime;public class KernelFabricFluidBehaviors{public static boolean enabled(){return true;}public static boolean ownsNeoType(net.neoforged.neoforge.fluids.FluidType type){return false;}}";
 	/** The transformed controller and the tracker beside the real runtime gate, every definition observed as the game's loader observes it. */
 	private ClassLoader viewLoader(Path work,Inputs input,byte[]controller,byte[]tracker)throws Exception{
+		return viewLoader(work,input,controller,tracker,Map.of(),null);
+	}
+	private ClassLoader viewLoader(Path work,Inputs input,byte[]controller,byte[]tracker,Map<String,byte[]>extra,byte[]customVec)throws Exception{
 		Map<String,byte[]>classes=new HashMap<>(InjectorExecution.compile(work,Map.of("net.forbric.kernel.runtime.KernelFabricFluidBehaviors",BEHAVIORS),dependencies()));
-		classes.put(OWNER,controller);classes.put(TRACKER,tracker);classes.put("net/forbric/kernel/runtime/KernelFabricTagViews",resource("net/forbric/kernel/runtime/KernelFabricTagViews.class"));ClassLoader loader=load(classes);
+		classes.putAll(extra);classes.put(OWNER,controller);classes.put(TRACKER,tracker);classes.put("net/forbric/kernel/runtime/KernelFabricTagViews",resource("net/forbric/kernel/runtime/KernelFabricTagViews.class"));
+		if(customVec!=null)classes.put("net/minecraft/world/phys/Vec3",customVec);
+		ClassLoader loader=load(classes);
 		DefinedMethodContracts.observe(loader,OWNER.replace('/','.'),controller);DefinedMethodContracts.observe(loader,TRACKER.replace('/','.'),tracker);
-		Class<?>vec=loader.loadClass("net.minecraft.world.phys.Vec3");DefinedMethodContracts.observe(vec.getClassLoader(),vec.getName(),input.resources().apply("net/minecraft/world/phys/Vec3.class"));
+		Class<?>vec=loader.loadClass("net.minecraft.world.phys.Vec3");DefinedMethodContracts.observe(vec.getClassLoader(),vec.getName(),customVec!=null?customVec:input.resources().apply("net/minecraft/world/phys/Vec3.class"));
 		return loader;
 	}
 	/** A field the injector added, by the suffix after its generated prefix. */

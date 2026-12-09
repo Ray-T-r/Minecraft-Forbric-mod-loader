@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ConstantDynamic;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -35,10 +36,15 @@ import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.MultiANewArrayInsnNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
+import org.objectweb.asm.tree.analysis.Analyzer;
+import org.objectweb.asm.tree.analysis.AnalyzerException;
+import org.objectweb.asm.tree.analysis.Interpreter;
+import org.objectweb.asm.tree.analysis.Value;
 
 import net.forbric.kernel.mixin.MixinInstructionFingerprint;
 import net.forbric.kernel.util.Caught;
@@ -62,11 +68,12 @@ public final class DefinedMethodContracts {
     /**
      * An observing callback another mixin wove into a final-defined method: the handler Mixin merged into the class, as
      * its {@code @MixinMerged} names the mixin, and -- over the handler and every method of the class it reaches -- the
-     * fields it writes ({@code owner.name}) and the members it calls ({@code owner.name descriptor}), by internal name.
-     * Calls out of the class are listed, not followed.
+     * fields it writes ({@code owner.name}), the fields it reads ({@code owner.name}), the members it calls
+     * ({@code owner.name descriptor}), and the internal names of non-{@code Object} types that escape to external calls,
+     * field/array stores, or widening same-class calls/returns. Calls out of the class are listed, not followed.
      */
-    public record Observer(String mixin, String handler, Set<String> writes, Set<String> calls) {
-        public Observer { writes = Set.copyOf(writes); calls = Set.copyOf(calls); }
+    public record Observer(String mixin, String handler, Set<String> writes, Set<String> reads, Set<String> calls, Set<String> escapes) {
+        public Observer { writes = Set.copyOf(writes); reads = Set.copyOf(reads); calls = Set.copyOf(calls); escapes = Set.copyOf(escapes); }
         public String id() { return mixin + "#" + handler; }
     }
 
@@ -84,6 +91,7 @@ public final class DefinedMethodContracts {
             RETURNABLE = "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable";
     private static final ReferenceQueue<ClassLoader> COLLECTED = new ReferenceQueue<>();
     private record TransparentShape(int kind,String owner,String name,String descriptor) { }
+    private record Observed(Observer observer,boolean overridable) { }
     private record WovenEntry(Woven woven,boolean overridable) { }
     private record Observation(Set<MethodContract> methods,Map<MethodContract,TransparentShape> transparent,Map<String,WovenEntry> woven) { }
     private static final ConcurrentHashMap<LoaderIdentity, ConcurrentHashMap<String, Observation>> LOADERS =
@@ -197,27 +205,41 @@ public final class DefinedMethodContracts {
      * ({@code @MixinMerged}) that takes one {@code CallbackInfo}. Left out, the method's stack, the locals it uses and
      * its control flow are what they were, and the handler can neither cancel nor change a value (a non-cancellable
      * {@code CallbackInfo} throws instead). A cancellable callback, a redirect, a {@code @ModifyVariable}, a MixinExtras
-     * reference written back, a jump into the run: none is such a run, so each stays in the fingerprint. Nothing is told
-     * by a mixin's or a handler's name.
+     * reference written back, a jump into the run, a callback inside an enclosing {@code tryCatchBlock} (where an exception
+     * from the handler would be caught and alter control flow), or a native/abstract handler (or one reaching a same-class
+     * native/abstract helper): none is such a run, so each stays in the fingerprint. Nothing is told by a mixin's or a
+     * handler's name.
      */
     public static Woven woven(ClassNode owner, MethodNode method) { return wovenEntry(owner, method).woven(); }
 
     private static WovenEntry wovenEntry(ClassNode owner, MethodNode method) {
+        List<String> merged = mergedCalls(mergedIndex(owner), owner.name, method);
+        if (merged.isEmpty()) return new WovenEntry(new Woven(fingerprint(method), List.of(), merged), false);
         Map<String,MethodNode> handlers = new HashMap<>();
-        for (MethodNode candidate : owner.methods)
-            if (merged(candidate) != null && Type.getReturnType(candidate.desc).getSort() == Type.VOID && infos(candidate.desc) == 1)
-                handlers.put(candidate.name + candidate.desc, candidate);
+        Map<MethodNode,Observed> analyzed = new IdentityHashMap<>();
+        for (MethodNode candidate : owner.methods) {
+            if ((candidate.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
+                    || merged(candidate) == null || Type.getReturnType(candidate.desc).getSort() != Type.VOID || infos(candidate.desc) != 1) continue;
+            Observed observed = observer(owner, candidate);
+            if (observed == null) continue;
+            handlers.put(candidate.name + candidate.desc, candidate);
+            analyzed.put(candidate, observed);
+        }
+        if (handlers.isEmpty()) return new WovenEntry(new Woven(fingerprint(method), List.of(), merged), false);
         List<AbstractInsnNode> code = new ArrayList<>();
         for (AbstractInsnNode instruction : method.instructions) if (instruction.getOpcode() >= 0) code.add(instruction);
-        List<String> merged = mergedCalls(mergedIndex(owner), owner.name, method);
-        if (merged.isEmpty() || handlers.isEmpty()) return new WovenEntry(new Woven(fingerprint(method), List.of(), merged), false);
         Set<LabelNode> targets = Collections.newSetFromMap(new IdentityHashMap<>());
         for (AbstractInsnNode instruction : method.instructions) {
             if (instruction instanceof JumpInsnNode jump) targets.add(jump.label);
             if (instruction instanceof TableSwitchInsnNode table) { targets.add(table.dflt); targets.addAll(table.labels); }
             if (instruction instanceof LookupSwitchInsnNode lookup) { targets.add(lookup.dflt); targets.addAll(lookup.labels); }
         }
-        for (TryCatchBlockNode block : method.tryCatchBlocks) { targets.add(block.start); targets.add(block.end); targets.add(block.handler); }
+        Set<AbstractInsnNode> guarded = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (TryCatchBlockNode block : method.tryCatchBlocks) {
+            targets.add(block.start); targets.add(block.end); targets.add(block.handler);
+            for (AbstractInsnNode instruction = block.start; instruction != null && instruction != block.end; instruction = instruction.getNext())
+                if (instruction.getOpcode() >= 0) guarded.add(instruction);
+        }
         int parameters = words(method.desc) + ((method.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0);
         // A CallbackInfo made once into a local of its own: NEW; DUP; LDC id; ICONST_0; INVOKESPECIAL <init>(String, boolean);
         // ASTORE. Its local holds a made, non-cancellable one wherever it is read, when no other code stores to it.
@@ -225,7 +247,7 @@ public final class DefinedMethodContracts {
         Set<AbstractInsnNode> preludeStores = Collections.newSetFromMap(new IdentityHashMap<>());
         for (int at = 0; at + 5 < code.size(); at++) {
             int slot = prelude(code, at);
-            if (slot >= parameters && straight(code.get(at), code.get(at + 5), targets)) { made.computeIfAbsent(slot, k -> new ArrayList<>()).add(new int[]{at, at + 5}); preludeStores.add(code.get(at + 5)); }
+            if (slot >= parameters && !guarded.contains(code.get(at)) && straight(code.get(at), code.get(at + 5), targets)) { made.computeIfAbsent(slot, k -> new ArrayList<>()).add(new int[]{at, at + 5}); preludeStores.add(code.get(at + 5)); }
         }
         for (AbstractInsnNode instruction : code) if (store(instruction) && !preludeStores.contains(instruction)) made.keySet().removeAll(slots(instruction));
         List<int[]> runs = new ArrayList<>();
@@ -243,7 +265,7 @@ public final class DefinedMethodContracts {
                 if (Collections.disjoint(stored, free)) break;
                 start = prior;
             }
-            if (start < 0 || !straight(code.get(start), code.get(end), targets) || !observes(code, start, end, made.keySet(), owner, handlers)) continue;
+            if (start < 0 || guarded.contains(code.get(end)) || !straight(code.get(start), code.get(end), targets) || !observes(code, start, end, made.keySet(), owner, handlers)) continue;
             int from = start;
             if (runs.stream().anyMatch(run -> run[0] < from && run[1] >= from)) continue;
             runs.removeIf(run -> run[0] >= from);
@@ -267,13 +289,14 @@ public final class DefinedMethodContracts {
         }
         removed.sort((a, b) -> Integer.compare(a[0], b[0]));
         List<Observer> observers = new ArrayList<>();
-        boolean[] overridable = {false};
+        boolean overridable = false;
         for (int[] range : removed)
             for (AbstractInsnNode instruction : code.subList(range[0], range[1] + 1)) {
                 MethodNode called = handler(instruction, owner, handlers);
                 if (called != null && runs.contains(range)) {
-                    if (canOverride(owner, (MethodInsnNode) instruction, called)) overridable[0] = true;
-                    observers.add(observer(owner, called, overridable));
+                    Observed observed = analyzed.get(called);
+                    if (canOverride(owner, (MethodInsnNode) instruction, called) || observed.overridable()) overridable = true;
+                    observers.add(observed.observer());
                 }
             }
         if (observers.isEmpty()) return new WovenEntry(new Woven(fingerprint(method), List.of(), merged), false);
@@ -284,7 +307,7 @@ public final class DefinedMethodContracts {
         for (AbstractInsnNode instruction : method.instructions) if (!left.contains(instruction)) remaining.instructions.add(instruction.clone(labels));
         for (TryCatchBlockNode block : method.tryCatchBlocks)
             remaining.tryCatchBlocks.add(new TryCatchBlockNode(labels.get(block.start), labels.get(block.end), labels.get(block.handler), block.type));
-        return new WovenEntry(new Woven(fingerprint(remaining), observers, merged), overridable[0]);
+        return new WovenEntry(new Woven(fingerprint(remaining), observers, merged), overridable);
     }
 
     /** The methods Mixin merged into {@code owner}, by name and descriptor, each as {@code mixin#method}. */
@@ -437,39 +460,199 @@ public final class DefinedMethodContracts {
     }
     private static boolean canOverride(ClassNode owner, MethodInsnNode call, MethodNode target) { return canOverride(owner, call.getOpcode(), target); }
 
-    /** What {@code handler}, and every method of its class it reaches, writes and calls. */
-    private static Observer observer(ClassNode owner, MethodNode handler, boolean[] overridable) {
-        Set<String> writes = new HashSet<>(), calls = new HashSet<>();
+    /**
+     * What {@code handler}, and every method of its class it reaches, writes, reads, calls, and lets escape. Returns null
+     * (fail-closed) when {@code handler} or any reachable same-class method is {@code abstract}/{@code native} or cannot
+     * be analyzed.
+     */
+    private static Observed observer(ClassNode owner, MethodNode handler) {
+        Set<String> writes = new HashSet<>(), reads = new HashSet<>(), calls = new HashSet<>(), escapes = new HashSet<>();
         Deque<MethodNode> pending = new ArrayDeque<>(List.of(handler));
         Set<MethodNode> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        boolean overridable = false;
         while (!pending.isEmpty()) {
             MethodNode body = pending.pop();
             if (!seen.add(body)) continue;
+            if ((body.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) return null;
             for (AbstractInsnNode instruction : body.instructions) {
-                if (instruction instanceof FieldInsnNode field && (field.getOpcode() == Opcodes.PUTFIELD || field.getOpcode() == Opcodes.PUTSTATIC)) writes.add(field.owner + "." + field.name);
-                else if (instruction instanceof MethodInsnNode call) {
+                if (instruction instanceof FieldInsnNode field) {
+                    int op = field.getOpcode();
+                    if (op == Opcodes.PUTFIELD || op == Opcodes.PUTSTATIC) writes.add(field.owner + "." + field.name);
+                    else if (op == Opcodes.GETFIELD || op == Opcodes.GETSTATIC) reads.add(field.owner + "." + field.name);
+                } else if (instruction instanceof MethodInsnNode call) {
                     calls.add(call.owner + "." + call.name + call.desc);
                     if (call.owner.equals(owner.name)) {
                         MethodNode reached = find(owner, call.name, call.desc);
-                        if (canOverride(owner, call, reached)) overridable[0] = true;
+                        if (canOverride(owner, call, reached)) overridable = true;
                         if (reached != null) pending.add(reached);
+                        else if (owner.superName != null) calls.add(owner.superName + "." + call.name + call.desc);
                     }
                 } else if (instruction instanceof InvokeDynamicInsnNode dynamic) {
                     for (Object argument : dynamic.bsmArgs) if (argument instanceof Handle handle) {
-                        if (handle.getTag() == Opcodes.H_PUTFIELD || handle.getTag() == Opcodes.H_PUTSTATIC) writes.add(handle.getOwner() + "." + handle.getName());
-                        else calls.add(handle.getOwner() + "." + handle.getName() + handle.getDesc());
-                        if (handle.getOwner().equals(owner.name)) {
-                            MethodNode reached = find(owner, handle.getName(), handle.getDesc());
-                            if (handle.getTag() == Opcodes.H_INVOKEVIRTUAL || handle.getTag() == Opcodes.H_INVOKEINTERFACE) {
-                                if (canOverride(owner, Opcodes.INVOKEVIRTUAL, reached)) overridable[0] = true;
+                        int tag = handle.getTag();
+                        if (tag == Opcodes.H_PUTFIELD || tag == Opcodes.H_PUTSTATIC) writes.add(handle.getOwner() + "." + handle.getName());
+                        else if (tag == Opcodes.H_GETFIELD || tag == Opcodes.H_GETSTATIC) reads.add(handle.getOwner() + "." + handle.getName());
+                        else {
+                            calls.add(handle.getOwner() + "." + handle.getName() + handle.getDesc());
+                            if (handle.getOwner().equals(owner.name)) {
+                                MethodNode reached = find(owner, handle.getName(), handle.getDesc());
+                                if (tag == Opcodes.H_INVOKEVIRTUAL || tag == Opcodes.H_INVOKEINTERFACE) {
+                                    if (canOverride(owner, Opcodes.INVOKEVIRTUAL, reached)) overridable = true;
+                                }
+                                if (reached != null) pending.add(reached);
+                                else if (owner.superName != null) calls.add(owner.superName + "." + handle.getName() + handle.getDesc());
                             }
-                            if (reached != null) pending.add(reached);
                         }
                     }
                 }
             }
+            if (!collectEscapes(owner, body, escapes)) return null;
         }
-        return new Observer(merged(handler), handler.name, writes, calls);
+        return new Observed(new Observer(merged(handler), handler.name, writes, reads, calls, escapes), overridable);
+    }
+
+    /** Tracks non-{@code Object} types that escape {@code body} to external calls, field/array stores, or widening same-class edges. */
+    private static boolean collectEscapes(ClassNode owner, MethodNode body, Set<String> escapes) {
+        Analyzer<TypeSet> analyzer = new Analyzer<>(new EscapeInterpreter(owner, escapes));
+        int neededLocals = words(body.desc) + ((body.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0);
+        try {
+            if (body.maxLocals < neededLocals || body.maxStack == 0) {
+                int oldLocals = body.maxLocals, oldStack = body.maxStack;
+                try { analyzer.analyzeAndComputeMaxs(owner.name, body); }
+                finally { body.maxLocals = oldLocals; body.maxStack = oldStack; }
+            } else {
+                analyzer.analyze(owner.name, body);
+            }
+            return true;
+        } catch (AnalyzerException | RuntimeException unreadable) {
+            Caught.warn(unreadable, "[Forbric/MethodContracts] could not analyze observer body %s.%s%s; it will not count as an observer", owner.name, body.name, body.desc);
+            return false;
+        }
+    }
+
+    /** Finite-height join-semilattice of internal reference types a stack/local slot may hold, with zero classloading. */
+    private record TypeSet(int size, boolean conflict, Set<String> types) implements Value {
+        static final TypeSet ONE = new TypeSet(1, false, Set.of()), TWO = new TypeSet(2, false, Set.of());
+        @Override public int getSize() { return size; }
+        static TypeSet of(Type type) {
+            if (type == null || type.getSort() == Type.VOID) return null;
+            if (type.getSize() == 2) return TWO;
+            Type base = type.getSort() == Type.ARRAY ? type.getElementType() : type;
+            if (base.getSort() != Type.OBJECT) return ONE;
+            String name = base.getInternalName();
+            return "java/lang/Object".equals(name) ? ONE : new TypeSet(1, false, Set.of(name));
+        }
+        TypeSet merge(TypeSet other) {
+            if (this.equals(other)) return this;
+            boolean nextConflict = conflict || other.conflict || size != other.size;
+            Set<String> both = types.isEmpty() ? other.types : other.types.isEmpty() ? types : union(types, other.types);
+            return new TypeSet(nextConflict ? 1 : size, nextConflict, both);
+        }
+        private static Set<String> union(Set<String> a, Set<String> b) {
+            if (a.containsAll(b)) return a;
+            if (b.containsAll(a)) return b;
+            Set<String> merged = new HashSet<>(a); merged.addAll(b);
+            return Set.copyOf(merged);
+        }
+    }
+
+    private static final class EscapeInterpreter extends Interpreter<TypeSet> {
+        private final ClassNode owner;
+        private final Set<String> escapes;
+        EscapeInterpreter(ClassNode owner, Set<String> escapes) { super(Opcodes.ASM9); this.owner = owner; this.escapes = escapes; }
+        @Override public TypeSet newValue(Type type) { return type == null ? TypeSet.ONE : TypeSet.of(type); }
+        @Override public TypeSet newOperation(AbstractInsnNode insn) {
+            return switch (insn.getOpcode()) {
+                case Opcodes.LCONST_0, Opcodes.LCONST_1, Opcodes.DCONST_0, Opcodes.DCONST_1 -> TypeSet.TWO;
+                case Opcodes.LDC -> {
+                    Object cst = ((LdcInsnNode) insn).cst;
+                    if (cst instanceof Long || cst instanceof Double) yield TypeSet.TWO;
+                    if (cst instanceof ConstantDynamic cd) yield TypeSet.of(Type.getType(cd.getDescriptor()));
+                    yield TypeSet.ONE;
+                }
+                case Opcodes.GETSTATIC -> TypeSet.of(Type.getType(((FieldInsnNode) insn).desc));
+                case Opcodes.NEW -> TypeSet.of(Type.getObjectType(((TypeInsnNode) insn).desc));
+                default -> TypeSet.ONE;
+            };
+        }
+        @Override public TypeSet copyOperation(AbstractInsnNode insn, TypeSet value) { return value; }
+        @Override public TypeSet unaryOperation(AbstractInsnNode insn, TypeSet value) {
+            return switch (insn.getOpcode()) {
+                case Opcodes.LNEG, Opcodes.DNEG, Opcodes.I2L, Opcodes.I2D, Opcodes.F2L, Opcodes.F2D, Opcodes.L2D, Opcodes.D2L -> TypeSet.TWO;
+                case Opcodes.INEG, Opcodes.FNEG, Opcodes.IINC, Opcodes.L2I, Opcodes.L2F, Opcodes.F2I, Opcodes.D2I, Opcodes.D2F,
+                     Opcodes.I2B, Opcodes.I2C, Opcodes.I2S, Opcodes.NEWARRAY, Opcodes.ARRAYLENGTH, Opcodes.INSTANCEOF -> TypeSet.ONE;
+                case Opcodes.GETFIELD -> TypeSet.of(Type.getType(((FieldInsnNode) insn).desc));
+                case Opcodes.ANEWARRAY -> TypeSet.of(Type.getObjectType(((TypeInsnNode) insn).desc));
+                case Opcodes.CHECKCAST -> value.merge(TypeSet.of(Type.getObjectType(((TypeInsnNode) insn).desc)));
+                case Opcodes.PUTSTATIC -> { escapes.addAll(value.types()); yield null; }
+                default -> null;
+            };
+        }
+        @Override public TypeSet binaryOperation(AbstractInsnNode insn, TypeSet v1, TypeSet v2) {
+            return switch (insn.getOpcode()) {
+                case Opcodes.LALOAD, Opcodes.DALOAD, Opcodes.LADD, Opcodes.LSUB, Opcodes.LMUL, Opcodes.LDIV, Opcodes.LREM,
+                     Opcodes.LSHL, Opcodes.LSHR, Opcodes.LUSHR, Opcodes.LAND, Opcodes.LOR, Opcodes.LXOR,
+                     Opcodes.DADD, Opcodes.DSUB, Opcodes.DMUL, Opcodes.DDIV, Opcodes.DREM -> TypeSet.TWO;
+                case Opcodes.AALOAD -> v1;
+                case Opcodes.PUTFIELD -> { escapes.addAll(v2.types()); yield null; }
+                case Opcodes.IF_ICMPEQ, Opcodes.IF_ICMPNE, Opcodes.IF_ICMPLT, Opcodes.IF_ICMPGE, Opcodes.IF_ICMPGT,
+                     Opcodes.IF_ICMPLE, Opcodes.IF_ACMPEQ, Opcodes.IF_ACMPNE -> null;
+                default -> TypeSet.ONE;
+            };
+        }
+        @Override public TypeSet ternaryOperation(AbstractInsnNode insn, TypeSet v1, TypeSet v2, TypeSet v3) {
+            if (insn.getOpcode() == Opcodes.AASTORE) escapes.addAll(v3.types());
+            return null;
+        }
+        @Override public TypeSet naryOperation(AbstractInsnNode insn, List<? extends TypeSet> values) {
+            if (insn instanceof MultiANewArrayInsnNode multi) return TypeSet.of(Type.getType(multi.desc));
+            if (insn instanceof MethodInsnNode call) {
+                boolean internal = call.owner.equals(owner.name) && find(owner, call.name, call.desc) != null;
+                if (!internal) {
+                    for (TypeSet v : values) escapes.addAll(v.types());
+                } else {
+                    recordWidened(values, call.getOpcode() != Opcodes.INVOKESTATIC, owner.name, Type.getArgumentTypes(call.desc));
+                }
+                return TypeSet.of(Type.getReturnType(call.desc));
+            }
+            if (insn instanceof InvokeDynamicInsnNode dyn) {
+                Handle localTarget = localLambdaTarget(owner, dyn);
+                if (localTarget == null) {
+                    for (TypeSet v : values) escapes.addAll(v.types());
+                } else {
+                    recordWidened(values, localTarget.getTag() != Opcodes.H_INVOKESTATIC, owner.name, Type.getArgumentTypes(localTarget.getDesc()));
+                }
+                return TypeSet.of(Type.getReturnType(dyn.desc));
+            }
+            return TypeSet.ONE;
+        }
+        @Override public void returnOperation(AbstractInsnNode insn, TypeSet value, TypeSet expected) {
+            if (insn.getOpcode() == Opcodes.ARETURN && expected != null)
+                for (String t : value.types()) if (!expected.types().contains(t)) escapes.add(t);
+        }
+        @Override public TypeSet merge(TypeSet v1, TypeSet v2) { return v1.merge(v2); }
+        private void recordWidened(List<? extends TypeSet> values, boolean hasReceiver, String receiverType, Type[] args) {
+            int offset = hasReceiver ? 1 : 0;
+            if (hasReceiver && !values.isEmpty())
+                for (String t : values.get(0).types()) if (!t.equals(receiverType)) escapes.add(t);
+            for (int k = 0; k + offset < values.size() && k < args.length; k++) {
+                TypeSet expected = TypeSet.of(args[k]);
+                Set<String> expectedTypes = expected == null ? Set.of() : expected.types();
+                for (String t : values.get(k + offset).types()) if (!expectedTypes.contains(t)) escapes.add(t);
+            }
+        }
+        private static Handle localLambdaTarget(ClassNode owner, InvokeDynamicInsnNode dyn) {
+            if (!"java/lang/invoke/LambdaMetafactory".equals(dyn.bsm.getOwner())) return null;
+            Handle target = null;
+            for (Object arg : dyn.bsmArgs) if (arg instanceof Handle h) {
+                int tag = h.getTag();
+                if (tag != Opcodes.H_INVOKEVIRTUAL && tag != Opcodes.H_INVOKESTATIC && tag != Opcodes.H_INVOKESPECIAL && tag != Opcodes.H_INVOKEINTERFACE) return null;
+                if (!h.getOwner().equals(owner.name) || find(owner, h.getName(), h.getDesc()) == null) return null;
+                if (target != null) return null;
+                target = h;
+            }
+            return target;
+        }
     }
 
     private static Set<AbstractInsnNode> inside(List<AbstractInsnNode> code, List<int[]> ranges) {

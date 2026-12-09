@@ -33,9 +33,10 @@ public final class KernelTagSourceContracts {
 			this(owner,mapField,readyField,tracker,tag,update,definitions,vectorMethods,accessFlags,fields,fluidQuery,fluidTypeGetter,false);
 		}
 	}
+	private record FieldSets(Set<String>all,Set<String>mutableOwner){ }
 	private static final Map<String,Schema>SCHEMAS=new ConcurrentHashMap<>();
 	private static final Set<String>DIAGNOSTICS=ConcurrentHashMap.newKeySet(),BESIDE=ConcurrentHashMap.newKeySet();
-	private static final Map<String,Set<String>>FIELD_KEYS=new ConcurrentHashMap<>();
+	private static final Map<String,FieldSets>FIELD_KEYS=new ConcurrentHashMap<>();
 	private KernelTagSourceContracts(){ }
 	public static void register(String key,Schema schema){Schema old=SCHEMAS.putIfAbsent(key,schema);if(old!=null&&!old.equals(schema))throw new Caught.Invariant("Ambiguous native source tag schema "+key);}
 	public static Schema schema(String key){return SCHEMAS.get(key);}
@@ -48,29 +49,56 @@ public final class KernelTagSourceContracts {
 			if(!owner.isInstance(receiver)||!Modifier.isFinal(map.getModifiers())||Modifier.isStatic(map.getModifiers())||map.getType()!=Map.class||ready.getType()!=boolean.class||Modifier.isStatic(ready.getModifiers()))return decline(receiver,key,"source fields are unavailable or changed",false);
 			// The native update as registered, or as registered beside observing callbacks other mixins wove into it -- the kernel's
 			// carrier adapters move Fabric mods' callbacks on the vanilla update exactly there. A handler that writes a field the
-			// copied source touches, or calls into a tracker, is not proved harmless to it and keeps the view declined.
+			// copied source touches, reads a mutable map/owner field, calls into a tracker, or lets the tracker or controller escape
+			// to an external helper is not proved harmless to it and keeps the view declined.
 			List<DefinedMethodContracts.Observer>beside=DefinedMethodContracts.validatesBeside(receiver,schema.update());
 			if(beside==null){List<String>merged=DefinedMethodContracts.mergedCalls(receiver,schema.update());return decline(receiver,key,"native update dispatch/final hash is unavailable or changed"+(merged.isEmpty()?"":"; it calls handlers other mixins merged: "+String.join(", ",merged)),false);}
 			for(DefinedMethodContracts.Observer observer:beside){String touched=touches(key,schema,observer);if(touched!=null)return decline(receiver,key,"native update calls "+observer.id()+", which "+touched,false);}
-			if(!beside.isEmpty()&&BESIDE.add(key))ForbricLog.info("[Forbric/Mixin] source tag view stands beside %d observing callback(s) other mixins wove into the native update: %s (source=%s)",beside.size(),String.join(", ",beside.stream().map(DefinedMethodContracts.Observer::id).toList()),key);
 			for(MethodContract method:schema.definitions()){
 				Class<?>declaration=Class.forName(method.owner(),false,loader);if(!DefinedMethodContracts.observed(declaration.getClassLoader(),method))return decline(receiver,key,"final source dependency is unavailable or changed: "+method.owner()+"."+method.name()+method.descriptor(),false);
 				Integer expected=schema.accessFlags().get(method.owner()+"#"+method.name()+method.descriptor());if(expected!=null&&!sameAccess(declaration,method,expected))return decline(receiver,key,"source method synchronization/native/static flags changed: "+method.owner()+"."+method.name()+method.descriptor(),false);
 			}
 			for(FieldShape shape:schema.fields()){
 				Class<?>declaration=Class.forName(shape.owner().replace('/','.'),false,loader);Field field=declaration.getDeclaredField(shape.name());
-				if(!Type.getDescriptor(field.getType()).equals(shape.descriptor())||!sameFieldShape(field.getModifiers(),shape.flags(),shape.finalImmaterial()))return decline(receiver,key,"source field shape changed: "+shape.owner()+"."+shape.name(),false);
+				// The finalImmaterial window proof assumed no guest callbacks run in the flow window; only relax final when update is exact.
+				if(!Type.getDescriptor(field.getType()).equals(shape.descriptor())||!sameFieldShape(field.getModifiers(),shape.flags(),shape.finalImmaterial()&&beside.isEmpty()))return decline(receiver,key,"source field shape changed: "+shape.owner()+"."+shape.name(),false);
 			}
+			if(!beside.isEmpty()&&BESIDE.add(key+":"+receiver.getClass().getName()+"@"+System.identityHashCode(loader)))ForbricLog.info("[Forbric/Mixin] source tag view stands beside %d observing callback(s) other mixins wove into the native update: %s (source=%s)",beside.size(),String.join(", ",beside.stream().map(DefinedMethodContracts.Observer::id).toList()),key);
 			return true;
 		}catch(ReflectiveOperationException|RuntimeException|LinkageError unknown){Caught.warn(unknown,"[Forbric/Mixin] source tag view was not updated; native type queries retained: source field/definition proof is unavailable (source=%s)",key);return false;}
 	}
-	/** What an observing callback's handler does to the view's own state: writes a field the copied source touches, or calls into a tracker; null for neither. */
+	/**
+	 * What an observing callback's handler does to the view's own state: writes a field the copied source touches, reads a
+	 * mutable owner/map field, calls into a tracker, or lets the tracker or controller escape to an external method or
+	 * storage; null for none of those.
+	 */
 	private static String touches(String key,Schema schema,DefinedMethodContracts.Observer observer){
 		// Asked at every update: the schema's field names are spelled once.
-		Set<String>fields=FIELD_KEYS.computeIfAbsent(key,k->{Set<String>names=new HashSet<>();for(FieldShape field:schema.fields())names.add(field.owner()+"."+field.name());return Set.copyOf(names);});
-		for(String write:observer.writes())if(fields.contains(write))return "writes "+write;
-		String tracker=schema.tracker();
-		for(String call:observer.calls())if(call.length()>tracker.length()&&call.startsWith(tracker)&&call.charAt(tracker.length())=='.')return "calls "+call;
+		FieldSets fields=FIELD_KEYS.computeIfAbsent(key,k->{
+			Set<String>all=new HashSet<>(),mutableOwner=new HashSet<>();
+			for(FieldShape field:schema.fields()){
+				String name=field.owner()+"."+field.name();all.add(name);
+				if("Ljava/util/Map;".equals(field.descriptor())||field.owner().equals(schema.owner())&&(field.descriptor().startsWith("L")||field.descriptor().startsWith("[")))mutableOwner.add(name);
+			}
+			return new FieldSets(Set.copyOf(all),Set.copyOf(mutableOwner));
+		});
+		for(String write:observer.writes())if(fields.all().contains(write))return "writes "+write;
+		for(String read:observer.reads())if(fields.mutableOwner().contains(read))return "reads "+read;
+		String tracker=schema.tracker(),owner=schema.owner();
+		for(String call:observer.calls()){
+			int dot=call.indexOf('.'),paren=dot<0?-1:call.indexOf('(',dot+1);
+			if(dot<0||paren<0)return "calls "+call;
+			String callOwner=call.substring(0,dot);
+			if(callOwner.equals(tracker))return "calls "+call;
+			if(!callOwner.equals(owner)){
+				for(Type arg:Type.getArgumentTypes(call.substring(paren))){
+					Type base=arg.getSort()==Type.ARRAY?arg.getElementType():arg;
+					if(base.getSort()==Type.OBJECT&&(base.getInternalName().equals(tracker)||base.getInternalName().equals(owner)))return "passes "+base.getInternalName()+" to "+call;
+				}
+			}
+		}
+		if(observer.escapes().contains(tracker))return "lets "+tracker+" escape";
+		if(observer.escapes().contains(owner))return "lets "+owner+" escape";
 		return null;
 	}
 	/**

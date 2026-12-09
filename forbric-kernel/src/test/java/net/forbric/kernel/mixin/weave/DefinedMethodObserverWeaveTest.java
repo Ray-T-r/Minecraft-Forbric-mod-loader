@@ -262,6 +262,71 @@ class DefinedMethodObserverWeaveTest {
 		assertTrue(weave.observers().isEmpty(), "parameter slot 1 may hold a caller-supplied CallbackInfo on the untaken branch");
 	}
 
+	/** A native @MixinMerged handler or one that reaches a same-class native helper has an unknown body and is never an observer. */
+	@Test void aNativeMergedHandlerOrNativeHelperIsNeverAnObserver() {
+		String ownerName = "fixture/nat/Host";
+		String ci = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
+		String mergedDesc = "Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;";
+		// Case 1: handler itself is native
+		ClassNode direct = new ClassNode();
+		direct.version = Opcodes.V21; direct.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL; direct.name = ownerName; direct.superName = "java/lang/Object";
+		MethodNode nativeHandler = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_NATIVE, "handler$nat", "(L" + ci + ";)V", null, null);
+		AnnotationNode ann1 = new AnnotationNode(mergedDesc); ann1.values = List.of("mixin", "fixture.nat.NatMixin");
+		nativeHandler.visibleAnnotations = List.of(ann1);
+		MethodNode m1 = new MethodNode(Opcodes.ACC_PUBLIC, "work", "()V", null, null);
+		m1.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		m1.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		m1.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, ownerName, "handler$nat", "(L" + ci + ";)V", false));
+		m1.instructions.add(new InsnNode(Opcodes.RETURN));
+		direct.methods.addAll(List.of(m1, nativeHandler));
+		assertTrue(DefinedMethodContracts.woven(direct, m1).observers().isEmpty(), "native handler cannot be proved an observer");
+		// Case 2: non-native handler calling a same-class private native helper
+		ClassNode indirect = new ClassNode();
+		indirect.version = Opcodes.V21; indirect.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL; indirect.name = ownerName; indirect.superName = "java/lang/Object";
+		MethodNode nativeHelper = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_NATIVE, "secretMutate", "()V", null, null);
+		MethodNode handler = new MethodNode(Opcodes.ACC_PRIVATE, "handler$wrap", "(L" + ci + ";)V", null, null);
+		AnnotationNode ann2 = new AnnotationNode(mergedDesc); ann2.values = List.of("mixin", "fixture.nat.NatMixin");
+		handler.visibleAnnotations = List.of(ann2);
+		handler.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		handler.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, ownerName, "secretMutate", "()V", false));
+		handler.instructions.add(new InsnNode(Opcodes.RETURN));
+		MethodNode m2 = new MethodNode(Opcodes.ACC_PUBLIC, "work", "()V", null, null);
+		m2.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		m2.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		m2.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, ownerName, "handler$wrap", "(L" + ci + ";)V", false));
+		m2.instructions.add(new InsnNode(Opcodes.RETURN));
+		indirect.methods.addAll(List.of(m2, handler, nativeHelper));
+		assertTrue(DefinedMethodContracts.woven(indirect, m2).observers().isEmpty(), "handler reaching a same-class native helper cannot be proved an observer");
+	}
+
+	/** A callback woven inside an enclosing tryCatchBlock could throw into the catch handler and alter control flow. */
+	@Test void aCallbackInsideATryCatchBlockIsNotAnObserver() {
+		String ownerName = "fixture/trycatch/Host";
+		String ci = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
+		String mergedDesc = "Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;";
+		ClassNode owner = new ClassNode();
+		owner.version = Opcodes.V21; owner.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL; owner.name = ownerName; owner.superName = "java/lang/Object";
+		MethodNode handler = new MethodNode(Opcodes.ACC_PRIVATE, "handler$tc", "(L" + ci + ";)V", null, null);
+		AnnotationNode ann = new AnnotationNode(mergedDesc); ann.values = List.of("mixin", "fixture.trycatch.TryMixin");
+		handler.visibleAnnotations = List.of(ann);
+		handler.instructions.add(new InsnNode(Opcodes.RETURN));
+		MethodNode method = new MethodNode(Opcodes.ACC_PUBLIC, "work", "()V", null, null);
+		LabelNode tryStart = new LabelNode(), tryEnd = new LabelNode(), catchHandler = new LabelNode(), done = new LabelNode();
+		method.tryCatchBlocks.add(new TryCatchBlockNode(tryStart, tryEnd, catchHandler, "java/lang/RuntimeException"));
+		method.instructions.add(tryStart);
+		method.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		method.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		method.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, ownerName, "handler$tc", "(L" + ci + ";)V", false));
+		method.instructions.add(tryEnd);
+		method.instructions.add(new JumpInsnNode(Opcodes.GOTO, done));
+		method.instructions.add(catchHandler);
+		method.instructions.add(new InsnNode(Opcodes.POP));
+		method.instructions.add(done);
+		method.instructions.add(new InsnNode(Opcodes.RETURN));
+		owner.methods.addAll(List.of(method, handler));
+		assertTrue(DefinedMethodContracts.woven(owner, method).observers().isEmpty(), "a callback guarded by an enclosing tryCatchBlock is not treated as an observer");
+	}
+
 	private static byte[] writeClass(ClassNode node) {
 		var writer = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
 		node.accept(writer);
