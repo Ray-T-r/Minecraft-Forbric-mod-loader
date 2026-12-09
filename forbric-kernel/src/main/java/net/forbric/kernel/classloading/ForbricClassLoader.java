@@ -57,6 +57,8 @@ public final class ForbricClassLoader extends URLClassLoader {
 
 	private final ClassLoader parent;
 	private volatile ClassLoader fallbackClassLoader;
+	private volatile net.forbric.kernel.boot.EarlyServiceLayer earlyServices;
+	private final Set<String> definedClassNames = ConcurrentHashMap.newKeySet();
 	private final DefinedClassEvidence definitionEvidence = new DefinedClassEvidence();
 
 	/** One {@link ProtectionDomain} per owned jar, keyed by the jar URL's spelling. See {@link #domainFor}. */
@@ -112,8 +114,87 @@ public final class ForbricClassLoader extends URLClassLoader {
 
 	@Override
 	public void close() throws IOException {
-		try { super.close(); }
-		finally { net.forbric.api.ProtocolExtensions.release(this); net.forbric.api.VirtualProperties.release(this); net.forbric.kernel.mixin.MixinAbsorbedCallbackTransport.release(this); net.forbric.kernel.mixin.MixinOperationSeamTransport.release(this); net.forbric.kernel.mixin.NativeCallInlining.release(this); net.forbric.kernel.mixin.NativeLocalMaterialization.release(this); net.forbric.kernel.mixin.NativeDecisionIsland.release(this); net.forbric.kernel.mixin.CarrierMethodReferences.release(this); }
+		try {
+			super.close();
+		} finally {
+			net.forbric.kernel.boot.EarlyServiceLayer early = earlyServices;
+			if (early != null) {
+				try {
+					early.close();
+				} catch (IOException closing) {
+					Caught.warn(closing, "[Forbric/Loader] could not close early-service class loader");
+				}
+			}
+			net.forbric.api.ProtocolExtensions.release(this); net.forbric.api.VirtualProperties.release(this); net.forbric.kernel.mixin.MixinAbsorbedCallbackTransport.release(this); net.forbric.kernel.mixin.MixinOperationSeamTransport.release(this); net.forbric.kernel.mixin.NativeCallInlining.release(this); net.forbric.kernel.mixin.NativeLocalMaterialization.release(this); net.forbric.kernel.mixin.NativeDecisionIsland.release(this); net.forbric.kernel.mixin.CarrierMethodReferences.release(this);
+		}
+	}
+
+	/** Attaches the FML early-service layer that sits logically above this game loader. */
+	public void setEarlyServiceLayer(net.forbric.kernel.boot.EarlyServiceLayer layer) {
+		this.earlyServices = layer;
+		bytecodeConfiguration.incrementAndGet();
+		preMixin.clear();
+	}
+
+	/** The attached early-service layer, or {@code null} when no NeoForge early-service jars are present. */
+	public net.forbric.kernel.boot.EarlyServiceLayer earlyServiceLayer() {
+		return earlyServices;
+	}
+
+	/** Whether this loader's own URLs carry {@code binaryName}'s class file (ignores early-service jars and parent). */
+	public boolean hasOwnedClass(String binaryName) {
+		return findResource(binaryName.replace('.', '/') + ".class") != null;
+	}
+
+	/** Resource lookup restricted strictly to this loader's own URLs (never consults early-service jars or parent). */
+	public URL findOwnedResource(String path) {
+		return findResource(path);
+	}
+
+	/** All matching resources in this loader's own URLs (never consults early-service jars or parent). */
+	public java.util.Enumeration<URL> findOwnedResources(String path) throws IOException {
+		return findResources(path);
+	}
+
+	/** Resource lookup for the early-service bootstrap stand-in: this loader's own jars first, then boot parent (never E). */
+	public URL getGameResource(String name) {
+		URL url = findResource(name);
+		return url != null ? url : parent.getResource(name);
+	}
+
+	/** Resource stream for the early-service bootstrap stand-in: own jars first, then boot parent (never E). */
+	public InputStream getGameOwnedResourceAsStream(String name) {
+		URL url = findResource(name);
+		if (url != null) {
+			try {
+				return url.openStream();
+			} catch (IOException e) {
+				Caught.warn(e, "[Forbric/Loader] could not open %s; serving no stream for %s", url, name);
+				return null;
+			}
+		}
+		return parent.getResourceAsStream(name);
+	}
+
+	/** Returns {@code name} if already defined by this loader, without triggering class loading. */
+	public Class<?> findAlreadyLoadedClass(String name) {
+		synchronized (getClassLoadingLock(name)) {
+			return findLoadedClass(name);
+		}
+	}
+
+	/** Snapshot of every binary class name defined by this loader so far. */
+	public Set<String> definedClassNames() {
+		return Set.copyOf(definedClassNames);
+	}
+
+	/**
+	 * Loads {@code name} from this loader's own jars or boot parent without consulting the early-service layer.
+	 * Called by {@link net.forbric.kernel.boot.EarlyServiceLayer} after it has already checked itself, keeping
+	 * delegation acyclic.
+	 */
+	public Class<?> loadGameOwnedOrParent(String name) throws ClassNotFoundException {
+		return loadClassInternal(name, false, false);
 	}
 
 	/** Records the selected metadata, not package prefixes, as the source of transform provenance. */
@@ -374,6 +455,12 @@ public final class ForbricClassLoader extends URLClassLoader {
 			return net.forbric.kernel.mixin.MixinOperationSeamTransport.transform(this, name, net.forbric.kernel.mixin.MixinAbsorbedCallbackTransport.transform(this, name, result));
 		}
 
+		net.forbric.kernel.boot.EarlyServiceLayer early = earlyServices;
+		if (early != null) {
+			byte[] earlyBytes = early.readEarlyClassBytes(name);
+			if (earlyBytes != null) return earlyBytes;
+		}
+
 		try (InputStream in = parent.getResourceAsStream(path)) {
 			return in == null ? null : in.readAllBytes();
 		} catch (IOException e) {
@@ -382,16 +469,22 @@ public final class ForbricClassLoader extends URLClassLoader {
 		}
 	}
 
-	/** Whether this loader has already defined {@code name} (Mixin's {@code IClassTracker}). */
+	/** Whether this loader (or its attached early-service layer) has already defined {@code name} (Mixin's {@code IClassTracker}). */
 	public boolean isClassLoadedByName(String name) {
 		synchronized (getClassLoadingLock(name)) {
-			return findLoadedClass(name) != null;
+			if (findLoadedClass(name) != null) return true;
 		}
+		net.forbric.kernel.boot.EarlyServiceLayer early = earlyServices;
+		return early != null && early.isDefined(name);
 	}
 
-	/** Resource lookup for Mixin config JSONs: this loader's own jars first, then the parent. */
+	/** Resource lookup for Mixin config JSONs: this loader's own jars first, then early-service jars, then the parent. */
 	public InputStream getGameResourceAsStream(String name) {
 		URL url = findResource(name);
+		if (url == null) {
+			net.forbric.kernel.boot.EarlyServiceLayer early = earlyServices;
+			if (early != null) url = early.findEarlyResource(name);
+		}
 
 		if (url != null) {
 			try {
@@ -403,6 +496,34 @@ public final class ForbricClassLoader extends URLClassLoader {
 		}
 
 		return parent.getResourceAsStream(name);
+	}
+
+	@Override
+	public URL getResource(String name) {
+		URL url = super.getResource(name);
+		if (url != null) return url;
+		net.forbric.kernel.boot.EarlyServiceLayer early = earlyServices;
+		return early == null ? null : early.findEarlyResource(name);
+	}
+
+	@Override
+	public java.util.Enumeration<URL> getResources(String name) throws IOException {
+		java.util.Enumeration<URL> base = super.getResources(name);
+		net.forbric.kernel.boot.EarlyServiceLayer early = earlyServices;
+		if (early == null) return base;
+		java.util.Enumeration<URL> extra = early.findEarlyResources(name);
+		if (!extra.hasMoreElements()) return base;
+		java.util.List<URL> combined = new java.util.ArrayList<>();
+		java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+		while (base.hasMoreElements()) {
+			URL u = base.nextElement();
+			if (seen.add(u.toString())) combined.add(u);
+		}
+		while (extra.hasMoreElements()) {
+			URL u = extra.nextElement();
+			if (seen.add(u.toString())) combined.add(u);
+		}
+		return java.util.Collections.enumeration(combined);
 	}
 
 	private static byte[] read(URL resource) {
@@ -431,6 +552,11 @@ public final class ForbricClassLoader extends URLClassLoader {
 
 	@Override
 	protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+		return loadClassInternal(name, resolve, true);
+	}
+
+	private Class<?> loadClassInternal(String name, boolean resolve, boolean consultEarlyServices)
+			throws ClassNotFoundException {
 		synchronized (getClassLoadingLock(name)) {
 			Class<?> c = findLoadedClass(name);
 			if (c == null) {
@@ -443,9 +569,13 @@ public final class ForbricClassLoader extends URLClassLoader {
 				} else if (DelegationPolicy.alwaysGame(name)) {
 					c = defineGameClass(name); // must be here; if bytes missing this throws (a real error)
 				} else {
+					if (consultEarlyServices) {
+						net.forbric.kernel.boot.EarlyServiceLayer early = earlyServices;
+						if (early != null) c = early.loadForGame(name);
+					}
 					// Child-first for owned jars, else parent. Catches game/mod classes without a package list,
 					// while MC libraries (DataFixerUpper, Brigadier, netty, guava, joptsimple) fall to the parent.
-					c = tryDefineGameClass(name);
+					if (c == null) c = tryDefineGameClass(name);
 					if (c == null) c = parent.loadClass(name);
 				}
 			}
@@ -615,6 +745,7 @@ public final class ForbricClassLoader extends URLClassLoader {
 		traceDefine(name);
 		try {
 			Class<?> defined = defineClass(name, bytes, 0, bytes.length, domain);
+			definedClassNames.add(name);
 			DefinedGetterFields.observe(this, name, bytes);
 			definitionEvidence.defined(name, bytes);
 			net.forbric.kernel.boot.DefinedMethodContracts.observe(this, name, bytes);

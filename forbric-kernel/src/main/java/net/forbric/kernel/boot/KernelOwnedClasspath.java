@@ -58,12 +58,31 @@ final class KernelOwnedClasspath {
 	 */
 	static List<URL> compose(List<URL> baseAndCarriers, List<Path> minecraftLibraries,
 			List<Path> forgeGuests, List<Path> fabricGuests, List<Path> bundled) throws MalformedURLException {
+		return compose(baseAndCarriers, minecraftLibraries, forgeGuests, fabricGuests, bundled, java.util.Set.of());
+	}
+
+	/**
+	 * Composes {@code ForbricClassLoader}'s owned URL list, excluding {@code earlyServiceJars} which are loaded instead
+	 * by {@link EarlyServiceLayer}'s {@code "FML Early Services"} loader above the game loader.
+	 */
+	static List<URL> compose(List<URL> baseAndCarriers, List<Path> minecraftLibraries,
+			List<Path> forgeGuests, List<Path> fabricGuests, List<Path> bundled,
+			java.util.Set<Path> earlyServiceJars) throws MalformedURLException {
+		java.util.Set<Path> excluded = new java.util.LinkedHashSet<>();
+		if (earlyServiceJars != null) {
+			for (Path jar : earlyServiceJars) if (jar != null) excluded.add(jar.toAbsolutePath().normalize());
+		}
 		List<URL> owned = new ArrayList<>(baseAndCarriers);
 		append(owned, minecraftLibraries);
 		boolean suppliedFirst = bundledFirst();
 		if (suppliedFirst) append(owned, bundled);
-		List<Path> guests = new ArrayList<>(forgeGuests);
+		List<Path> guests = new ArrayList<>();
+		for (Path jar : forgeGuests) {
+			if (jar != null && excluded.contains(jar.toAbsolutePath().normalize())) continue;
+			guests.add(jar);
+		}
 		for (Path jar : fabricGuests) {
+			if (jar != null && excluded.contains(jar.toAbsolutePath().normalize())) continue;
 			// Preserve the existing cross-family dedupe; a universal jar needs only one owned URL.
 			if (!guests.contains(jar)) guests.add(jar);
 		}

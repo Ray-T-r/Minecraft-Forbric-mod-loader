@@ -19,6 +19,7 @@ import java.util.jar.JarFile;
 import java.util.zip.ZipEntry;
 
 import net.forbric.api.ModCatalog;
+import net.forbric.kernel.classloading.ForbricClassLoader;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
 
@@ -120,6 +121,10 @@ public final class NeoGraphicsBootstrappers {
 		List<Declared> declared = declared(owned);
 		if (declared.isEmpty()) return List.of();
 
+		EarlyServiceLayer earlyLayer = (gameLoader instanceof ForbricClassLoader forbric)
+				? forbric.earlyServiceLayer() : null;
+		ClassLoader providerLoader = earlyLayer != null ? earlyLayer.serviceLoader() : gameLoader;
+
 		Class<?> spi;
 		Method name, bootstrap;
 		try {
@@ -129,37 +134,109 @@ public final class NeoGraphicsBootstrappers {
 		} catch (ReflectiveOperationException | LinkageError absent) {
 			Caught.error(absent, "[Forbric/EarlyWindow] %d GraphicsBootstrapper service(s) are declared (%s), but the NeoForge "
 					+ "carrier has no %s — none of them runs", declared.size(), declared.get(0).jar().getFileName(), SPI);
-			for (Declared one : declared) markFailed(one, absent);
-			return List.of();
+			List<Outcome> failed = new ArrayList<>(declared.size());
+			for (Declared one : declared) {
+				markFailed(one, absent);
+				failed.add(new Outcome(one, one.provider(), absent));
+			}
+			return List.copyOf(failed);
 		}
 
 		List<Outcome> outcomes = new ArrayList<>();
-		for (Declared one : declared) {
-			String shown = one.provider();
-			try {
-				Class<?> provider = Class.forName(one.provider(), false, gameLoader);
-				if (!spi.isAssignableFrom(provider)) {
-					throw new ClassCastException(one.provider() + " is listed as a " + SPI + " but does not implement it");
+		Thread current = Thread.currentThread();
+		ClassLoader previousCtx = current.getContextClassLoader();
+		current.setContextClassLoader(providerLoader);
+		try {
+			for (Declared one : declared) {
+				String shown = one.provider();
+				try {
+					Class<?> provider = Class.forName(one.provider(), false, providerLoader);
+					if (!spi.isAssignableFrom(provider)) {
+						throw new ClassCastException(one.provider() + " is listed as a " + SPI + " but does not implement it");
+					}
+					Object instance = provider.getDeclaredConstructor().newInstance();
+					shown = String.valueOf(name.invoke(instance));
+					ForbricLog.info("[Forbric/EarlyWindow] Running graphics bootstrap plugin %s (%s, from %s) — NeoForge's "
+							+ "GraphicsBootstrapper, before the game creates its window, where genuine FML runs it", shown,
+							one.provider(), one.jar().getFileName());
+					bootstrap.invoke(instance, (Object) (programArgs == null ? new String[0] : programArgs.clone()));
+					outcomes.add(new Outcome(one, shown, null));
+				} catch (InvocationTargetException thrown) {
+					Throwable cause = thrown.getCause() == null ? thrown : thrown.getCause();
+					Caught.error(cause, FAILED, one.provider(), one.jar().getFileName());
+					outcomes.add(new Outcome(one, shown, cause));
+					markFailed(one, cause);
+				} catch (ReflectiveOperationException | RuntimeException | LinkageError unusable) {
+					Caught.error(unusable, FAILED, one.provider(), one.jar().getFileName());
+					outcomes.add(new Outcome(one, shown, unusable));
+					markFailed(one, unusable);
+				} finally {
+					if (earlyLayer != null) earlyLayer.auditDuplicateDefinitions(one.provider(), one.jar());
 				}
-				Object instance = provider.getDeclaredConstructor().newInstance();
-				shown = String.valueOf(name.invoke(instance));
-				ForbricLog.info("[Forbric/EarlyWindow] Running graphics bootstrap plugin %s (%s, from %s) — NeoForge's "
-						+ "GraphicsBootstrapper, before the game creates its window, where genuine FML runs it", shown,
-						one.provider(), one.jar().getFileName());
-				bootstrap.invoke(instance, (Object) (programArgs == null ? new String[0] : programArgs.clone()));
-				outcomes.add(new Outcome(one, shown, null));
-			} catch (InvocationTargetException thrown) {
-				Throwable cause = thrown.getCause() == null ? thrown : thrown.getCause();
-				Caught.error(cause, FAILED, one.provider(), one.jar().getFileName());
-				outcomes.add(new Outcome(one, shown, cause));
-				markFailed(one, cause);
-			} catch (ReflectiveOperationException | RuntimeException | LinkageError unusable) {
-				Caught.error(unusable, FAILED, one.provider(), one.jar().getFileName());
-				outcomes.add(new Outcome(one, shown, unusable));
-				markFailed(one, unusable);
 			}
+		} finally {
+			current.setContextClassLoader(previousCtx);
 		}
 		return List.copyOf(outcomes);
+	}
+
+	/**
+	 * Every jar whose mods must be withheld because a {@code GraphicsBootstrapper} failed: each failed provider's own
+	 * jar plus every JarJar child mod jar that wrapper carries ({@link NestedCandidatePlan#carriedFor}).
+	 */
+	static Set<Path> failedJars(List<Outcome> outcomes) {
+		if (outcomes == null || outcomes.isEmpty()) return Set.of();
+		Set<Path> failed = new LinkedHashSet<>();
+		NestedCandidatePlan plan = DuplicateModArbiter.currentPlan();
+		for (Outcome outcome : outcomes) {
+			if (outcome.ran()) continue;
+			Path jar = outcome.declared().jar().toAbsolutePath().normalize();
+			failed.add(jar);
+			if (plan != null) {
+				for (Path carried : plan.carriedFor(jar)) {
+					failed.add(carried.toAbsolutePath().normalize());
+				}
+			}
+		}
+		return Set.copyOf(failed);
+	}
+
+	/**
+	 * Drops mixin configs declared by jars in {@code failedJars} before {@link KernelForgeFamilyMixins#select} sees them,
+	 * so a mod whose wrapper's bootstrapper failed cannot apply mixins built on assumptions that never ran.
+	 */
+	static List<KernelForgeFamilyMixins.ForgeMixinConfig> filterFailedMixins(
+			List<KernelForgeFamilyMixins.ForgeMixinConfig> declared, Set<Path> failedJars) {
+		if (failedJars == null || failedJars.isEmpty() || declared == null || declared.isEmpty()) return declared;
+		List<KernelForgeFamilyMixins.ForgeMixinConfig> kept = new ArrayList<>(declared.size());
+		for (KernelForgeFamilyMixins.ForgeMixinConfig decl : declared) {
+			Path jar = decl.jar() == null ? null : decl.jar().toAbsolutePath().normalize();
+			if (jar != null && failedJars.contains(jar)) {
+				ForbricLog.warn("[Forbric/EarlyWindow] withholding mixin config %s of %s (%s) — its GraphicsBootstrapper failed",
+						decl.config(), decl.modId(), decl.jar().getFileName());
+				continue;
+			}
+			kept.add(decl);
+		}
+		return kept;
+	}
+
+	/**
+	 * Drops failed early-service jars and their carried JarJar mod jars from the mod list handed to
+	 * {@link KernelLifecycle}, so neither {@code @Mod} construction nor {@code @EventBusSubscriber} registration runs.
+	 */
+	static List<Path> filterFailedModJars(List<Path> modJars, Set<Path> failedJars) {
+		if (failedJars == null || failedJars.isEmpty() || modJars == null || modJars.isEmpty()) return modJars;
+		List<Path> active = new ArrayList<>(modJars.size());
+		for (Path jar : modJars) {
+			if (jar != null && failedJars.contains(jar.toAbsolutePath().normalize())) {
+				ForbricLog.warn("[Forbric/EarlyWindow] withholding mod jar %s from @Mod construction and event registration "
+						+ "— its GraphicsBootstrapper failed", jar.getFileName());
+				continue;
+			}
+			active.add(jar);
+		}
+		return active;
 	}
 
 	/**

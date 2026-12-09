@@ -329,7 +329,14 @@ public final class KernelBoot {
 					+ "a Fabric mod integrating with a library whose other build loaded may go uninitialised");
 		}
 
-		owned = KernelOwnedClasspath.compose(owned, minecraftLibraries, modJars, fabricJars, bundled);
+		List<Path> earlyServiceJars = topLevelForgeFamilyJars.stream()
+				.filter(jar -> net.forbric.kernel.discovery.EarlyServiceJars.located(jar)
+						&& MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE))
+				.toList();
+		java.util.Set<Path> earlyServiceJarSet = new java.util.LinkedHashSet<>();
+		for (Path jar : earlyServiceJars) earlyServiceJarSet.add(jar.toAbsolutePath().normalize());
+
+		owned = KernelOwnedClasspath.compose(owned, minecraftLibraries, modJars, fabricJars, bundled, earlyServiceJarSet);
 		// A MinecraftForge-only build another mod bundles is refused like one in mods/, but it is not the player's
 		// mod and its parent may call into it. It stays on the class path above, as native NeoForge keeps a nested jar
 		// it does not read as a mod — a library — and leaves every pass from here on: no @Mod, mixins, access
@@ -378,6 +385,8 @@ public final class KernelBoot {
 
 		ForbricClassLoader loader = new ForbricClassLoader(owned.toArray(new URL[0]),
 				KernelBoot.class.getClassLoader());
+		EarlyServiceLayer earlyServices = earlyServiceJars.isEmpty() ? null
+				: EarlyServiceLayer.attach(loader, earlyServiceJars);
 		// How the liveness verdict follows a mod's static call naming a subclass up to the class that declares the method:
 		// the super class each class's bytes name, read as resources (nothing is loaded).
 		net.forbric.kernel.mixin.MergedBaseUncalledMethods.superclasses(internalName -> {
@@ -1088,6 +1097,22 @@ public final class KernelBoot {
 		// must describe the SAME jars this boot decided to load — see discoverForgeFamilyModJars above, which walks
 		// exactly this directory. Two independent derivations of "where the mods are" is how they drift apart.
 		PassiveSeeder.seedNeoForgeLoader(loader, gameDir, gameDir.resolve("mods"), side.api(), gameVersion);
+		// NeoForge's FMLConfig earlyWindowControl=false must be seeded before GraphicsBootstrappers run (Sodium's
+		// SodiumWorkarounds reads it).
+		if (side.api().isClient()) PassiveSeeder.seedNeoForgeNoEarlyWindow(loader);
+
+		// NeoForge's GraphicsBootstrapper services: genuine FML runs them in its "FML Early Services" layer before mod
+		// discovery and Mixin. Running here — after FMLLoader/FMLPaths/FMLConfig and ModCatalog exist, and before Mixin
+		// prepares any config — lets providers define classes into the bootstrap stand-in before the game or any mixin
+		// plugin loads them, and lets a failing provider withhold its JarJar mods' mixins, @Mod classes and subscribers.
+		List<NeoGraphicsBootstrappers.Outcome> bootstrapOutcomes = NeoGraphicsBootstrappers.run(loader,
+				topLevelForgeFamilyJars, jar -> MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE),
+				gameArgs.toArray(new String[0]));
+		java.util.Set<Path> failedBootstrapJars = NeoGraphicsBootstrappers.failedJars(bootstrapOutcomes);
+		if (!failedBootstrapJars.isEmpty()) {
+			forgeMixinDecls = NeoGraphicsBootstrappers.filterFailedMixins(forgeMixinDecls, failedBootstrapJars);
+			KernelLifecycle.setModJars(NeoGraphicsBootstrappers.filterFailedModJars(modJars, failedBootstrapJars));
+		}
 		// NeoForge's FMLEnvironment is stateless, so nothing else needs seeding before Mixin: seeding it late could
 		// only THROW, which is loud.
 
@@ -1125,6 +1150,7 @@ public final class KernelBoot {
 					described.isEmpty() ? "none kept" : String.join(", ", described));
 		}
 		KernelMixinBootstrap.init(loader, side.envType, mixinConfigs);
+		if (earlyServices != null) earlyServices.auditMixinTargets(mixinConfigs, side.envType);
 		reportMixinExtrasSource(loader);
 
 		// AFTER Mixin, because half of what the audit reports is written during it. KernelGuestMixinAdapter
@@ -1153,12 +1179,6 @@ public final class KernelBoot {
 		KernelLoadReport.writeEvidence();
 		if (side.api().isClient()) net.forbric.kernel.ui.CompatibilityDecision.noteGameArguments(args);
 		net.forbric.kernel.ui.CompatibilityDecision.requireContinuation(side.api().isClient());
-
-		// NeoForge's GraphicsBootstrapper services: genuine FML runs them first of all, before its early window and long
-		// before the game builds its own. Here, with Mixin up and the FML identities seeded (NeoForge's config already
-		// says no early window is coming), and before any game class -- the window is made inside Minecraft.<init>.
-		NeoGraphicsBootstrappers.run(loader, topLevelForgeFamilyJars,
-				jar -> MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE), gameArgs.toArray(new String[0]));
 
 		// Fabric preLaunch entrypoints, after Mixin is up and before any game class loads (their contract).
 		KernelFabricEcosystem.runPreLaunch();
