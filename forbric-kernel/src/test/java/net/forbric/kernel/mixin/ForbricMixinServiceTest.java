@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
  * Pins which registered configs get relaxed. The distinction is invisible until exactly one injector fails to
  * patch, at which point it decides between a soft skip and a fatal {@code MixinApplyError} that aborts the launch.
  */
+@org.junit.jupiter.api.extension.ExtendWith(VanillaLambdaReference.class)
 class ForbricMixinServiceTest {
 	private static final List<String> SAMPLE = List.of(
 			"forge.mixins.json",
@@ -346,5 +347,184 @@ class ForbricMixinServiceTest {
 		assertTrue(ForbricMixinService.isRelaxedConfig("explicit.mixins.json"));
 		assertTrue(ForbricMixinService.isRelaxedConfig("prefixed.anything.json"));
 		assertFalse(ForbricMixinService.isRelaxedConfig("unlisted.mixins.json"));
+	}
+
+	/**
+	 * After {@link ForbricMixinService#getClassNode} moves a Fabric mixin's swapped anonymous target ({@code ItemStack$1 -> $2},
+	 * {@code ItemStack$2 -> $1}), every downstream adapter that reads native references ({@link AddedCallOccurrences},
+	 * {@link ThinnedCallOrdinals}, {@link MixinShiftedPoints}) must compare against the vanilla counterpart ({@code $1} for
+	 * moved {@code $2}, {@code $2} for moved {@code $1}) rather than the unrelated vanilla class that shares the base number.
+	 */
+	@Test
+	@org.junit.jupiter.api.parallel.ResourceLock("native-game-references")
+	void retargetedFabricAnonymousMixinComparesAgainstItsVanillaCounterpartInGetClassNode(
+			@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+		String stack1 = "net/minecraft/world/item/ItemStack$1";
+		String stack2 = "net/minecraft/world/item/ItemStack$2";
+		String helper = "net/example/CodecHelper";
+		String stepMember = "L" + helper + ";step(Ljava/lang/Object;)Ljava/lang/Object;";
+		String optionalMixinName = "com/example/anonpipe/OptionalMixin";
+		String wrapperMixinName = "com/example/anonpipe/WrapperMixin";
+
+		// Swapped pair: vanilla $1 == base $2 (3 step calls + trailing extra()), vanilla $2 == base $1 (2 step calls).
+		org.objectweb.asm.tree.ClassNode baseStack2 = syntheticCodec(stack2, helper, true);
+		org.objectweb.asm.tree.ClassNode baseStack1 = syntheticCodec(stack1, helper, false);
+		org.objectweb.asm.tree.ClassNode vanillaStack1 = syntheticCodec(stack1, helper, true);
+		org.objectweb.asm.tree.ClassNode vanillaStack2 = syntheticCodec(stack2, helper, false);
+
+		org.objectweb.asm.tree.ClassNode optionalMixin = new org.objectweb.asm.tree.ClassNode();
+		optionalMixin.version = org.objectweb.asm.Opcodes.V21;
+		optionalMixin.access = org.objectweb.asm.Opcodes.ACC_PUBLIC;
+		optionalMixin.name = optionalMixinName;
+		optionalMixin.superName = "java/lang/Object";
+		org.objectweb.asm.tree.AnnotationNode optTarget = new org.objectweb.asm.tree.AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		optTarget.values = new java.util.ArrayList<>(List.of("targets", new java.util.ArrayList<>(List.of(stack1))));
+		optionalMixin.invisibleAnnotations = new java.util.ArrayList<>(List.of(optTarget));
+		optionalMixin.methods.add(invokeHandler("onAnyStep", stepMember, null));
+		optionalMixin.methods.add(invokeHandler("onFirstStep", stepMember, 0));
+		optionalMixin.methods.add(shiftedTailHandler("onShiftedTail", -2));
+
+		org.objectweb.asm.tree.ClassNode wrapperMixin = new org.objectweb.asm.tree.ClassNode();
+		wrapperMixin.version = org.objectweb.asm.Opcodes.V21;
+		wrapperMixin.access = org.objectweb.asm.Opcodes.ACC_PUBLIC;
+		wrapperMixin.name = wrapperMixinName;
+		wrapperMixin.superName = "java/lang/Object";
+		org.objectweb.asm.tree.AnnotationNode wrapTarget = new org.objectweb.asm.tree.AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		wrapTarget.values = new java.util.ArrayList<>(List.of("targets", new java.util.ArrayList<>(List.of(stack2))));
+		wrapperMixin.invisibleAnnotations = new java.util.ArrayList<>(List.of(wrapTarget));
+		wrapperMixin.methods.add(invokeHandler("onSecondStep", stepMember, 1));
+
+		java.nio.file.Path jar = dir.resolve("anon-pipe.jar");
+		try (var out = new java.util.jar.JarOutputStream(java.nio.file.Files.newOutputStream(jar))) {
+			writeClass(out, baseStack1);
+			writeClass(out, baseStack2);
+			writeClass(out, optionalMixin);
+			writeClass(out, wrapperMixin);
+		}
+
+		MixinStubRebind.noteEcosystem(optionalMixinName, net.forbric.api.Ecosystem.FABRIC);
+		MixinStubRebind.noteEcosystem(wrapperMixinName, net.forbric.api.Ecosystem.FABRIC);
+		NativeGameReferences.referenceForTest((eco, owner) -> {
+			if (eco != net.forbric.api.Ecosystem.FABRIC) return null;
+			if (stack1.equals(owner)) return cloneNode(vanillaStack1);
+			if (stack2.equals(owner)) return cloneNode(vanillaStack2);
+			return null;
+		});
+		try (var loader = new net.forbric.kernel.classloading.ForbricClassLoader(new java.net.URL[] {jar.toUri().toURL()},
+				getClass().getClassLoader())) {
+			ForbricMixinService.bind(loader, net.fabricmc.api.EnvType.SERVER);
+			ForbricMixinService service = new ForbricMixinService();
+
+			org.objectweb.asm.tree.ClassNode loadedOptional = service.getClassNode(optionalMixinName.replace('/', '.'));
+			List<org.objectweb.asm.tree.AnnotationNode> anyAts = MixinFit.atNodes(MixinFit.injectorOf(
+					loadedOptional.methods.stream().filter(m -> m.name.equals("onAnyStep")).findFirst().orElseThrow()));
+			List<org.objectweb.asm.tree.AnnotationNode> firstAts = MixinFit.atNodes(MixinFit.injectorOf(
+					loadedOptional.methods.stream().filter(m -> m.name.equals("onFirstStep")).findFirst().orElseThrow()));
+			List<org.objectweb.asm.tree.AnnotationNode> shiftedAts = MixinFit.atNodes(MixinFit.injectorOf(
+					loadedOptional.methods.stream().filter(m -> m.name.equals("onShiftedTail")).findFirst().orElseThrow()));
+
+			org.objectweb.asm.tree.ClassNode loadedWrapper = service.getClassNode(wrapperMixinName.replace('/', '.'));
+			List<org.objectweb.asm.tree.AnnotationNode> secondAts = MixinFit.atNodes(MixinFit.injectorOf(
+					loadedWrapper.methods.stream().filter(m -> m.name.equals("onSecondStep")).findFirst().orElseThrow()));
+
+			org.junit.jupiter.api.Assertions.assertAll(
+					() -> assertEquals(List.of(stack2), MixinFit.mixinTargets(loadedOptional)),
+					() -> assertEquals(1, anyAts.size(),
+							"AddedCallOccurrences must not split an unnumbered point by comparing against vanilla $2"),
+					() -> assertEquals(null, MixinFit.value(anyAts.getFirst(), "ordinal"),
+							"unnumbered INVOKE must keep no ordinal"),
+					() -> assertEquals(0, MixinFit.value(firstAts.getFirst(), "ordinal"),
+							"AddedCallOccurrences must not shift ordinal=0 by comparing against vanilla $2"),
+					() -> assertEquals("TAIL", MixinFit.value(shiftedAts.getFirst(), "value"),
+							"MixinShiftedPoints must not respell TAIL by=-2 by comparing against vanilla $2"),
+					() -> assertEquals(-2, MixinFit.value(shiftedAts.getFirst(), "by")),
+					() -> assertEquals(List.of(stack1), MixinFit.mixinTargets(loadedWrapper)),
+					() -> assertEquals(1, MixinFit.value(secondAts.getFirst(), "ordinal"),
+							"ThinnedCallOrdinals must not rewrite ordinal=1 -> 0 by comparing against vanilla $1"));
+		} finally {
+			NativeGameReferences.referenceForTest(null);
+			ForbricMixinService.bind(null, net.fabricmc.api.EnvType.SERVER);
+			MixinStubRebind.forget();
+		}
+	}
+
+	private static org.objectweb.asm.tree.ClassNode syntheticCodec(String name, String helper, boolean optionalShape) {
+		org.objectweb.asm.tree.ClassNode node = new org.objectweb.asm.tree.ClassNode();
+		node.version = org.objectweb.asm.Opcodes.V21;
+		node.access = org.objectweb.asm.Opcodes.ACC_PUBLIC;
+		node.name = name;
+		node.superName = "java/lang/Object";
+		org.objectweb.asm.tree.MethodNode encode = new org.objectweb.asm.tree.MethodNode(
+				org.objectweb.asm.Opcodes.ACC_PUBLIC, "encode", "(Ljava/lang/Object;)V", null, null);
+		org.objectweb.asm.tree.InsnList c = encode.instructions;
+		if (optionalShape) emitStep(c, helper, "first");
+		emitStep(c, helper, "second");
+		emitStep(c, helper, "third");
+		if (optionalShape) c.add(new org.objectweb.asm.tree.MethodInsnNode(
+				org.objectweb.asm.Opcodes.INVOKESTATIC, helper, "extra", "()V", false));
+		c.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.RETURN));
+		encode.maxLocals = 2;
+		encode.maxStack = 2;
+		node.methods.add(encode);
+		return node;
+	}
+
+	private static void emitStep(org.objectweb.asm.tree.InsnList c, String helper, String consumer) {
+		c.add(new org.objectweb.asm.tree.VarInsnNode(org.objectweb.asm.Opcodes.ALOAD, 1));
+		c.add(new org.objectweb.asm.tree.MethodInsnNode(
+				org.objectweb.asm.Opcodes.INVOKESTATIC, helper, "step", "(Ljava/lang/Object;)Ljava/lang/Object;", false));
+		c.add(new org.objectweb.asm.tree.MethodInsnNode(
+				org.objectweb.asm.Opcodes.INVOKESTATIC, helper, consumer, "(Ljava/lang/Object;)V", false));
+	}
+
+	private static org.objectweb.asm.tree.MethodNode invokeHandler(String name, String target, Integer ordinal) {
+		org.objectweb.asm.tree.MethodNode m = new org.objectweb.asm.tree.MethodNode(
+				org.objectweb.asm.Opcodes.ACC_PRIVATE, name,
+				"(Ljava/lang/Object;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", null, null);
+		org.objectweb.asm.tree.AnnotationNode at = new org.objectweb.asm.tree.AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+		at.values = new java.util.ArrayList<>(List.of("value", "INVOKE", "target", target));
+		if (ordinal != null) {
+			at.values.add("ordinal");
+			at.values.add(ordinal);
+		}
+		org.objectweb.asm.tree.AnnotationNode inject = new org.objectweb.asm.tree.AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Inject;");
+		inject.values = new java.util.ArrayList<>(List.of("method", new java.util.ArrayList<>(List.of("encode")), "at", new java.util.ArrayList<>(List.of(at))));
+		m.visibleAnnotations = new java.util.ArrayList<>(List.of(inject));
+		m.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.RETURN));
+		m.maxLocals = 3;
+		m.maxStack = 1;
+		return m;
+	}
+
+	private static org.objectweb.asm.tree.MethodNode shiftedTailHandler(String name, int by) {
+		org.objectweb.asm.tree.MethodNode m = new org.objectweb.asm.tree.MethodNode(
+				org.objectweb.asm.Opcodes.ACC_PRIVATE, name,
+				"(Ljava/lang/Object;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", null, null);
+		org.objectweb.asm.tree.AnnotationNode at = new org.objectweb.asm.tree.AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+		at.values = new java.util.ArrayList<>(List.of("value", "TAIL", "shift",
+				new String[] {"Lorg/spongepowered/asm/mixin/injection/At$Shift;", "BY"}, "by", by));
+		org.objectweb.asm.tree.AnnotationNode inject = new org.objectweb.asm.tree.AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Inject;");
+		inject.values = new java.util.ArrayList<>(List.of("method", new java.util.ArrayList<>(List.of("encode")), "at", new java.util.ArrayList<>(List.of(at))));
+		m.visibleAnnotations = new java.util.ArrayList<>(List.of(inject));
+		m.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.RETURN));
+		m.maxLocals = 3;
+		m.maxStack = 1;
+		return m;
+	}
+
+	private static void writeClass(java.util.jar.JarOutputStream out, org.objectweb.asm.tree.ClassNode node) throws Exception {
+		out.putNextEntry(new java.util.jar.JarEntry(node.name + ".class"));
+		org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
+		node.accept(cw);
+		out.write(cw.toByteArray());
+		out.closeEntry();
+	}
+
+	private static org.objectweb.asm.tree.ClassNode cloneNode(org.objectweb.asm.tree.ClassNode source) {
+		org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
+		source.accept(cw);
+		org.objectweb.asm.tree.ClassNode copy = new org.objectweb.asm.tree.ClassNode();
+		new org.objectweb.asm.ClassReader(cw.toByteArray()).accept(copy, 0);
+		return copy;
 	}
 }

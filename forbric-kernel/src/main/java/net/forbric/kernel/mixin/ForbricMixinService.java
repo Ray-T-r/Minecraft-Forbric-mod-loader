@@ -138,7 +138,7 @@ public final class ForbricMixinService
 		changed+=NativeValueStores.adapt(source,code,NativeGameReferences::reference);
 		changed+=MixinAbsorbedCallbackTransport.adapt(source,code,
 			owner->NativeGameReferences.reference(MixinStubRebind.ecosystemOf(source.name),owner),
-			owner->NativeGameReferences.peers(MixinStubRebind.ecosystemOf(source.name),owner),loader());
+			owner->nativePeers(MixinStubRebind.ecosystemOf(source.name),baseTarget.apply(owner)),loader());
 		changed+=MixinOperationSeamTransport.adapt(source,code,NativeGameReferences::reference,loader());
 		if(changed==0)return bytes;org.objectweb.asm.ClassWriter out=new org.objectweb.asm.ClassWriter(0);source.accept(out);return out.toByteArray();
 	}
@@ -348,6 +348,8 @@ public final class ForbricMixinService
 		java.util.function.BiFunction<net.forbric.api.Ecosystem, String, ClassNode> nativeRef = (eco, owner) ->
 				NativeGameReferences.reference(eco, eco == net.forbric.api.Ecosystem.FABRIC
 						? MixinAnonymousRetarget.nativeOwner(node.name, owner) : owner);
+		java.util.function.Function<String, ClassNode> ownNative = owner ->
+				nativeRef.apply(MixinStubRebind.ecosystemOf(node.name), owner);
 		// …and a call an injector anchors on, which the surviving carrier now makes inside a helper of its own, is made in the
 		// method again: the helper is inlined there before any adapter below, or Mixin, reads the target.
 		NativeCallInlining.adapt(node, this::mergedBaseNodeWithCode, nativeRef, loader(), ForbricMixinService::registeredMixins,
@@ -392,7 +394,7 @@ public final class ForbricMixinService
 		MixinCameraRollAdapter.adapt(node, this::mergedBaseNodeWithCode);
 		// …and a redirect of a vanilla call the carrier replaced at the same place, whose handler only conditions it,
 		// forwards the carrier's call there instead.
-		ReplacedCallRedirects.adapt(node, this::mergedBaseNodeWithCode);
+		ReplacedCallRedirects.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		// …and a redirect or injector at a vanilla decision the carrier replaced with a decision of its own (the same branch,
 		// the same way or the opposite one, or the same local) moves onto the carrier's decision, its answer mapped.
 		CarrierDecisions.adapt(node, this::mergedBaseGameCode, nativeRef);
@@ -401,11 +403,11 @@ public final class ForbricMixinService
 		CarrierReturnedCalls.adapt(node, this::mergedBaseGameCode, nativeRef);
 		// …and a locals capture reads, as @Locals, the native locals where the current body keeps them (before the points are
 		// renumbered below: it reads the point as the native body counts it).
-		MixinCapturedLocals.adapt(node, this::mergedBaseGameCode);
+		MixinCapturedLocals.adapt(node, this::mergedBaseGameCode, nativeRef);
 		// …and an ordinal counted on a vanilla call the carrier makes fewer times names the occurrence it kept.
-		ThinnedCallOrdinals.adapt(node, this::mergedBaseNodeWithCode);
+		ThinnedCallOrdinals.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		// …and an unnumbered call point counts only the native occurrences where the carrier added more of that call.
-		AddedCallOccurrences.adapt(node, this::mergedBaseGameCode);
+		AddedCallOccurrences.adapt(node, this::mergedBaseGameCode, nativeRef);
 		// …and a locals capture that would throw an Error no handler sees is made to skip and warn instead.
 		MixinLocalsCapture.soften(node);
 		// …and an injection point naming a call the surviving carrier gave extra parameters is pointed at the
@@ -413,42 +415,38 @@ public final class ForbricMixinService
 		MixinAtWidenedCall.widen(node, this::mergedBaseNodeWithCode);
 		// …and an injection point on a call the base makes outside the method it was written for (NeoForge's
 		// ItemStack.useOn: CommonHooks.onPlaceItemIntoWorld and a client lambda) selects the one-call relay that now makes it.
-		MixinRelocatedCall.adapt(node, this::mergedBaseNodeWithCode);
+		MixinRelocatedCall.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		// …and any structurally proven @WrapOperation whose call the carrier reordered or widened is wrapped, so it binds
 		// to the current call and its handler still receives the arguments it was written for (never a @Redirect: it
 		// would replace the carrier's call).
 		MixinWrapOperationShim.adapt(node, this::mergedBaseNodeWithCode);
 		// A redirected collection source follows only a proved copy-prefix into a pure stream composition.
-		MixinCollectionSourceAdapter.adapt(node, this::mergedBaseNodeWithCode);
+		MixinCollectionSourceAdapter.adapt(node, this::mergedBaseNodeWithCode, ownNative);
 		// A copied shared value is preserved at the same proved result consumer, never replaced by a live value.
-		MixinSharedResultTransport.adapt(node, MixinStubRebind.ecosystemOf(node.name), this::mergedBaseNodeWithCode);
+		MixinSharedResultTransport.adapt(node, this::mergedBaseNodeWithCode, ownNative);
 		// A default predicate is transported only while its actual virtual dispatch and final body remain proved.
-		MixinDefaultPredicateAdapter.adapt(node, this::mergedBaseNodeWithCode);
-		MixinDefaultPredicateTransport.adapt(node, MixinStubRebind.ecosystemOf(node.name), this::mergedBaseNodeWithCode);
-		MixinReturnDecorationAdapter.adapt(node, MixinStubRebind.ecosystemOf(node.name), this::mergedBaseNodeWithCode);
-		MixinDefaultCallbackTransport.adapt(node, MixinStubRebind.ecosystemOf(node.name), this::mergedBaseNodeWithCode);
-		MixinNativePredicateSeam.adapt(node, this::mergedBaseNodeWithCode,
-				owner -> NativeGameReferences.reference(MixinStubRebind.ecosystemOf(node.name), owner));
-		MixinAbsorbedCallbackTransport.adapt(node, this::mergedBaseNodeWithCode,
-			owner -> NativeGameReferences.reference(MixinStubRebind.ecosystemOf(node.name), owner),
-			owner -> NativeGameReferences.peers(MixinStubRebind.ecosystemOf(node.name), owner), loader());
-		MixinOperationSeamTransport.adapt(node, this::mergedBaseNodeWithCode,NativeGameReferences::reference,loader());
-		MixinSharedPredicateSeam.adapt(node, this::mergedBaseNodeWithCode,
-				owner -> NativeGameReferences.reference(MixinStubRebind.ecosystemOf(node.name), owner),
+		MixinDefaultPredicateAdapter.adapt(node, this::mergedBaseNodeWithCode, ownNative);
+		MixinDefaultPredicateTransport.adapt(node, this::mergedBaseNodeWithCode, ownNative);
+		MixinReturnDecorationAdapter.adapt(node, MixinStubRebind.ecosystemOf(node.name), this::mergedBaseNodeWithCode, ownNative);
+		MixinDefaultCallbackTransport.adapt(node, this::mergedBaseNodeWithCode, ownNative);
+		MixinNativePredicateSeam.adapt(node, this::mergedBaseNodeWithCode, ownNative);
+		MixinAbsorbedCallbackTransport.adapt(node, this::mergedBaseNodeWithCode, ownNative,
+				owner -> nativePeers(MixinStubRebind.ecosystemOf(node.name), owner), loader());
+		MixinOperationSeamTransport.adapt(node, this::mergedBaseNodeWithCode, nativeRef, loader());
+		MixinSharedPredicateSeam.adapt(node, this::mergedBaseNodeWithCode, ownNative,
 				owner -> {
 					ClassNode original = NativeGameReferences.reference(net.forbric.api.Ecosystem.NEOFORGE, owner);
 					return original != null ? original : NativeGameReferences.runtime(net.forbric.api.Ecosystem.NEOFORGE, owner);
 				});
 		// The modifier stays on its native call where a native decision island can hold it, and the predicate copy the carrier's
 		// hook evaluates reads what the call answered there.
-		MixinCrossHostPredicateIsland.adapt(node, this::mergedBaseNodeWithCode,
-				owner -> NativeGameReferences.reference(MixinStubRebind.ecosystemOf(node.name), owner),
+		MixinCrossHostPredicateIsland.adapt(node, this::mergedBaseNodeWithCode, ownNative,
 				ForbricMixinService::registerBeforeDefinition,
-				(mixin, handler) -> NativeDecisionIsland.heard(mixin, handler, this::mergedBaseNodeWithCode, NativeGameReferences::reference, loader()));
-		MixinPredicateDelegateAdapter.adapt(node, MixinStubRebind.ecosystemOf(node.name), this::mergedBaseNodeWithCode);
-		MixinResourceContinuationAdapter.adapt(node, MixinStubRebind.ecosystemOf(node.name), this::mergedBaseNodeWithCode);
-		MixinUnusedArgumentObserverAdapter.adapt(node, MixinStubRebind.ecosystemOf(node.name), this::mergedBaseNodeWithCode);
-		MixinNullableCompositeCallback.adapt(node, MixinStubRebind.ecosystemOf(node.name), this::mergedBaseNodeWithCode);
+				(mixin, handler) -> NativeDecisionIsland.heard(mixin, handler, this::mergedBaseNodeWithCode, nativeRef, loader()));
+		MixinPredicateDelegateAdapter.adapt(node, this::mergedBaseNodeWithCode, ownNative);
+		MixinResourceContinuationAdapter.adapt(node, this::mergedBaseNodeWithCode, ownNative);
+		MixinUnusedArgumentObserverAdapter.adapt(node, this::mergedBaseNodeWithCode, ownNative);
+		MixinNullableCompositeCallback.adapt(node, this::mergedBaseNodeWithCode, ownNative);
 		MixinDecodeScopeAdapter.adapt(node, this::mergedBaseNodeWithCode);
 		// …and a Fabric mod's wrap of vanilla's is(Items.SHEARS) also answers the carrier's canPerformAction(SHEARS_*)
 		// that replaced it in six current bodies (BCLib's tag-based shears), with the carrier's answer as its original.
@@ -516,14 +514,14 @@ public final class ForbricMixinService
 		// …and an injector at the start or end of a method a carrier split into pieces the game runs one by one, and never
 		// through the method (NeoForge's HUD layers draw Hud.extractPlayerHealth's four pieces), moves to the start of the first
 		// piece or the end of the last; a cancel at the start skips the later pieces of that run.
-		MixinSplitBodyEdges.adapt(node, this::mergedBaseNodeWithCode);
+		MixinSplitBodyEdges.adapt(node, this::mergedBaseNodeWithCode, net.forbric.kernel.transform.VanillaEarlyReturns::splitOf, nativeRef);
 		MixinStubRebind.adapt(node, this::mergedBaseNodeWithCode);
 		// …and a point shifted BY a count of nodes lands on the instruction it lands on natively, where a carrier's code now
 		// stands in that stretch (Shoulder Surfing's TAIL-2 FOV override on Camera.calculateFov landed on MinecraftForge's
 		// event call, after the last read of the local it modifies). After the rebind: it reads the injector's final target.
 		// On the raw bytes, which are what Mixin counts nodes in. Before the return ordinals: a point it re-spells is counted
 		// over the current body.
-		MixinShiftedPoints.adapt(node, this::mergedBaseNodeWithCode);
+		MixinShiftedPoints.adapt(node, this::mergedBaseNodeWithCode, nativeRef);
 		// …and a RETURN ordinal counted on the native body names the return of the current body that is the same way out
 		// (the last stays the last; an early one is the one the same test decides), when the base added or dropped exits.
 		// After the rebind: it reads the injector's final target. Before the native tail: that one reads a TAIL as written.
@@ -557,6 +555,26 @@ public final class ForbricMixinService
 		NativeOccurrences.adapt(node, bytes);
 
 		return node;
+	}
+
+	/**
+	 * Peer native references for a base-named target: non-FABRIC peers use the base's own name, while a FABRIC peer
+	 * resolves through {@link MergedBaseAnonymousDrift#vanillaNameOf} when anonymous retargeting is enabled.
+	 */
+	private static List<ClassNode> nativePeers(net.forbric.api.Ecosystem ecosystem, String baseOwner) {
+		if (ecosystem == null || baseOwner == null) return List.of();
+		List<ClassNode> peers = new ArrayList<>();
+		for (net.forbric.api.Ecosystem other : net.forbric.api.Ecosystem.values()) {
+			if (other == ecosystem) continue;
+			String owner = baseOwner;
+			if (other == net.forbric.api.Ecosystem.FABRIC && MixinAnonymousRetarget.enabled()) {
+				String vanilla = MergedBaseAnonymousDrift.vanillaNameOf(baseOwner);
+				if (vanilla != null) owner = vanilla;
+			}
+			ClassNode peer = NativeGameReferences.reference(other, owner);
+			if (peer != null) peers.add(peer);
+		}
+		return peers;
 	}
 
 	/**

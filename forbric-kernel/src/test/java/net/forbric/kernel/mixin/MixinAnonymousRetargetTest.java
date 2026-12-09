@@ -183,6 +183,47 @@ class MixinAnonymousRetargetTest {
 				MixinAnonymousRetarget.nativeOwner("com/example/FabricMixin", "net/minecraft/client/Minecraft"));
 	}
 
+	/**
+	 * {@link NativeOccurrences#adapt} runs after {@link MixinAnonymousRetarget#retarget}, so it sees the moved base target
+	 * ({@code ItemStack$2}). Its native-body presence check must ask {@link NativeGameReferences} under the vanilla name
+	 * ({@code ItemStack$1}) for a Fabric mixin — otherwise a relocated class whose new number vanilla does not have would be
+	 * skipped — while leaving a NeoForge mixin on its own base number.
+	 */
+	@Test
+	void nativeOccurrencesChecksTheVanillaNameForARetargetedFabricMixin() {
+		ClassNode fabric = mixinWithInvoke("com/example/FabricNativeOccMixin", "net/minecraft/world/item/ItemStack$2", Ecosystem.FABRIC);
+		ClassNode fabricWritten = mixinWithInvoke("com/example/FabricNativeOccMixin", "net/minecraft/world/item/ItemStack$1", Ecosystem.FABRIC);
+		assertEquals(1, NativeOccurrences.adapt(fabric, fabricWritten,
+				(eco, owner) -> eco == Ecosystem.FABRIC && "net/minecraft/world/item/ItemStack$1".equals(owner)),
+				"must query vanilla ItemStack$1, not base ItemStack$2");
+
+		ClassNode neoforge = mixinWithInvoke("com/example/NeoNativeOccMixin", "net/minecraft/world/item/ItemStack$2", Ecosystem.NEOFORGE);
+		ClassNode neoforgeWritten = mixinWithInvoke("com/example/NeoNativeOccMixin", "net/minecraft/world/item/ItemStack$2", Ecosystem.NEOFORGE);
+		assertEquals(1, NativeOccurrences.adapt(neoforge, neoforgeWritten,
+				(eco, owner) -> eco == Ecosystem.NEOFORGE && "net/minecraft/world/item/ItemStack$2".equals(owner)),
+				"NeoForge keeps its own base number");
+	}
+
+	private static ClassNode mixinWithInvoke(String mixinName, String target, Ecosystem ecosystem) {
+		ClassNode mixin = new ClassNode();
+		mixin.name = mixinName;
+		mixin.superName = "java/lang/Object";
+		MixinStubRebind.noteEcosystem(mixin.name, ecosystem);
+		mixin.version = Opcodes.V21;
+		AnnotationNode targetAnnotation = new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		targetAnnotation.values = new ArrayList<>(List.of("targets", new ArrayList<>(List.of(target))));
+		mixin.invisibleAnnotations = new ArrayList<>(List.of(targetAnnotation));
+		org.objectweb.asm.tree.MethodNode handler = new org.objectweb.asm.tree.MethodNode(
+				Opcodes.ACC_PRIVATE, "onEncode", "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", null, null);
+		AnnotationNode at = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+		at.values = new ArrayList<>(List.of("value", "INVOKE", "target", "Lnet/example/Helper;step(Ljava/lang/Object;)Ljava/lang/Object;"));
+		AnnotationNode inject = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Inject;");
+		inject.values = new ArrayList<>(List.of("method", new ArrayList<>(List.of("encode")), "at", new ArrayList<>(List.of(at))));
+		handler.visibleAnnotations = new ArrayList<>(List.of(inject));
+		mixin.methods.add(handler);
+		return mixin;
+	}
+
 	private static ClassNode mixinTargeting(String target) {
 		return mixinTargeting(target, Ecosystem.FABRIC);
 	}
