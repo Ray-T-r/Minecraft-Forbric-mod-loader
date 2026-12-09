@@ -141,6 +141,9 @@ public final class KernelBoot {
 		net.forbric.api.CompatibilityFindings.reset();
 		net.forbric.kernel.discovery.MetadataFailures.reset();
 		net.forbric.kernel.discovery.EarlyServiceJars.reset();
+		ModLanguageServices.reset();
+		NeoEarlyLocators.reset();
+		net.forbric.kernel.transform.NeoGuestClassProcessors.reset();
 		net.forbric.kernel.ui.CompatibilityDecision.reset();
 		net.forbric.kernel.mixin.MixinCompatibility.reset();
 		List<URL> owned = new ArrayList<>();
@@ -222,14 +225,15 @@ public final class KernelBoot {
 		// same content twice. Decide once here; both discoveries below skip the losers.
 		// Pre-scan every declared nested candidate before either discovery discards a root. The later
 		// arbitrateNested call verifies physical files against this same decision; it does not choose again.
+		// Learn what the carrier says its own version is BEFORE early locators and discovery run, so both
+		// ILaunchContext.getVersions().neoForgeVersion() and a mod's versionRange audit see the real carrier version.
+		EcosystemVersions.record(runtimeJars);
+		NeoEarlyLocators.configure(runtimeJars, libraryJars(libraryPath), gameDir, side.api(), gameVersion);
 		DuplicateModArbiter.Decision topLevelDupes =
 				DuplicateModArbiter.arbitrate(gameDir.resolve("mods"), side.envType, gameVersion);
 
 		// Forge/NeoForge mod jars (Mojmap-compiled like the base → load directly, no remap), plus the
 		// libraries they nest at META-INF/jarjar/ — see extractForgeFamilyJarJar.
-		// Learn what the carrier says its own version is BEFORE discovery reads the mods, so a mod whose
-		// versionRange this instance cannot satisfy says so as it is discovered rather than failing later.
-		EcosystemVersions.record(runtimeJars);
 		ForgeFamilyMods forgeFamily = discoverForgeFamilyModJars(gameDir.resolve("mods"), topLevelDupes);
 
 		// Presence, not loading. Every ecosystem keeps its own mod list, so a mod asking its own loader whether some
@@ -1139,6 +1143,17 @@ public final class KernelBoot {
 		// NeoForge's FMLEnvironment is stateless, so nothing else needs seeding before Mixin: seeding it late could
 		// only THROW, which is loud.
 
+		// Guest NeoForge ClassProcessorProvider / ClassProcessor services run after FMLPaths, FMLLoader,
+		// LoadingModList, and the pre-Mixin TransformChain are ready, and before Mixin starts: providers reading
+		// FMLPaths.CONFIGDIR/GAMEDIR or FMLLoader.getCurrent()/LoadingModList.get() in createProcessors()/link() see
+		// seeded FML state, and TransformChain.register invalidates its sorted/watched caches before any game class
+		// or Mixin config loads.
+		net.forbric.kernel.transform.NeoGuestClassProcessors guestClassProcessors =
+				net.forbric.kernel.transform.NeoGuestClassProcessors.discover(loader, modJars);
+		guestClassProcessors.registerPreMixin(chain);
+		var postMixinProcessors = guestClassProcessors.postMixinTransformer();
+		if (postMixinProcessors != null) loader.setPostMixinTransformer(postMixinProcessors);
+
 		// Fabric Loader's freeze(): every declared language adapter is constructed before Mixin starts, named by an
 		// entrypoint or not. After the seeding above, so the Mods screen's rows exist for a failure to land on.
 		KernelFabricEcosystem.constructLanguageAdapters();
@@ -1194,8 +1209,10 @@ public final class KernelBoot {
 		// half of an overlap. Before writeEvidence, so its findings are in the first report.
 		net.forbric.kernel.mixin.MixinOverlapLint.reportRegistered();
 		AbiLinkAudit.report();
-		// The NeoForge jars of mods/ listing a startup service the kernel does not run (FML's file locators, class
-		// processors): a WARN each and DEGRADED on their mods, after the catalogue is published so the marks land.
+		// Any startup locator / class-processor failures, and any remaining unrun NeoForge startup services:
+		// a WARN each and DEGRADED on their mods, after the catalogue is published so the marks land.
+		NeoEarlyLocators.applyFailures();
+		net.forbric.kernel.transform.NeoGuestClassProcessors.applyFailures();
 		NeoStartupServiceAudit.report(topLevelForgeFamilyJars,
 				jar -> MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE));
 		// Evidence, not the end of loading: no mod has initialised yet, so this boundary may name what already
@@ -1683,7 +1700,7 @@ public final class KernelBoot {
 		List<Path> ignored = new ArrayList<>();
 		for (Path jar : jars) {
 			try {
-				collectForgeFamily(discoverer, jar, ignored, configs);
+				collectForgeFamily(discoverer, jar, false, ignored, configs);
 			} catch (IOException | RuntimeException e) {
 				Caught.warn(e, "could not inspect %s %s", what, jar.getFileName());
 			}
@@ -1712,8 +1729,16 @@ public final class KernelBoot {
 		if (!Files.isDirectory(modsDir)) return new ForgeFamilyMods(jars, configs);
 		ForbricModDiscoverer discoverer = new ForbricModDiscoverer();
 		try (var entries = Files.list(modsDir)) {
-			List<Path> candidates = entries.filter(p -> p.getFileName().toString().endsWith(".jar"))
-					.filter(Files::isRegularFile).sorted().toList();
+			List<Path> candidates = new ArrayList<>(entries.filter(p -> p.getFileName().toString().endsWith(".jar"))
+					.filter(Files::isRegularFile).sorted().toList());
+			java.util.Set<Path> seenPaths = new java.util.LinkedHashSet<>();
+			for (Path p : candidates) seenPaths.add(p.toAbsolutePath().normalize());
+			java.util.Set<Path> locatorAdded = new java.util.LinkedHashSet<>();
+			for (Path extra : NeoEarlyLocators.locatedJarsFor(modsDir)) {
+				Path norm = extra.toAbsolutePath().normalize();
+				locatorAdded.add(norm);
+				if (seenPaths.add(norm)) candidates.add(extra);
+			}
 			for (Path jar : candidates) {
 				// A jar another jar's copy of the same mod won is "not installed" — it contributes no classes, no
 				// mixin configs, no ATs and no JiJ children. That is what both genuine loaders would see, and it is
@@ -1725,7 +1750,8 @@ public final class KernelBoot {
 				// One jar's problem stays that jar's: anything it throws costs it, not the boot. A manifest that
 				// cannot be read does not even get here — discovery records it in MetadataFailures.
 				try {
-					collectForgeFamily(discoverer, jar, jars, configs);
+					collectForgeFamily(discoverer, jar, locatorAdded.contains(jar.toAbsolutePath().normalize()),
+							jars, configs);
 				} catch (IOException | RuntimeException e) {
 					Caught.warn(e, "could not inspect mod jar %s", jar.getFileName());
 				}
@@ -1747,8 +1773,8 @@ public final class KernelBoot {
 	 * requirements: whether a jar's MinecraftForge half refuses the jar or is set aside is decided upstream, by
 	 * {@code LoaderHalfJudge} alone, and none of its mixin configs is collected for anyone.
 	 */
-	private static void collectForgeFamily(ForbricModDiscoverer discoverer, Path jar, List<Path> jars,
-			List<KernelForgeFamilyMixins.ForgeMixinConfig> configs) throws IOException {
+	private static void collectForgeFamily(ForbricModDiscoverer discoverer, Path jar, boolean locatorAdded,
+			List<Path> jars, List<KernelForgeFamilyMixins.ForgeMixinConfig> configs) throws IOException {
 		boolean forgeFamily = false;
 		java.util.Map<Ecosystem, net.forbric.kernel.metadata.forge.ForgeModsToml> tomls = new java.util.HashMap<>();
 		try (java.util.jar.JarFile zip = new java.util.jar.JarFile(jar.toFile())) {
@@ -1781,8 +1807,13 @@ public final class KernelBoot {
 		}
 		// An early-service jar of mods/ declares no mod (EarlyServiceJars), but it is a NeoForge jar of mods/ all the same:
 		// its classes go on the game as genuine FML's do, and the GraphicsBootstrapper it lists runs from this list.
-		if (forgeFamily || net.forbric.kernel.discovery.EarlyServiceJars.located(jar)
-				&& MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE)) {
+		// Likewise, a pure/library jar (no neoforge.mods.toml, e.g. FMLModType=LIBRARY/GAMELIBRARY) explicitly added
+		// by a NeoForge early locator enters the game classpath unless refused or owned by Fabric.
+		JarClaim claim = MultiLoaderArbiter.claimOf(jar);
+		if (forgeFamily
+				|| (net.forbric.kernel.discovery.EarlyServiceJars.located(jar) && claim.ownedBy(Ecosystem.NEOFORGE))
+				|| (locatorAdded && claim.unowned()
+						&& net.forbric.kernel.discovery.LoaderPluginJudge.pluginServices(jar).isEmpty())) {
 			jars.add(jar);
 		}
 	}

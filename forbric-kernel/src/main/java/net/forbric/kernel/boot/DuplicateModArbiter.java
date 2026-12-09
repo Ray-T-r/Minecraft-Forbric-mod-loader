@@ -207,6 +207,7 @@ public final class DuplicateModArbiter {
 	/** Forgets the decision — for tests, and so a re-launch in one process re-arbitrates. */
 	public static synchronized void reset() {
 		DisabledMods.reset();
+		NeoEarlyLocators.reset();
 		cached = null;
 		cachedDir = null;
 		cachedSide = null;
@@ -1382,11 +1383,18 @@ public final class DuplicateModArbiter {
 		ForbricModDiscoverer discoverer = new ForbricModDiscoverer();
 		List<Path> jars;
 		try (var entries = Files.list(modsDir)) {
-			jars = entries.filter(p -> p.getFileName().toString().endsWith(".jar"))
-					.filter(Files::isRegularFile).sorted().toList();
+			jars = new ArrayList<>(entries.filter(p -> p.getFileName().toString().endsWith(".jar"))
+					.filter(Files::isRegularFile).sorted().toList());
 		} catch (Exception e) {
 			Caught.warn(e, "[Forbric/DupeId] could not list %s", modsDir);
 			return claims;
+		}
+		// Run NeoForge early locators (IModFileCandidateLocator / IDependencyLocator / IModFileReader) before
+		// arbitration so any candidate jars they add enter discovery and full cross-jar arbitration.
+		Set<Path> seenPaths = new LinkedHashSet<>();
+		for (Path jar : jars) seenPaths.add(jar.toAbsolutePath().normalize());
+		for (Path extra : NeoEarlyLocators.locate(modsDir, envType, disabled)) {
+			if (seenPaths.add(extra.toAbsolutePath().normalize())) jars.add(extra);
 		}
 
 		for (Path jar : jars) {

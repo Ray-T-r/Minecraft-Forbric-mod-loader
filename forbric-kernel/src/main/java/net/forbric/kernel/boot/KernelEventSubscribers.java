@@ -16,18 +16,26 @@
 
 package net.forbric.kernel.boot;
 
+import java.lang.annotation.Annotation;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import org.objectweb.asm.AnnotationVisitor;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 
 import net.forbric.api.Side;
 import net.forbric.api.Ecosystem;
@@ -35,6 +43,7 @@ import net.forbric.api.ModCatalog;
 import net.forbric.api.ForeignType;
 import net.forbric.kernel.classloading.ForbricClassLoader;
 import net.forbric.kernel.discovery.ModAnnotationScanner;
+import net.forbric.kernel.metadata.forge.LanguageProviders;
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
 import net.forbric.kernel.util.Reflect;
@@ -101,6 +110,8 @@ public final class KernelEventSubscribers {
 			List<Subscriber> subscribers = scan(jar);
 			if (subscribers.isEmpty()) continue;
 			List<ModAnnotationScanner.ModClassInfo> modsInJar = null; // scanned lazily, only if a modid() is missing
+			String language = ModLanguageServices.languageOf(jar);
+			boolean nonPlatformLanguage = language != null && !LanguageProviders.isPlatforms(language);
 
 			for (Subscriber sub : subscribers) {
 				// A universal jar ships one subscriber per loader, and MultiLoaderArbiter has already decided which
@@ -137,7 +148,8 @@ public final class KernelEventSubscribers {
 				try {
 					Object modBus = neoModBus(modId);
 					if (modBus == null) skippedOwner++;
-					neoMethods += wireNeoSubscriber(cl, sub.className(), modBus, neoModContainer(modId), workers, neo);
+					neoMethods += wireNeoSubscriber(cl, sub.className(), modBus, neoModContainer(modId), workers, neo,
+							nonPlatformLanguage);
 				} catch (Throwable t) {
 					Throwable real = Reflect.unwrap(t);
 					// Natively AutomaticEventSubscriber.inject runs inside FMLModContainer.constructMod, which turns this into
@@ -272,17 +284,23 @@ public final class KernelEventSubscribers {
 
 	/** NeoForge's bus API, resolved once. */
 	private record NeoBusApi(Object gameBus, Class<?> subscribeEvent, Class<?> eventType, Class<?> modBusEventType,
-			java.lang.reflect.Method register) {
+			Method register, Method addListener, Method priority, Method receiveCanceled) {
 
 		static NeoBusApi resolve(ClassLoader cl) {
 			try {
+				Class<?> subscribeEvent = Class.forName("net.neoforged.bus.api.SubscribeEvent", false, cl);
+				Class<?> iEventBus = Class.forName("net.neoforged.bus.api.IEventBus", false, cl);
+				Class<?> eventPriority = Class.forName("net.neoforged.bus.api.EventPriority", false, cl);
 				return new NeoBusApi(
 						Class.forName("net.neoforged.neoforge.common.NeoForge", false, cl)
 								.getField("EVENT_BUS").get(null),
-						Class.forName("net.neoforged.bus.api.SubscribeEvent", false, cl),
+						subscribeEvent,
 						Class.forName("net.neoforged.bus.api.Event", false, cl),
 						Class.forName(ForeignType.MOD_BUS_EVENT.binary(Ecosystem.NEOFORGE), false, cl),
-						Class.forName("net.neoforged.bus.api.IEventBus", false, cl).getMethod("register", Object.class));
+						iEventBus.getMethod("register", Object.class),
+						iEventBus.getMethod("addListener", eventPriority, boolean.class, Class.class, Consumer.class),
+						subscribeEvent.getMethod("priority"),
+						subscribeEvent.getMethod("receiveCanceled"));
 			} catch (ClassNotFoundException absent) {
 				Caught.expected(absent);
 				ForbricLog.debug("[Forbric/EBS] NeoForge bus API absent");
@@ -341,7 +359,7 @@ public final class KernelEventSubscribers {
 					continue;
 				}
 				try {
-					wired += wireNeoSubscriber(cl, sub.className(), modBus, container, workers, api);
+					wired += wireNeoSubscriber(cl, sub.className(), modBus, container, workers, api, false);
 				} catch (Throwable t) {
 					Caught.warn(t, "[Forbric/EBS] could not wire NeoForge-internal %s; its listeners will not run",
 							sub.className());
@@ -372,13 +390,13 @@ public final class KernelEventSubscribers {
 	 * @return how many listener methods were wired
 	 */
 	private static int wireNeoSubscriber(ClassLoader cl, String className, Object modBus, Object container,
-			java.util.concurrent.Executor workers, NeoBusApi api) throws Exception {
+			java.util.concurrent.Executor workers, NeoBusApi api, boolean nonPlatformLanguage) throws Exception {
 		int[] wired = {0};
 		try {
 			NeoParallelDispatch.runOne(workers, className, className, name -> {
 				if (container != null) KernelModLoader.setNeoActiveContainer(cl, container);
 				try {
-					wired[0] = wireNeoSubscriberHere(cl, name, modBus, api);
+					wired[0] = wireNeoSubscriberHere(cl, name, modBus, api, nonPlatformLanguage);
 				} finally {
 					if (container != null) KernelModLoader.setNeoActiveContainer(cl, null);
 				}
@@ -391,24 +409,62 @@ public final class KernelEventSubscribers {
 		return wired[0];
 	}
 
-	private static int wireNeoSubscriberHere(ClassLoader cl, String className, Object modBus, NeoBusApi api)
-			throws Exception {
+	@SuppressWarnings("unchecked")
+	private static int wireNeoSubscriberHere(ClassLoader cl, String className, Object modBus, NeoBusApi api,
+			boolean nonPlatformLanguage) throws Exception {
 		Class<?> owner = Class.forName(className, true, cl);
+		Class<? extends Annotation> subscribeAnn = (Class<? extends Annotation>) api.subscribeEvent();
 		int wired = 0;
-		for (java.lang.reflect.Method m : owner.getDeclaredMethods()) {
-			@SuppressWarnings("unchecked")
-			boolean subscribed = m.isAnnotationPresent(
-					(Class<? extends java.lang.annotation.Annotation>) api.subscribeEvent());
-			if (!subscribed || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+		Set<String> registeredKeys = new HashSet<>();
+		for (Method m : owner.getDeclaredMethods()) {
+			if (!m.isAnnotationPresent(subscribeAnn) || !Modifier.isStatic(m.getModifiers())) continue;
 			if (m.getParameterCount() != 1) continue;
 			Class<?> event = m.getParameterTypes()[0];
 			if (!api.eventType().isAssignableFrom(event)) continue;
 
 			Object bus = api.modBusEventType().isAssignableFrom(event) ? modBus : api.gameBus();
 			if (bus == null) continue; // no mod bus — a mod-bus listener cannot be placed anywhere honest
+			if (!registeredKeys.add(m.getName() + Type.getMethodDescriptor(m))) continue;
 			m.setAccessible(true); // NeoForge's own handlers, and some mods', are private static
 			api.register().invoke(bus, m);
 			wired++;
+		}
+		// Non-platform language loaders (such as Kotlin object subscribers under klf/kotlinforforge) register
+		// instance @SubscribeEvent methods against the singleton INSTANCE field, routing per event type and
+		// deduplicating by name + descriptor so @JvmStatic methods are not wired twice.
+		if (nonPlatformLanguage) {
+			Object singleton = KernelModLoader.languageProvidedInstance(owner);
+			if (singleton != null) {
+				for (Method m : owner.getDeclaredMethods()) {
+					if (Modifier.isStatic(m.getModifiers())) continue;
+					Annotation ann = m.getAnnotation(subscribeAnn);
+					if (ann == null || m.getParameterCount() != 1) continue;
+					Class<?> event = m.getParameterTypes()[0];
+					if (!api.eventType().isAssignableFrom(event)) continue;
+
+					Object bus = api.modBusEventType().isAssignableFrom(event) ? modBus : api.gameBus();
+					if (bus == null) continue;
+					if (!registeredKeys.add(m.getName() + Type.getMethodDescriptor(m))) continue;
+
+					Object priority = api.priority().invoke(ann);
+					boolean receiveCanceled = (Boolean) api.receiveCanceled().invoke(ann);
+					m.setAccessible(true);
+					Consumer<Object> listener = ev -> {
+						try {
+							m.invoke(singleton, ev);
+						} catch (InvocationTargetException thrown) {
+							Throwable cause = thrown.getCause() != null ? thrown.getCause() : thrown;
+							if (cause instanceof RuntimeException re) throw re;
+							if (cause instanceof Error err) throw err;
+							throw new RuntimeException(cause);
+						} catch (IllegalAccessException inaccessible) {
+							throw new RuntimeException(inaccessible);
+						}
+					};
+					api.addListener().invoke(bus, priority, receiveCanceled, event, listener);
+					wired++;
+				}
+			}
 		}
 		return wired;
 	}

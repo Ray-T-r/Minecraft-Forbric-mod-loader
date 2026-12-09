@@ -82,6 +82,7 @@ public final class ForbricClassLoader extends URLClassLoader {
 
 	private volatile BiFunction<String, byte[], byte[]> transformer = (n, b) -> b;
 	private volatile BiFunction<String, byte[], byte[]> mixinTransformer = (n, b) -> b;
+	private volatile BiFunction<String, byte[], byte[]> postMixinTransformer;
 	private final java.util.concurrent.atomic.AtomicLong bytecodeConfiguration = new java.util.concurrent.atomic.AtomicLong();
 	private record ClassEpoch(long version,Thread registration){}
 	private final ConcurrentHashMap<String,java.util.concurrent.atomic.AtomicReference<ClassEpoch>> bytecodeEpochs=new ConcurrentHashMap<>();
@@ -414,6 +415,14 @@ public final class ForbricClassLoader extends URLClassLoader {
 	}
 
 	/**
+	 * Installs an optional post-Mixin transformer (for guest NeoForge {@code ClassProcessor}s with
+	 * {@code OrderingHint.LATE} or {@code runsAfter(MIXIN)}). Runs strictly after Mixin weaving.
+	 */
+	public void setPostMixinTransformer(BiFunction<String, byte[], byte[]> postMixinTransformer) {
+		this.postMixinTransformer = postMixinTransformer;
+	}
+
+	/**
 	 * The bytes Mixin's bytecode provider must see for {@code name}: read from the owned jars and put through the
 	 * pre-mixin chain, but NOT woven. Falls back to the parent's resources for library classes Mixin inspects
 	 * (superclasses, interfaces), which are never transformed. {@code null} if the class has no bytes anywhere.
@@ -701,6 +710,11 @@ public final class ForbricClassLoader extends URLClassLoader {
 		if (!weave.classes.isEmpty()) reportDeferrals(weave);
 		if (woven != null) bytes = woven;
 		if (bytes == null) return null;
+		BiFunction<String, byte[], byte[]> postMixin = this.postMixinTransformer;
+		if (postMixin != null) {
+			byte[] afterMixin = postMixin.apply(name, bytes);
+			if (afterMixin != null) bytes = afterMixin;
+		}
 		// Defined from inside another class's weave -- where Mixin builds and consults every config plugin, and where
 		// it refuses to weave anything else. Verifying this class must not define classes Mixin cannot weave yet.
 		if (!open.isEmpty()) bytes = deferLinkTimeTypes(bytes, open.peekLast(), name);

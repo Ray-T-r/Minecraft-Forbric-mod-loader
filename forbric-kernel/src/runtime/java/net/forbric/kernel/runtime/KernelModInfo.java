@@ -28,13 +28,17 @@ import org.apache.maven.artifact.versioning.DefaultArtifactVersion;
 
 import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
+import net.forbric.kernel.boot.ModLanguageServices;
 import net.forbric.kernel.metadata.forge.FmlConfigElements;
 import net.forbric.kernel.metadata.forge.FmlDeclaredValues;
+import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.loading.moddiscovery.ModFileInfo;
 import net.neoforged.fml.loading.moddiscovery.ModInfo;
 import net.neoforged.neoforgespi.language.IConfigurable;
+import net.neoforged.neoforgespi.language.IModFileInfo;
 import net.neoforged.neoforgespi.language.IModInfo;
 import net.neoforged.neoforgespi.language.IModLanguageLoader;
+import net.neoforged.neoforgespi.language.ModFileScanData;
 import net.neoforged.neoforgespi.locating.ForgeFeature;
 
 /**
@@ -89,6 +93,7 @@ public final class KernelModInfo extends ModInfo {
 	private Optional<URL> modURL;
 	private List<KernelModVersion> dependencies;
 	private List<ForgeFeature.Bound> features;
+	private IModLanguageLoader loaderView;
 
 	/** Never run: every instance is allocated without a constructor ({@link #build}), as {@code PassiveSeeder}'s are. */
 	private KernelModInfo() {
@@ -146,7 +151,50 @@ public final class KernelModInfo extends ModInfo {
 		self.owningFile = KernelModFileInfo.forMod(modId, jar, slot, answers ? new KernelConfigurable(modId, file) : null,
 				neoForge);
 		self.owningFile.publish(slot, self);
+		self.loaderView = buildLoaderView(self.owningFile);
 		return self;
+	}
+
+	private static IModLanguageLoader buildLoaderView(KernelModFileInfo fileInfo) {
+		List<IModFileInfo.LanguageSpec> specs = fileInfo.requiredLanguageLoaders();
+		if (specs.isEmpty()) return null;
+		String declaredName = specs.getFirst().languageName();
+		ModLanguageServices.Provider discovered = ModLanguageServices.provider(declaredName);
+		String name = discovered != null ? discovered.name() : declaredName;
+		String version = discovered != null ? discovered.version() : "1";
+		return new KernelLanguageLoaderView(name, version);
+	}
+
+	/** Thin {@link IModLanguageLoader} view reporting the mod's declared/discovered language provider metadata. */
+	private static final class KernelLanguageLoaderView implements IModLanguageLoader {
+		private final String name;
+		private final String version;
+
+		KernelLanguageLoaderView(String name, String version) {
+			this.name = name;
+			this.version = version;
+		}
+
+		@Override
+		public String name() {
+			return name;
+		}
+
+		@Override
+		public String version() {
+			return version;
+		}
+
+		@Override
+		public ModContainer loadMod(IModInfo info, ModFileScanData modFileScanResults, ModuleLayer layer) {
+			throw new UnsupportedOperationException("Forbric constructs NeoForge mods directly without invoking "
+					+ "IModLanguageLoader.loadMod for language '" + name + "'");
+		}
+
+		@Override
+		public String toString() {
+			return "KernelLanguageLoaderView[" + name + "@" + version + "]";
+		}
 	}
 
 	private static List<KernelModVersion> dependenciesOf(KernelModInfo owner, Map<String, Object> file) {
@@ -283,14 +331,13 @@ public final class KernelModInfo extends ModInfo {
 	}
 
 	/**
-	 * Null, as before — the one method the proxy never named, so it came back through the default and nothing
-	 * recorded that it had. A kernel mod has no FML language loader: the kernel constructs {@code @Mod} classes
-	 * itself rather than asking javafmlmod to. ({@code ModInfo}'s own answer is
-	 * {@code getOwningFile().getFile().getLoaders().getFirst()}, which on a file with no loader throws.)
+	 * A thin {@link IModLanguageLoader} view reporting the mod's declared language loader name and discovered version
+	 * (when the owning file declares a {@code modLoader}), or {@code null} when none is declared. Its {@code loadMod}
+	 * throws {@link UnsupportedOperationException} because Forbric constructs mods directly.
 	 */
 	@Override
 	public IModLanguageLoader getLoader() {
-		return null;
+		return loaderView;
 	}
 
 	@Override

@@ -264,7 +264,15 @@ final class ReachableCandidateSelector {
 					// An early-service wrapper is the file of the mod it carries: it loads when that mod does, and when
 					// another build of the mod wins, its classes and services stay out with it, as a losing jar's do.
 					List<Integer> carried = new ArrayList<>(List.of(-variable(node.path())));
-					for (Path child : wrapped) carried.add(variable(child));
+					for (Path child : wrapped) {
+						carried.add(variable(child));
+						// If the carried mod was also added as a root by the wrapper's own early locator, the general
+						// !node.root() reachability clause below is skipped; bind it back to its wrapper so the
+						// wrapper's classes and services stay on the classpath whenever its carried mod loads.
+						if (graph.nodes().get(child).root()) {
+							clause(solver, -variable(child), variable(node.path()));
+						}
+					}
 					clause(solver, carried);
 				}
 			}
