@@ -1,0 +1,1 @@
+{"required": true, "package": "io.wren.flare.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["BeaconMixin"], "injectors": {"defaultRequire": 1}}

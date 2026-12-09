@@ -367,6 +367,151 @@ class MixinOverloadPinTest {
 		assertEquals(List.of(CLICK + VANILLA_CLICK), selectorsOf(mixin));
 	}
 
+	@Test
+	void aFabricNonInjectBareNameLosingItsAnchorOnCarrierFirstOverloadPinsToVanilla() {
+		String owner = "net/minecraft/fixture/FluidLike";
+		String carrierDesc = "(Ljava/lang/Object;Ljava/lang/String;I)Z";
+		String vanillaDesc = "(Ljava/lang/String;)Z";
+		ClassNode merged = new ClassNode();
+		merged.name = owner;
+		MethodNode carrier = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC, "canConvert", carrierDesc, null, null);
+		carrier.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0));
+		carrier.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.IRETURN));
+		MethodNode vanillaBody = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC, "canConvert", vanillaDesc, null, null);
+		vanillaBody.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC, owner, "checkRule", "()Z", false));
+		vanillaBody.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.IRETURN));
+		merged.methods = new ArrayList<>(List.of(carrier, vanillaBody));
+
+		ClassNode vanillaRef = new ClassNode();
+		vanillaRef.name = owner;
+		vanillaRef.methods = new ArrayList<>(List.of(new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC, "canConvert", vanillaDesc, null, null)));
+
+		ClassNode mixin = new ClassNode();
+		mixin.name = "com/example/fabric/FluidLikeMixin";
+		AnnotationNode mAnn = new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		mAnn.values = new ArrayList<>(List.of("value", new ArrayList<>(List.of(Type.getObjectType(owner)))));
+		mixin.visibleAnnotations = new ArrayList<>(List.of(mAnn));
+		MethodNode handler = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PRIVATE, "wrapRule",
+				"(Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)Z", null, null);
+		AnnotationNode at = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+		at.values = new ArrayList<>(List.of("value", "INVOKE", "target", "L" + owner + ";checkRule()Z"));
+		AnnotationNode wrap = new AnnotationNode("Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;");
+		wrap.values = new ArrayList<>(List.of("method", new ArrayList<>(List.of("canConvert")), "at", at));
+		handler.visibleAnnotations = new ArrayList<>(List.of(wrap));
+		mixin.methods = new ArrayList<>(List.of(handler));
+
+		MixinStubRebind.noteEcosystem(mixin.name, net.forbric.api.Ecosystem.FABRIC);
+		try {
+			// Destination agrees with pin before pin runs.
+			assertSame(vanillaBody, MixinOverloadPin.destination(mixin, handler, "canConvert", merged,
+					(eco, name) -> eco == net.forbric.api.Ecosystem.FABRIC && owner.equals(name) ? vanillaRef : null));
+			assertEquals(1, MixinOverloadPin.pin(mixin, targets(merged),
+					(eco, name) -> eco == net.forbric.api.Ecosystem.FABRIC && owner.equals(name) ? vanillaRef : null));
+			assertEquals(List.of("canConvert" + vanillaDesc), selectorsOf(mixin));
+
+			// When the first overload ALSO contains the anchor, a working bare selector is NOT moved.
+			carrier.instructions.insert(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC, owner, "checkRule", "()Z", false));
+			wrap.values.set(1, new ArrayList<>(List.of("canConvert")));
+			assertEquals(0, MixinOverloadPin.pin(mixin, targets(merged),
+					(eco, name) -> eco == net.forbric.api.Ecosystem.FABRIC && owner.equals(name) ? vanillaRef : null));
+			assertEquals(List.of("canConvert"), selectorsOf(mixin));
+		} finally {
+			MixinStubRebind.forget();
+		}
+	}
+
+	@Test
+	void aRedirectCapturingVanillaParametersPinsEvenWhenAtIsInBothOverloads() {
+		String owner = "net/minecraft/fixture/FluidLike2";
+		String carrierDesc = "(Ljava/lang/Object;Ljava/lang/String;I)Z";
+		String vanillaDesc = "(Ljava/lang/String;)Z";
+		ClassNode merged = new ClassNode();
+		merged.name = owner;
+		MethodNode carrier = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC, "canConvert", carrierDesc, null, null);
+		carrier.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC, owner, "checkRule", "()Z", false));
+		carrier.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.IRETURN));
+		MethodNode vanillaBody = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC, "canConvert", vanillaDesc, null, null);
+		vanillaBody.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC, owner, "checkRule", "()Z", false));
+		vanillaBody.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.IRETURN));
+		merged.methods = new ArrayList<>(List.of(carrier, vanillaBody));
+
+		ClassNode vanillaRef = new ClassNode();
+		vanillaRef.name = owner;
+		vanillaRef.methods = new ArrayList<>(List.of(new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC, "canConvert", vanillaDesc, null, null)));
+
+		ClassNode mixin = new ClassNode();
+		mixin.name = "com/example/fabric/FluidRedirectMixin";
+		AnnotationNode mAnn = new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		mAnn.values = new ArrayList<>(List.of("value", new ArrayList<>(List.of(Type.getObjectType(owner)))));
+		mixin.visibleAnnotations = new ArrayList<>(List.of(mAnn));
+		// Captures target's (String) parameter after the 0-arg checkRule() call: fits vanilla (String)Z, NOT carrier (Object,String,int)Z.
+		MethodNode handler = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PRIVATE, "redirRule", "(Ljava/lang/String;)Z", null, null);
+		AnnotationNode at = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+		at.values = new ArrayList<>(List.of("value", "INVOKE", "target", "L" + owner + ";checkRule()Z"));
+		AnnotationNode redirect = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/Redirect;");
+		redirect.values = new ArrayList<>(List.of("method", new ArrayList<>(List.of("canConvert")), "at", at));
+		handler.visibleAnnotations = new ArrayList<>(List.of(redirect));
+		mixin.methods = new ArrayList<>(List.of(handler));
+
+		MixinStubRebind.noteEcosystem(mixin.name, net.forbric.api.Ecosystem.FABRIC);
+		try {
+			assertEquals(1, MixinOverloadPin.pin(mixin, targets(merged),
+					(eco, name) -> eco == net.forbric.api.Ecosystem.FABRIC && owner.equals(name) ? vanillaRef : null));
+			assertEquals(List.of("canConvert" + vanillaDesc), selectorsOf(mixin));
+		} finally {
+			MixinStubRebind.forget();
+		}
+	}
+
+	@Test
+	void aBareNameIsNotPinnedOntoAnUncalledVanillaOverload() {
+		MergedBaseUncalledMethods.Row row = MergedBaseUncalledMethods.rows().stream()
+				.filter(r -> r.ecosystems().contains(net.forbric.api.Ecosystem.FABRIC))
+				.findFirst().orElseThrow();
+		String owner = row.owner();
+		int paren = row.method().indexOf('(');
+		String methodName = row.method().substring(0, paren);
+		String vanillaDesc = row.method().substring(paren);
+		String carrierDesc = "(Ljava/lang/Object;" + vanillaDesc.substring(1);
+
+		ClassNode merged = new ClassNode();
+		merged.name = owner;
+		MethodNode carrier = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC, methodName, carrierDesc, null, null);
+		carrier.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		MethodNode vanillaBody = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC, methodName, vanillaDesc, null, null);
+		vanillaBody.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC, owner, "probeFace", "()Z", false));
+		vanillaBody.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+		merged.methods = new ArrayList<>(List.of(carrier, vanillaBody));
+
+		ClassNode vanillaRef = new ClassNode();
+		vanillaRef.name = owner;
+		vanillaRef.methods = new ArrayList<>(List.of(new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC, methodName, vanillaDesc, null, null)));
+
+		ClassNode mixin = new ClassNode();
+		mixin.name = "com/example/fabric/DeadTwinMixin";
+		AnnotationNode mAnn = new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		mAnn.values = new ArrayList<>(List.of("value", new ArrayList<>(List.of(Type.getObjectType(owner)))));
+		mixin.visibleAnnotations = new ArrayList<>(List.of(mAnn));
+		MethodNode handler = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PRIVATE, "wrapProbe",
+				"(Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)Z", null, null);
+		AnnotationNode at = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+		at.values = new ArrayList<>(List.of("value", "INVOKE", "target", "L" + owner + ";probeFace()Z"));
+		AnnotationNode wrap = new AnnotationNode("Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;");
+		wrap.values = new ArrayList<>(List.of("method", new ArrayList<>(List.of(methodName)), "at", at));
+		handler.visibleAnnotations = new ArrayList<>(List.of(wrap));
+		mixin.methods = new ArrayList<>(List.of(handler));
+
+		MixinStubRebind.noteEcosystem(mixin.name, net.forbric.api.Ecosystem.FABRIC);
+		try {
+			assertEquals(0, MixinOverloadPin.pin(mixin, targets(merged),
+					(eco, name) -> eco == net.forbric.api.Ecosystem.FABRIC && owner.equals(name) ? vanillaRef : null),
+					"must never pin onto an uncalled vanilla twin");
+			assertEquals(List.of(methodName), selectorsOf(mixin));
+		} finally {
+			MixinStubRebind.forget();
+		}
+	}
+
 	/** The merged {@code MinecraftServer}'s two overloads, in the order the merge left them. */
 	private static ClassNode mergedServer() {
 		ClassNode target = new ClassNode();

@@ -38,12 +38,12 @@ inputs=json.loads((kernel/'run/canary/m37-build-inputs.json').read_text());port=
 # guard-off: CarrierGuardedPoints alone switched off. Fabric's elytra check then stays behind NeoForge's gliding guard (the
 # carrier-stub rebind still moves it into canGlide(Z)Z, so its boolean case holds), where a Fabric veto or custom flight no
 # longer decides, and the flight tick stays behind the empty-glider guard: exactly those three fail.
-EXPECT_FAIL={'positive':set(),'guard-off':{'glide-deny','glide-custom','glide-tick'}}
-ALL={'effect-add','effect-remove','effect-clear-veto','glide-deny','glide-custom','glide-boolean','glide-tick','glide-tick-native','bed-native','bed-handled','bed-nonbed','bed-custom-native','bed-custom-handled','bed-inherit-native','bed-inherit-handled','direction-bed','direction-nonbed','nearby-monsters','direction-veto'}
+EXPECT_FAIL={'positive':set(),'guard-off':{'glide-deny','glide-custom','glide-tick'},'wraps-off':{'direction-veto-nonbed','direction-nonbed-given'}}
+ALL={'effect-add','effect-remove','effect-clear-veto','glide-deny','glide-custom','glide-boolean','glide-tick','glide-tick-native','bed-native','bed-handled','bed-nonbed','bed-custom-native','bed-custom-handled','bed-inherit-native','bed-inherit-handled','direction-bed','direction-nonbed','nearby-monsters','direction-veto','direction-veto-nonbed','direction-nonbed-given','bed-facingless-neoforge'}
 # Fabric's flight tick anchors natively on the glider-slot choice, which a real elytra reaches: that control holds off. The
-# NeoForge-only bed's two cases assert that Fabric is not asked and its own setter runs, which holds off too.
-EXPECT_FAIL['off']=ALL-{'glide-tick-native','bed-custom-native','bed-custom-handled'}
-for phase in ('positive','off','guard-off'):
+# NeoForge-only bed's cases assert that Fabric is not asked and NeoForge's native behavior stands, which holds off too.
+EXPECT_FAIL['off']=ALL-{'glide-tick-native','bed-custom-native','bed-custom-handled','bed-facingless-neoforge'}
+for phase in ('positive','off','guard-off','wraps-off'):
  nonce=str(uuid.uuid4());run=kernel/'build/entity-callback-runs'/nonce;(run/'mods').mkdir(parents=True)
  (run/'.m37-owned').write_text(nonce);(run/'eula.txt').write_text('eula=true\n')
  (run/'server.properties').write_text(f'server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nlevel-name=world\nlevel-type=minecraft:flat\nlevel-seed=8035262\nmax-tick-time=-1\npause-when-empty-seconds=0\nview-distance=2\nsimulation-distance=2\n')
@@ -58,8 +58,9 @@ for phase in ('positive','off','guard-off'):
    # there; CarrierDecisions moves the effect injectors onto the carrier's applicability question and its copy; and
    # CarrierGuardedPoints moves the elytra check and flight tick ahead of NeoForge's gliding guards; CarrierReturnedCalls moves
    # the sleeping direction wrap to NeoForge's answer.
-   +(' -Dforbric.carrierDefaultChains=off -Dforbric.mixinRetarget=off -Dforbric.mixinStubRebind=off -Dforbric.scopedClearRelay=off -Dforbric.carrierDecisions=off -Dforbric.carrierGuardedPoints=off -Dforbric.carrierReturnedCalls=off' if phase=='off' else '')
-   +(' -Dforbric.carrierGuardedPoints=off' if phase=='guard-off' else ''))
+   +(' -Dforbric.carrierDefaultChains=off -Dforbric.mixinRetarget=off -Dforbric.mixinStubRebind=off -Dforbric.scopedClearRelay=off -Dforbric.carrierDecisions=off -Dforbric.carrierGuardedPoints=off -Dforbric.carrierGuardedWraps=off -Dforbric.carrierReturnedCalls=off' if phase=='off' else '')
+   +(' -Dforbric.carrierGuardedPoints=off' if phase=='guard-off' else '')
+   +(' -Dforbric.carrierGuardedWraps=off' if phase=='wraps-off' else ''))
  # The game base (NeoForge's patched game) and its one carrier the canary was built and recorded against, handed to the
  # launcher as BASE and NEO_RT and attested under the neo-patched / neo-runtime roles. (Stage 4: no merged base, no
  # MinecraftForge carrier.)
@@ -81,7 +82,7 @@ for phase in ('positive','off','guard-off'):
  assert not (log.is_file() and 'FAILED TO BIND TO PORT' in log.read_text(errors='replace')),(phase,f'the server never got port {port}: another process holds it')
  assert code==(0 if phase=='positive' else 1),(phase,'unexpected command result',code)
  proof=json.loads((run/'probe.json').read_text());shutil.copy2(run/'probe.json',results/(phase+'-probe.json'))
- assert proof['nonce']==nonce and proof['phase']==phase and len(proof['cases'])==19,proof
+ assert proof['nonce']==nonce and proof['phase']==phase and len(proof['cases'])==22,proof
  failed={c['name'] for c in proof['cases'] if not c['pass']}
  assert failed==EXPECT_FAIL[phase],(phase,sorted(failed))
  outcome=json.loads((results/(phase+'.result.json')).read_text());assert outcome['inputsUnchanged'] is True,outcome
@@ -91,7 +92,9 @@ for phase in ('positive','off','guard-off'):
  text=(results/(phase+'.log')).read_text();assert 'Done (' in text and 'Preparing crash report' not in text and 'All dimensions are saved' in text
  elytra='[Forbric/Mixin] net.fabricmc.fabric.mixin.entity.event.elytra.LivingEntityMixin.'
  moved=[elytra+handler+': the carrier put' in text for handler in ('injectElytraCheck','injectElytraTick')]
- assert moved==[phase=='positive']*2,(phase,'the gliding decision and the flight tick are moved ahead of the guards in the positive phase only',moved)
+ assert moved==[phase in ('positive','wraps-off')]*2,(phase,'the gliding decision and the flight tick are moved ahead of the guards unless guard-off or off',moved)
+ sleep_guard='[Forbric/Mixin] net.fabricmc.fabric.mixin.entity.event.ServerPlayerMixin.redirectSleepDirection: the carrier guarded '
+ assert (sleep_guard in text)==(phase in ('positive','guard-off')),(phase,'the facingless sleep guard wrap runs unless wraps-off or off')
  effect='[Forbric/Mixin] net.fabricmc.fabric.mixin.entity.event.effect.LivingEntityMixin.'
  decided=[any(effect+handler+': ' in line and ' is no longer called in ' in line for line in text.splitlines()) for handler in ('beforeForceAddEffect','beforeRemoveAllEffects')]
  assert decided==[phase!='off']*2,(phase,'the effect injectors are moved onto the carrier\'s decisions in every phase but the negative control',decided)
@@ -103,6 +106,6 @@ for phase in ('positive','off','guard-off'):
  assert (direction in text)==(phase!='off'),(phase,'the sleeping direction wrap moves to the answer in every phase but the negative control')
  relay='[Forbric/ScopedClear] net.minecraft.world.entity.LivingEntity: [removeAllEffects()Z(activeEffects)]'
  assert (relay in text)==(phase!='off'),(phase,'the scoped-clear relay runs in every phase but the negative control')
- print('[kernel] PASS M37',phase,'nineteen actual entity callback cases with expected verdicts',flush=True)
+ print('[kernel] PASS M37',phase,'twenty-two actual entity callback cases with expected verdicts',flush=True)
 print('[kernel] M37 GATE GREEN')
 PY

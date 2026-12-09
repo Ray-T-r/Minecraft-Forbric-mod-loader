@@ -36,6 +36,7 @@ public final class EntityCallbacks {
  private static final net.neoforged.neoforge.registries.DeferredRegister<Block> BLOCKS=net.neoforged.neoforge.registries.DeferredRegister.create(net.minecraft.core.registries.Registries.BLOCK,"forbricentitycallbacks");
  private static final java.util.function.Supplier<NativeBed> NATIVE_BED=BLOCKS.register("native_bed",()->new NativeBed(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK,net.minecraft.resources.Identifier.fromNamespaceAndPath("forbricentitycallbacks","native_bed")))));
  private static final java.util.function.Supplier<InheritingBed> INHERITING_BED=BLOCKS.register("inheriting_bed",()->new InheritingBed(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK,net.minecraft.resources.Identifier.fromNamespaceAndPath("forbricentitycallbacks","inheriting_bed")))));
+ private static final java.util.function.Supplier<FacinglessBed> FACINGLESS_BED=BLOCKS.register("facingless_bed",()->new FacinglessBed(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK,net.minecraft.resources.Identifier.fromNamespaceAndPath("forbricentitycallbacks","facingless_bed")))));
  private static FakePlayer player; private static Zombie monster;
  private static MinecraftServer server; private static ServerLevel level;
  private static final BlockPos BED=new BlockPos(8,80,8);
@@ -56,8 +57,8 @@ public final class EntityCallbacks {
   NeoForge.EVENT_BUS.addListener(VanillaGameEvent.class,e->{if(e.getCause()==player&&e.getVanillaEvent().is(GameEvent.ELYTRA_GLIDE.key()))glideEvents++;});
   EntitySleepEvents.SET_BED_OCCUPATION_STATE.register((entity,pos,state,occupied)->{if(entity!=player)return false;occupation++;if(mode.equals("bed-nonbed"))originalStone=state.is(Blocks.STONE);return mode.equals("bed-handled")||mode.equals("bed-custom-handled")||mode.equals("bed-inherit-handled");});
   EntitySleepEvents.ALLOW_BED.register((entity,pos,state,vanilla)->entity==player&&(mode.equals("bed-nonbed")||mode.equals("direction-nonbed"))?EventResult.ALLOW:EventResult.PASS);
-  EntitySleepEvents.MODIFY_SLEEPING_DIRECTION.register((entity,pos,direction)->{if(entity!=player||!mode.startsWith("direction-"))return direction;
-   directions++;nativeDirection=direction;if(mode.equals("direction-veto"))return null;return direction==null?Direction.EAST:direction.getOpposite();});
+  EntitySleepEvents.MODIFY_SLEEPING_DIRECTION.register((entity,pos,direction)->{if(entity!=player||(!mode.startsWith("direction-")&&!mode.equals("bed-facingless-neoforge")))return direction;
+   directions++;nativeDirection=direction;if(mode.equals("direction-veto")||mode.equals("direction-veto-nonbed")||mode.equals("bed-facingless-neoforge"))return null;if(mode.equals("direction-nonbed-given"))return Direction.NORTH;return direction==null?Direction.EAST:direction.getOpposite();});
   EntitySleepEvents.ALLOW_NEARBY_MONSTERS.register((p,pos,vanilla)->{if(p!=player||!mode.equals("nearby-monsters"))return EventResult.PASS;nearby++;vanillaNearby=vanilla;return EventResult.ALLOW;});
   NeoForge.EVENT_BUS.addListener(ServerStartedEvent.class,e->{try{
    root=Path.of(System.getProperty("forbric.entityRoot")).toAbsolutePath().normalize();nonce=System.getProperty("forbric.entityNonce");phase=System.getProperty("forbric.entityPhase");
@@ -123,6 +124,30 @@ public final class EntityCallbacks {
   test("direction-veto",()->{bed();player.snapTo(9,80,8);var result=player.startSleepInBed(BED);
    require(directions==1&&nativeDirection==Direction.NORTH&&result.left().orElse(null)==net.minecraft.world.entity.player.Player.BedSleepingProblem.OTHER_PROBLEM
     &&!player.isSleeping(),"Fabric's sleep-direction veto not consumed: "+result+" after "+directions+" call(s), native "+nativeDirection);});
+  // A non-bed spot without FACING: NeoForge's guard ahead of getValue(FACING) yields to Fabric's wrap, so the listener
+  // receives initial=null and its null veto rejects the sleep instead of letting the player sleep on stone.
+  test("direction-veto-nonbed",()->{clearBed();level.setBlock(BED,Blocks.STONE.defaultBlockState(),2);player.snapTo(9,80,8);nativeDirection=Direction.UP;
+   var result=player.startSleepInBed(BED);
+   require(directions==1&&nativeDirection==null&&result.left().orElse(null)==net.minecraft.world.entity.player.Player.BedSleepingProblem.OTHER_PROBLEM
+    &&!player.isSleeping(),"Fabric's facingless sleep-direction veto not consumed: "+result+" after "+directions+" call(s), native "+nativeDirection);});
+  // When the listener gives a direction for a facingless non-bed spot during daytime, vanilla's downstream BED_RULE check
+  // runs and returns the rule's problem instead of sleeping.
+  test("direction-nonbed-given",()->{clearBed();level.setBlock(BED,Blocks.STONE.defaultBlockState(),2);player.snapTo(9,80,8);nativeDirection=Direction.UP;
+   server.getCommands().performPrefixedCommand(server.createCommandSourceStack(),"time set day");
+   level.environmentAttributes().invalidateTickCache();level.updateSkyBrightness();
+   try{
+    var expected=level.environmentAttributes().getValue(net.minecraft.world.attribute.EnvironmentAttributes.BED_RULE,BED).asProblem();
+    var result=player.startSleepInBed(BED);
+    require(directions==1&&nativeDirection==null&&expected.equals(result.left().orElse(null))&&!player.isSleeping(),
+     "Fabric's facingless sleep direction did not reach BED_RULE check: "+result+" expected "+expected+" after "+directions+" call(s), native "+nativeDirection);
+   }finally{server.getCommands().performPrefixedCommand(server.createCommandSourceStack(),"time set night");level.environmentAttributes().invalidateTickCache();level.updateSkyBrightness();}});
+  // A NeoForge-registered bed with isBed==true and no FACING property keeps NeoForge's guard: Fabric's null veto does
+  // not break NeoForge custom beds.
+  test("bed-facingless-neoforge",()->{clearBed();level.setBlock(BED,FACINGLESS_BED.get().defaultBlockState(),2);player.snapTo(9,80,8);
+   var result=player.startSleepInBed(BED);
+   require(directions==0&&result.right().isPresent()&&player.isSleeping(),
+    "NeoForge facingless bed did not keep its native sleep path: "+result+" after "+directions+" call(s), sleeping="+player.isSleeping());
+   clearBed();player.stopSleepInBed(true,true);});
  }
  /** One flight tick on a damage tick: the FakePlayer does not tick itself, so its flight step is driven directly. */
  private static void glideTick()throws Exception{
@@ -154,7 +179,7 @@ public final class EntityCallbacks {
  private static void require(boolean condition,String detail){if(!condition)throw new IllegalStateException(detail);}
  private static void finish(){try{
   if(monster!=null)monster.discard();if(player!=null)level.removePlayerImmediately(player,Entity.RemovalReason.DISCARDED);if(level!=null)level.setChunkForced(0,0,false);
-  Map<String,Object> r=new LinkedHashMap<>();r.put("phase",phase);r.put("nonce",nonce);r.put("pass",cases.size()==19&&cases.stream().allMatch(c->Boolean.TRUE.equals(c.get("pass"))));r.put("cases",cases);r.put("ticks",ticks);
+  Map<String,Object> r=new LinkedHashMap<>();r.put("phase",phase);r.put("nonce",nonce);r.put("pass",cases.size()==22&&cases.stream().allMatch(c->Boolean.TRUE.equals(c.get("pass"))));r.put("cases",cases);r.put("ticks",ticks);
   Files.writeString(root.resolve("probe.json"),new GsonBuilder().setPrettyPrinting().create().toJson(r));
  }catch(Exception failure){failure.printStackTrace();}finally{MinecraftServer stop=server;server=null;if(stop!=null)stop.halt(false);}}
 }

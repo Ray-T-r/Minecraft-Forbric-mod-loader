@@ -1,6 +1,8 @@
 /* Copyright 2026 The Forbric Project. Licensed under the Apache License, Version 2.0. */
 package net.forbric.kernel.mixin;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -8,6 +10,7 @@ import java.util.BitSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -18,6 +21,9 @@ import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
@@ -30,11 +36,14 @@ import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.AnalyzerException;
+import org.objectweb.asm.tree.analysis.BasicVerifier;
 import org.objectweb.asm.tree.analysis.Frame;
 import org.objectweb.asm.tree.analysis.SourceInterpreter;
 import org.objectweb.asm.tree.analysis.SourceValue;
 
 import net.forbric.api.Ecosystem;
+import net.forbric.api.ModPresence;
+import net.forbric.kernel.classloading.ForbricClassLoader;
 import net.forbric.kernel.util.ForbricLog;
 import net.forbric.kernel.util.Caught;
 
@@ -72,8 +81,15 @@ import net.forbric.kernel.util.Caught;
  */
 public final class CarrierGuardedPoints {
 	public static final String PROPERTY = "forbric.carrierGuardedPoints";
+	public static final String WRAPS_PROPERTY = "forbric.carrierGuardedWraps";
 	private static final String INJECT = "Lorg/spongepowered/asm/mixin/injection/Inject;";
+	private static final String WRAP_OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;";
+	private static final String REDIRECT = "Lorg/spongepowered/asm/mixin/injection/Redirect;";
+	private static final String AT = "Lorg/spongepowered/asm/mixin/injection/At;";
+	private static final String OPERATION = "com/llamalad7/mixinextras/injector/wrapoperation/Operation";
 	private static final String GROUP = "Lorg/spongepowered/asm/mixin/injection/Group;";
+	private static final String GUARD_SUFFIX = "$forbricguard";
+	private static final String SELF_OWNER = "net/forbric/kernel/mixin/CarrierGuardedPoints";
 
 	private static final boolean DEBUG = Boolean.getBoolean("forbric.carrierGuardedPoints.debug");
 
@@ -88,58 +104,473 @@ public final class CarrierGuardedPoints {
 		return !"off".equalsIgnoreCase(System.getProperty(PROPERTY, "on"));
 	}
 
+	static boolean wrapsEnabled() {
+		return !"off".equalsIgnoreCase(System.getProperty(WRAPS_PROPERTY, "on"));
+	}
+
 	/** Where an injector goes: the method, the instruction its point selects there, and that instruction's occurrence. */
 	record Move(MethodNode host, AbstractInsnNode point, int occurrence) {
 	}
 
+	/** A carrier-added boolean guard ahead of a wrapped native call, to wrap so non-carrier receivers still reach the wrap. */
+	record GuardWrap(MethodNode host, MethodInsnNode guardCall, int occurrence, boolean continueValue) {
+	}
+
 	/** Moves every eligible injector of {@code mixin}; returns how many. {@code code} must return nodes WITH code. */
 	public static int adapt(ClassNode mixin, Function<String, ClassNode> code, BiFunction<Ecosystem, String, ClassNode> natives) {
-		if (!enabled() || mixin == null || mixin.methods == null) return 0;
+		boolean injectOn = enabled(), wrapsOn = wrapsEnabled();
+		if ((!injectOn && !wrapsOn) || mixin == null || mixin.methods == null) return 0;
 		Ecosystem ecosystem = MixinStubRebind.ecosystemOf(mixin.name);
 		if (ecosystem == null) return 0;
 		int moved = 0;
 		for (String target : MixinFit.mixinTargets(mixin)) {
 			ClassNode original = natives.apply(ecosystem, target), merged = null;
 			if (original == null) continue;
-			for (MethodNode handler : mixin.methods) {
+			for (MethodNode handler : List.copyOf(mixin.methods)) {
 				AnnotationNode injector = MixinFit.injectorOf(handler);
-				if (injector == null || !INJECT.equals(injector.desc) || annotated(handler, GROUP)) continue;
-				// Only an injector that decides whether the method goes on: one that only observes the point must not run where
-				// the carrier goes around it (an effect a carrier's event kept is not "about to be removed").
-				if (!Boolean.TRUE.equals(MixinFit.value(injector, "cancellable"))) continue;
-				if (MixinFit.value(injector, "slice") != null || MixinFit.value(injector, "locals") != null) continue;
-				List<AnnotationNode> points = MixinFit.atNodes(injector);
-				if (points.size() != 1) continue;
-				AnnotationNode at = points.getFirst();
-				Object shift = MixinFit.value(at, "shift");
-				if (MixinFit.value(at, "by") != null || shift != null && !"BEFORE".equals(MixinFit.asString(shift))) continue;
-				String kind = MixinFit.asString(MixinFit.value(at, "value"));
-				if (!"INVOKE".equals(kind) && !"FIELD".equals(kind) && !"NEW".equals(kind)) continue;
-				if (merged == null) merged = code.apply(target);
-				if (merged == null) break;
-				MethodNode was = MixinTargetSelectors.one(handler, original), selected = MixinTargetSelectors.one(handler, merged);
-				debug("%s: native %s, current %s", handler.name, was == null ? null : was.name + was.desc, selected == null ? null : selected.name + selected.desc);
-				if (was == null || selected == null || !was.name.equals(selected.name) || !was.desc.equals(selected.desc)) continue;
-				MethodNode host = selected, body = overloadBody(merged, selected);
-				debug("%s: forwards to %s", handler.name, body == null ? null : body.name + body.desc);
-				if (body != null) {
-					if (Type.getArgumentTypes(handler.desc).length != 1) continue;
-					host = body;
+				if (injector == null || annotated(handler, GROUP)) continue;
+				if (INJECT.equals(injector.desc)) {
+					if (!injectOn) continue;
+					// Only an injector that decides whether the method goes on: one that only observes the point must not run where
+					// the carrier goes around it (an effect a carrier's event kept is not "about to be removed").
+					if (!Boolean.TRUE.equals(MixinFit.value(injector, "cancellable"))) continue;
+					if (MixinFit.value(injector, "slice") != null || MixinFit.value(injector, "locals") != null) continue;
+					List<AnnotationNode> points = MixinFit.atNodes(injector);
+					if (points.size() != 1) continue;
+					AnnotationNode at = points.getFirst();
+					Object shift = MixinFit.value(at, "shift");
+					if (MixinFit.value(at, "by") != null || shift != null && !"BEFORE".equals(MixinFit.asString(shift))) continue;
+					String kind = MixinFit.asString(MixinFit.value(at, "value"));
+					if (!"INVOKE".equals(kind) && !"FIELD".equals(kind) && !"NEW".equals(kind)) continue;
+					if (merged == null) merged = code.apply(target);
+					if (merged == null) break;
+					MethodNode was = MixinTargetSelectors.one(handler, original), selected = MixinTargetSelectors.one(handler, merged);
+					debug("%s: native %s, current %s", handler.name, was == null ? null : was.name + was.desc, selected == null ? null : selected.name + selected.desc);
+					if (was == null || selected == null || !was.name.equals(selected.name) || !was.desc.equals(selected.desc)) continue;
+					MethodNode host = selected, body = overloadBody(merged, selected);
+					debug("%s: forwards to %s", handler.name, body == null ? null : body.name + body.desc);
+					if (body != null) {
+						if (Type.getArgumentTypes(handler.desc).length != 1) continue;
+						host = body;
+					}
+					// A handler handed nothing but its callback cannot see a value the carrier's guard keeps from the native call.
+					Move move = derive(original, was, merged, host, at, host != selected ? selected : null, Type.getArgumentTypes(handler.desc).length == 1);
+					if (move == null) continue;
+					String before = String.valueOf(MixinFit.value(at, "target"));
+					retarget(at, move);
+					if (host != selected) set(injector, "method", new ArrayList<>(List.of(host.name + host.desc)));
+					CurrentBodyOrdinals.mark(handler);
+					moved++;
+					ForbricLog.info("[Forbric/Mixin] %s.%s: the carrier put %s in %s.%s behind a branch of its own; the injector moves ahead of it, "
+							+ "to %s, so it runs on every way it runs natively", mixin.name.replace('/', '.'), handler.name, before, target.replace('/', '.'),
+							host.name + (host != selected ? " (" + selected.name + selected.desc + " forwards there)" : ""), describe(move.point()));
+				} else if (wrapsOn && (WRAP_OPERATION.equals(injector.desc) || REDIRECT.equals(injector.desc))) {
+					if (merged == null) merged = code.apply(target);
+					if (merged == null) break;
+					moved += adaptGuardedWrap(mixin, handler, injector, target, original, merged, ecosystem, code);
 				}
-				// A handler handed nothing but its callback cannot see a value the carrier's guard keeps from the native call.
-				Move move = derive(original, was, merged, host, at, host != selected ? selected : null, Type.getArgumentTypes(handler.desc).length == 1);
-				if (move == null) continue;
-				String before = String.valueOf(MixinFit.value(at, "target"));
-				retarget(at, move);
-				if (host != selected) set(injector, "method", new ArrayList<>(List.of(host.name + host.desc)));
-				CurrentBodyOrdinals.mark(handler);
-				moved++;
-				ForbricLog.info("[Forbric/Mixin] %s.%s: the carrier put %s in %s.%s behind a branch of its own; the injector moves ahead of it, "
-						+ "to %s, so it runs on every way it runs natively", mixin.name.replace('/', '.'), handler.name, before, target.replace('/', '.'),
-						host.name + (host != selected ? " (" + selected.name + selected.desc + " forwards there)" : ""), describe(move.point()));
 			}
 		}
 		return moved;
+	}
+
+	/**
+	 * When a carrier put an early-return boolean guard {@code receiver.m(args...)} ahead of a native call wrapped by a
+	 * guest's {@code @WrapOperation} or {@code @Redirect}, and the guest's handler itself guards its call to
+	 * {@code Operation.call} (or the native call) with the same {@code m(args...)}, emits a companion
+	 * {@code @WrapOperation} on the guard call so non-carrier-owned receivers still reach the wrapped native point while
+	 * carrier-owned receivers keep the carrier's early exit.
+	 */
+	private static int adaptGuardedWrap(ClassNode mixin, MethodNode handler, AnnotationNode injector, String target,
+			ClassNode original, ClassNode merged, Ecosystem ecosystem, Function<String, ClassNode> code) {
+		if (MixinFit.value(injector, "slice") != null || MixinFit.value(injector, "locals") != null) return 0;
+		List<AnnotationNode> points = MixinFit.atNodes(injector);
+		if (points.size() != 1) return 0;
+		AnnotationNode at = points.getFirst();
+		Object shift = MixinFit.value(at, "shift");
+		if (MixinFit.value(at, "by") != null || shift != null && !"BEFORE".equals(MixinFit.asString(shift))) return 0;
+		if (!"INVOKE".equals(MixinFit.asString(MixinFit.value(at, "value")))) return 0;
+		MethodNode selected = MixinTargetSelectors.one(handler, merged);
+		if (selected == null) return 0;
+		MethodNode was = MixinTargetSelectors.one(handler, original);
+		if (was == null) {
+			String origSig = CarrierRenames.originalOf(target, selected.name + selected.desc, ecosystem);
+			if (origSig != null) was = NativeCallChanges.method(original, origSig);
+		}
+		if (was == null) return 0;
+		GuardWrap guard = deriveWrap(original, was, merged, selected, at, mixin, handler, injector);
+		if (guard == null) return 0;
+		String wrapName = uniqueGuardName(mixin, handler.name + GUARD_SUFFIX);
+		MethodNode wrapper = guardWrapper(mixin, guard, wrapName, code);
+		if (wrapper == null) return 0;
+		boolean visible = handler.visibleAnnotations != null && handler.visibleAnnotations.contains(injector);
+		AnnotationNode wrapAnn = new AnnotationNode(WRAP_OPERATION), atAnn = new AnnotationNode(AT);
+		atAnn.values = new ArrayList<>(List.of("value", "INVOKE",
+				"target", "L" + guard.guardCall().owner + ";" + guard.guardCall().name + guard.guardCall().desc,
+				"ordinal", guard.occurrence()));
+		wrapAnn.values = new ArrayList<>(List.of("method", new ArrayList<>(List.of(guard.host().name + guard.host().desc)), "at", atAnn));
+		if (visible) wrapper.visibleAnnotations = new ArrayList<>(List.of(wrapAnn));
+		else wrapper.invisibleAnnotations = new ArrayList<>(List.of(wrapAnn));
+		CurrentBodyOrdinals.mark(wrapper);
+		mixin.methods.add(wrapper);
+		ForbricLog.info("[Forbric/Mixin] %s.%s: the carrier guarded %s in %s.%s with %s; wrapped that guard so non-carrier values reach the native wrap",
+				mixin.name.replace('/', '.'), handler.name, String.valueOf(MixinFit.value(at, "target")),
+				target.replace('/', '.'), guard.host().name, describe(guard.guardCall()));
+		return 1;
+	}
+
+	static GuardWrap deriveWrap(ClassNode original, MethodNode was, ClassNode merged, MethodNode host, AnnotationNode at,
+			ClassNode mixin, MethodNode handler, AnnotationNode injector) {
+		AbstractInsnNode rawNative = only(at, was), rawMerged = only(at, host);
+		if (!(rawNative instanceof MethodInsnNode nativePoint) || !(rawMerged instanceof MethodInsnNode mergedPoint)) return null;
+		if (mergedPoint.getOpcode() == Opcodes.INVOKESTATIC) return null;
+		AbstractInsnNode nativeStart = statementStart(original.name, was, nativePoint);
+		AbstractInsnNode mergedStart = statementStart(merged.name, host, mergedPoint);
+		if (nativeStart == null || mergedStart == null) return null;
+		NativeCallInlining.Conditions nativeConditions = NativeCallInlining.Conditions.of(original.name, was, Integer.MAX_VALUE);
+		NativeCallInlining.Conditions mergedConditions = NativeCallInlining.Conditions.of(merged.name, host, Integer.MAX_VALUE);
+		if (nativeConditions == null || mergedConditions == null) return null;
+		Set<String> wanted = nativeConditions.of(nativeStart), found = mergedConditions.of(mergedStart);
+		if (!found.containsAll(wanted) || found.size() <= wanted.size()) return null;
+		Map<AbstractInsnNode, AbstractInsnNode> aligned = CodeAlignment.align(original.name, was, merged.name, host);
+		if (aligned == null) return null;
+		Set<AbstractInsnNode> alignedTargets = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+		alignedTargets.addAll(aligned.values());
+		List<NativeCallChanges.Site> sites = NativeCallChanges.sites(merged, host);
+		List<NativeCallChanges.Expr> mergedOperands = null;
+		for (NativeCallChanges.Site site : sites) if (site.call() == mergedPoint) { mergedOperands = site.operands(); break; }
+		if (mergedOperands == null || mergedOperands.isEmpty()) return null;
+
+		GuardWrap match = null;
+		for (AbstractInsnNode insn : host.instructions) {
+			if (!(insn instanceof JumpInsnNode jump)) continue;
+			int op = jump.getOpcode();
+			if (op != Opcodes.IFEQ && op != Opcodes.IFNE) continue;
+			if (alignedTargets.contains(jump)) continue;
+			if (!dominates(host, jump, mergedStart) || !avoidable(host, jump, mergedStart)) continue;
+			AbstractInsnNode taken = firstReal(jump.label), fall = nextReal(jump);
+			boolean takenReaches = reaches(host, taken, mergedStart), fallReaches = reaches(host, fall, mergedStart);
+			if (takenReaches == fallReaches) continue;
+			AbstractInsnNode exitStart = takenReaches ? fall : taken;
+			// The carrier guard's exit path must not execute any native step before returning.
+			if (hasAlignedEffect(host, exitStart, mergedStart, alignedTargets)) continue;
+			boolean continueValue = (op == Opcodes.IFNE) == takenReaches;
+			AbstractInsnNode prev = previousReal(jump);
+			if (!(prev instanceof MethodInsnNode guardCall) || guardCall.getOpcode() == Opcodes.INVOKESTATIC) continue;
+			if (!"Z".equals(Type.getReturnType(guardCall.desc).getDescriptor()) || alignedTargets.contains(guardCall)) continue;
+			AbstractInsnNode guardStart = statementStart(merged.name, host, guardCall);
+			if (guardStart == null || !mergedConditions.of(guardStart).equals(wanted)) continue;
+			List<NativeCallChanges.Expr> guardOperands = null;
+			for (NativeCallChanges.Site site : sites) if (site.call() == guardCall) { guardOperands = site.operands(); break; }
+			if (guardOperands == null || guardOperands.isEmpty()) continue;
+			if (!guardOperands.getFirst().equals(mergedOperands.getFirst())) continue;
+			int[] map = new int[guardOperands.size()];
+			boolean allMapped = true;
+			for (int k = 0; k < guardOperands.size(); k++) {
+				int idx = mergedOperands.indexOf(guardOperands.get(k));
+				if (idx < 0) { allMapped = false; break; }
+				map[k] = idx;
+			}
+			if (!allMapped) continue;
+			if (!handlerGuardsSamePrecondition(mixin.name, handler, injector, guardCall, map, mergedPoint, continueValue)) continue;
+			if (match != null) return null; // ambiguous
+			match = new GuardWrap(host, guardCall, occurrence(host, guardCall), continueValue);
+		}
+		return match;
+	}
+
+	/**
+	 * Whether {@code handler} calls the same boolean predicate {@code guardCall} on the mapped parameter slots before
+	 * every {@code Operation.call} (for {@code @WrapOperation}) or {@code mergedPoint} call (for {@code @Redirect}),
+	 * with a branch whose {@code !continueValue} edge bypasses those calls.
+	 */
+	private static boolean handlerGuardsSamePrecondition(String mixinOwner, MethodNode handler, AnnotationNode injector,
+			MethodInsnNode guardCall, int[] operandToParam, MethodInsnNode mergedPoint, boolean continueValue) {
+		if (handler.instructions == null || handler.instructions.size() == 0) return false;
+		Type[] params = Type.getArgumentTypes(handler.desc);
+		int[] expectedSlots = new int[operandToParam.length];
+		int[] expectedOpcodes = new int[operandToParam.length];
+		int base = (handler.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+		int[] paramSlots = new int[params.length];
+		int next = base;
+		for (int i = 0; i < params.length; i++) { paramSlots[i] = next; next += params[i].getSize(); }
+		for (int k = 0; k < operandToParam.length; k++) {
+			int p = operandToParam[k];
+			if (p < 0 || p >= params.length) return false;
+			expectedSlots[k] = paramSlots[p];
+			expectedOpcodes[k] = params[p].getOpcode(Opcodes.ILOAD);
+		}
+		Frame<SourceValue>[] frames;
+		try {
+			frames = new Analyzer<>(new SourceInterpreter()).analyze(mixinOwner, handler);
+		} catch (AnalyzerException | RuntimeException unanalysable) {
+			Caught.expected(unanalysable);
+			return false;
+		}
+		List<AbstractInsnNode> guardedCalls = new ArrayList<>();
+		boolean isWrap = WRAP_OPERATION.equals(injector.desc);
+		for (AbstractInsnNode insn : handler.instructions) {
+			if (!(insn instanceof MethodInsnNode call)) continue;
+			if (isWrap) {
+				if (OPERATION.equals(call.owner) && "call".equals(call.name)) guardedCalls.add(call);
+			} else if (call.owner.equals(mergedPoint.owner) && call.name.equals(mergedPoint.name) && call.desc.equals(mergedPoint.desc)) {
+				guardedCalls.add(call);
+			}
+		}
+		int arity = operandToParam.length;
+		for (AbstractInsnNode insn : handler.instructions) {
+			if (!(insn instanceof MethodInsnNode call) || call.getOpcode() == Opcodes.INVOKESTATIC) continue;
+			if (!call.name.equals(guardCall.name) || !call.desc.equals(guardCall.desc)) continue;
+			int idx = handler.instructions.indexOf(call);
+			Frame<SourceValue> frame = idx >= 0 ? frames[idx] : null;
+			if (frame == null || frame.getStackSize() < arity) continue;
+			boolean slotsMatch = true;
+			for (int k = 0; k < arity; k++) {
+				SourceValue sv = frame.getStack(frame.getStackSize() - arity + k);
+				if (sv == null || sv.insns.size() != 1) { slotsMatch = false; break; }
+				AbstractInsnNode prod = sv.insns.iterator().next();
+				if (!(prod instanceof VarInsnNode load) || load.var != expectedSlots[k] || load.getOpcode() != expectedOpcodes[k]) {
+					slotsMatch = false;
+					break;
+				}
+			}
+			if (!slotsMatch) continue;
+			AbstractInsnNode after = nextReal(call);
+			if (!(after instanceof JumpInsnNode jump) || (jump.getOpcode() != Opcodes.IFEQ && jump.getOpcode() != Opcodes.IFNE)) continue;
+			AbstractInsnNode taken = firstReal(jump.label), fall = nextReal(jump);
+			// The edge taken when the predicate returns !continueValue (the guard-exit case).
+			AbstractInsnNode exitValueEdge = (jump.getOpcode() == Opcodes.IFEQ) == continueValue ? taken : fall;
+			boolean safe = true;
+			for (AbstractInsnNode targetCall : guardedCalls) {
+				if (!dominates(handler, call, targetCall) || reaches(handler, exitValueEdge, targetCall)) {
+					safe = false;
+					break;
+				}
+			}
+			if (safe) return true;
+		}
+		return false;
+	}
+
+	private static boolean reaches(MethodNode method, AbstractInsnNode from, AbstractInsnNode goal) {
+		if (from == null || goal == null) return false;
+		Set<AbstractInsnNode> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+		ArrayDeque<AbstractInsnNode> work = new ArrayDeque<>(List.of(from));
+		while (!work.isEmpty()) {
+			AbstractInsnNode at = work.poll();
+			if (at == null || !seen.add(at)) continue;
+			if (at == goal) return true;
+			int opcode = at.getOpcode();
+			if (opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN || opcode == Opcodes.ATHROW) continue;
+			if (at instanceof JumpInsnNode jump) {
+				work.add(firstReal(jump.label));
+				if (opcode != Opcodes.GOTO) work.add(nextReal(at));
+			} else if (at instanceof TableSwitchInsnNode table) {
+				work.add(firstReal(table.dflt));
+				for (LabelNode label : table.labels) work.add(firstReal(label));
+			} else if (at instanceof LookupSwitchInsnNode lookup) {
+				work.add(firstReal(lookup.dflt));
+				for (LabelNode label : lookup.labels) work.add(firstReal(label));
+			} else {
+				work.add(nextReal(at));
+			}
+		}
+		return false;
+	}
+
+	private static boolean hasAlignedEffect(MethodNode method, AbstractInsnNode from, AbstractInsnNode avoid, Set<AbstractInsnNode> alignedTargets) {
+		for (AbstractInsnNode insn : reachable(method, from, avoid)) {
+			if (alignedTargets.contains(insn) && effect(insn)) return true;
+		}
+		return false;
+	}
+
+	private static String uniqueGuardName(ClassNode mixin, String base) {
+		String candidate = base;
+		for (int n = 1; ; n++) {
+			boolean taken = false;
+			for (MethodNode m : mixin.methods) if (m.name.equals(candidate)) { taken = true; break; }
+			if (!taken) return candidate;
+			candidate = base + n;
+		}
+	}
+
+	/**
+	 * Generates {@code (guardOperands..., Operation)Z}: calls {@code original.call(guardOperands...)}, returns it when it
+	 * already equals {@code continueValue} or when {@link #carrierOwns(Object)} says the receiver belongs to NeoForge,
+	 * else returns {@code continueValue} so the wrapped native point runs.
+	 */
+	private static MethodNode guardWrapper(ClassNode mixin, GuardWrap guard, String name, Function<String, ClassNode> code) {
+		List<Type> operands = CarrierDecisions.operandTypes(guard.guardCall());
+		List<Type> parameters = new ArrayList<>(operands);
+		parameters.add(Type.getObjectType(OPERATION));
+		boolean isStatic = (guard.host().access & Opcodes.ACC_STATIC) != 0;
+		MethodNode wrapper = new MethodNode(Opcodes.ACC_PRIVATE | (isStatic ? Opcodes.ACC_STATIC : 0), name,
+				Type.getMethodDescriptor(Type.BOOLEAN_TYPE, parameters.toArray(Type[]::new)), null, null);
+		int[] slot = new int[parameters.size()];
+		int next = isStatic ? 0 : 1;
+		for (int i = 0; i < slot.length; i++) {
+			slot[i] = next;
+			next += parameters.get(i).getSize();
+		}
+		int resultSlot = next++;
+		InsnList body = wrapper.instructions;
+		// Object[] args = new Object[operands.size()]; ... original.call(args)
+		body.add(new VarInsnNode(Opcodes.ALOAD, slot[operands.size()]));
+		body.add(intConstant(operands.size()));
+		body.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+		for (int i = 0; i < operands.size(); i++) {
+			body.add(new InsnNode(Opcodes.DUP));
+			body.add(intConstant(i));
+			body.add(new VarInsnNode(operands.get(i).getOpcode(Opcodes.ILOAD), slot[i]));
+			boxPrimitive(body, operands.get(i));
+			body.add(new InsnNode(Opcodes.AASTORE));
+		}
+		body.add(new MethodInsnNode(Opcodes.INVOKEINTERFACE, OPERATION, "call", "([Ljava/lang/Object;)Ljava/lang/Object;", true));
+		body.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Boolean"));
+		body.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false));
+		body.add(new VarInsnNode(Opcodes.ISTORE, resultSlot));
+		// if (result == continueValue) return result;
+		LabelNode checkOwner = new LabelNode();
+		body.add(new VarInsnNode(Opcodes.ILOAD, resultSlot));
+		body.add(new JumpInsnNode(guard.continueValue() ? Opcodes.IFEQ : Opcodes.IFNE, checkOwner));
+		body.add(new VarInsnNode(Opcodes.ILOAD, resultSlot));
+		body.add(new InsnNode(Opcodes.IRETURN));
+		// if (CarrierGuardedPoints.carrierOwns(receiver)) return result;
+		body.add(checkOwner);
+		LabelNode yieldToWrap = new LabelNode();
+		body.add(new VarInsnNode(Opcodes.ALOAD, slot[0]));
+		body.add(new MethodInsnNode(Opcodes.INVOKESTATIC, SELF_OWNER, "carrierOwns", "(Ljava/lang/Object;)Z", false));
+		body.add(new JumpInsnNode(Opcodes.IFEQ, yieldToWrap));
+		body.add(new VarInsnNode(Opcodes.ILOAD, resultSlot));
+		body.add(new InsnNode(Opcodes.IRETURN));
+		// return continueValue;
+		body.add(yieldToWrap);
+		body.add(new InsnNode(guard.continueValue() ? Opcodes.ICONST_1 : Opcodes.ICONST_0));
+		body.add(new InsnNode(Opcodes.IRETURN));
+
+		wrapper.maxLocals = next;
+		wrapper.maxStack = 6 + operands.size();
+		try {
+			new Analyzer<>(new BasicVerifier()).analyze(mixin.name, wrapper);
+		} catch (AnalyzerException | RuntimeException unverifiable) {
+			Caught.warn(unverifiable, "[Forbric/Mixin] %s.%s: generated guard wrapper does not verify",
+					mixin.name.replace('/', '.'), name);
+			return null;
+		}
+		return CarrierDefaultChains.framed(mixin, wrapper, code) ? wrapper : null;
+	}
+
+	private static AbstractInsnNode intConstant(int value) {
+		if (value >= -1 && value <= 5) return new InsnNode(Opcodes.ICONST_0 + value);
+		return new IntInsnNode(Opcodes.BIPUSH, value);
+	}
+
+	private static void boxPrimitive(InsnList body, Type type) {
+		String box = switch (type.getSort()) {
+			case Type.BOOLEAN -> "java/lang/Boolean";
+			case Type.BYTE -> "java/lang/Byte";
+			case Type.CHAR -> "java/lang/Character";
+			case Type.SHORT -> "java/lang/Short";
+			case Type.INT -> "java/lang/Integer";
+			case Type.LONG -> "java/lang/Long";
+			case Type.FLOAT -> "java/lang/Float";
+			case Type.DOUBLE -> "java/lang/Double";
+			default -> null;
+		};
+		if (box != null) {
+			body.add(new MethodInsnNode(Opcodes.INVOKESTATIC, box, "valueOf", "(" + type.getDescriptor() + ")L" + box + ";", false));
+		}
+	}
+
+	// ---------------------------------------------------------------------------------------------------------------
+	// Runtime carrier-ownership arbitration (called by generated guard wrappers)
+	// ---------------------------------------------------------------------------------------------------------------
+
+	private static final ClassValue<Optional<Field>> OWNER_FIELD = new ClassValue<>() {
+		@Override protected Optional<Field> computeValue(Class<?> type) {
+			for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+				try {
+					Field f = c.getDeclaredField("owner");
+					f.setAccessible(true);
+					return Optional.of(f);
+				} catch (NoSuchFieldException absent) {
+					Caught.expected(absent);
+				} catch (RuntimeException inaccessible) {
+					Caught.expected(inaccessible);
+					return Optional.empty();
+				}
+			}
+			return Optional.empty();
+		}
+	};
+
+	private static final ClassValue<Optional<Method>> REGISTRY_HOLDER_METHOD = new ClassValue<>() {
+		@Override protected Optional<Method> computeValue(Class<?> type) {
+			try {
+				Method m = type.getMethod("builtInRegistryHolder");
+				return m.getParameterCount() == 0 ? Optional.of(m) : Optional.empty();
+			} catch (NoSuchMethodException | RuntimeException absent) {
+				Caught.expected(absent);
+				return Optional.empty();
+			}
+		}
+	};
+
+	/**
+	 * Whether {@code receiver} belongs to the carrier's ecosystem ({@link Ecosystem#NEOFORGE}), judged structurally from
+	 * the defining loader of its class (or its state-holder {@code owner}) and its built-in registry namespace. Vanilla
+	 * and Fabric objects return {@code false}, so a guarded Fabric wrap runs on them as natively; NeoForge objects return
+	 * {@code true}, keeping the carrier guard's exit intact.
+	 */
+	public static boolean carrierOwns(Object receiver) {
+		if (receiver == null) return false;
+		Ecosystem direct = classEcosystem(receiver.getClass());
+		if (direct != null) return direct == Ecosystem.NEOFORGE;
+		Object owner = holderOwner(receiver);
+		if (owner != null && owner != receiver) {
+			Ecosystem ownerEco = classEcosystem(owner.getClass());
+			if (ownerEco != null) return ownerEco == Ecosystem.NEOFORGE;
+			String ownerNs = registryNamespace(owner);
+			if (ownerNs != null) return ModPresence.soleEcosystem(ownerNs) == Ecosystem.NEOFORGE;
+		}
+		String ns = registryNamespace(receiver);
+		return ns != null && ModPresence.soleEcosystem(ns) == Ecosystem.NEOFORGE;
+	}
+
+	private static Ecosystem classEcosystem(Class<?> type) {
+		return type.getClassLoader() instanceof ForbricClassLoader loader ? loader.ecosystemOfClass(type) : null;
+	}
+
+	private static Object holderOwner(Object receiver) {
+		Optional<Field> field = OWNER_FIELD.get(receiver.getClass());
+		if (field.isEmpty()) return null;
+		try {
+			return field.get().get(receiver);
+		} catch (IllegalAccessException | RuntimeException unreadable) {
+			Caught.expected(unreadable);
+			return null;
+		}
+	}
+
+	private static String registryNamespace(Object obj) {
+		Optional<Method> holderMethod = REGISTRY_HOLDER_METHOD.get(obj.getClass());
+		if (holderMethod.isEmpty()) return null;
+		try {
+			Object holder = holderMethod.get().invoke(obj);
+			if (holder == null) return null;
+			Method unwrapKey = holder.getClass().getMethod("unwrapKey");
+			if (!(unwrapKey.invoke(holder) instanceof Optional<?> keyOpt) || keyOpt.isEmpty()) return null;
+			Object key = keyOpt.get();
+			Method identifier = key.getClass().getMethod("identifier");
+			Object id = identifier.invoke(key);
+			if (id == null) return null;
+			Method getNamespace = id.getClass().getMethod("getNamespace");
+			return getNamespace.invoke(id) instanceof String ns ? ns : null;
+		} catch (ReflectiveOperationException | RuntimeException unreadable) {
+			Caught.expected(unreadable);
+			return null;
+		}
 	}
 
 	/** Where the injector at {@code at} runs natively, in {@code host}; null when that is not proved. */

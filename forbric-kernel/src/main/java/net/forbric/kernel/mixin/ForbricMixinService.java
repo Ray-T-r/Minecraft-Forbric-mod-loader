@@ -91,6 +91,7 @@ public final class ForbricMixinService
 	public static void bind(ForbricClassLoader loader, EnvType side) {
 		gameLoader = loader;
 		ADAPTER_CLASS_CACHE.clear();
+		UncalledDecisionEntries.reset();
 		envType = side;
 		NativeGameReferences.bind(loader);
 	}
@@ -119,7 +120,7 @@ public final class ForbricMixinService
 		int changed=NativeCallInlining.adapt(source,code,NativeGameReferences::reference,loader(),ForbricMixinService::registeredMixins,ForbricMixinService::registeredMixinApplies);
 		changed+=NativeLocalMaterialization.adapt(source,code,NativeGameReferences::reference,loader());
 		changed+=NativeLocalPins.adapt(source,code,NativeGameReferences::reference);
-		changed+=UncalledDecisionEntries.adapt(source,owner->{byte[] current=resource.apply(owner+".class");return current==null?null:MixinFit.parse(current);},NativeGameReferences::reference);
+		changed+=UncalledDecisionEntries.adapt(source,owner->{byte[] current=resource.apply(owner+".class");return current==null?null:MixinFit.parse(current);},NativeGameReferences::reference,ForbricMixinService::orderedRegisteredMixins,false);
 		changed+=NativeDecisionIsland.adapt(source,code,NativeGameReferences::reference,loader());
 		changed+=ReplacedDecisionValues.adapt(source,code,NativeGameReferences::reference);
 		// With the local variable tables: the decisions are matched by the locals their answers are kept in.
@@ -350,7 +351,7 @@ public final class ForbricMixinService
 		NativeLocalPins.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference);
 		// …and a HEAD injector on a static decision the game no longer calls wraps the carrier's own decision at every place
 		// the native game asked it, handed the native arguments, its cancel the answer there.
-		UncalledDecisionEntries.adapt(node, this::mergedBaseGameCode, NativeGameReferences::reference);
+		UncalledDecisionEntries.adapt(node, this::mergedBaseGameCode, NativeGameReferences::reference, ForbricMixinService::orderedRegisteredMixins, true);
 		// …and a stretch of native decisions the carrier replaced with a hook of its own is asked again ahead of the hook, so an
 		// injector on one of its calls binds there, and the hook is answered what the island answered.
 		NativeDecisionIsland.adapt(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference, loader());
@@ -455,7 +456,7 @@ public final class ForbricMixinService
 		// is pinned to the one overload its handler fits, instead of failing the whole mixin class on the first one;
 		// whatever still cannot bind is explained rather than left as "Invalid descriptor". After the shim, never
 		// before it: a diagnosis for something that is about to be repaired is a false alarm.
-		MixinOverloadPin.pin(node, this::mergedBaseNode);
+		MixinOverloadPin.pin(node, this::mergedBaseNodeWithCode, NativeGameReferences::reference);
 		// …and an @Inject the carrier put behind a branch of its own moves ahead of that branch, where it runs on every way it
 		// runs natively. Before the rebind below: an injector on a stub that only forwards is read on the overload here.
 		CarrierGuardedPoints.adapt(node, this::mergedBaseGameCode, NativeGameReferences::reference);
@@ -823,6 +824,56 @@ public final class ForbricMixinService
 			if (stillApplied(one.config(), one.entry())) mixins.add(one.mixin());
 		}
 		return mixins;
+	}
+
+	/**
+	 * Every registered mixin this run applies on this side, in Mixin's own application order: configs sorted by
+	 * {@code (priority, registration)}, entries in each config's {@code mixins} then side arrays, with each mixin's
+	 * effective priority ({@code @Mixin(priority)} or the config's {@code mixinPriority}).
+	 */
+	static java.util.List<UncalledDecisionEntries.Peer> orderedRegisteredMixins() {
+		record OrderedConfig(String name, int registered, int priority, int mixinPriority, String pkgPath,
+				java.util.List<String> entries) {
+		}
+		java.util.List<OrderedConfig> configs = new ArrayList<>();
+		int reg = 0;
+		for (String name : registeredConfigNames()) {
+			byte[] json = servedConfig(name);
+			if (json == null) { reg++; continue; }
+			try (java.io.Reader reader = new java.io.InputStreamReader(new ByteArrayInputStream(json), StandardCharsets.UTF_8)) {
+				com.electronwill.nightconfig.core.UnmodifiableConfig cfg = MixinConfigJson.parse(reader);
+				Object pkg = cfg.get(List.of("package"));
+				if (pkg == null || pkg.toString().isEmpty()) { reg++; continue; }
+				int prio = cfg.get(List.of("priority")) instanceof Number n ? n.intValue() : 1000;
+				int mixinPrio = cfg.get(List.of("mixinPriority")) instanceof Number n ? n.intValue() : 1000;
+				java.util.Set<String> entries = KernelGuestMixinAdapter.appliedEntries(cfg, envType);
+				configs.add(new OrderedConfig(name, reg++, prio, mixinPrio, pkg.toString().replace('.', '/'),
+						List.copyOf(entries)));
+			} catch (RuntimeException | IOException unreadable) {
+				Caught.warn(unreadable, "[Forbric/Mixin] could not parse mixin config %s for hook ordering", name);
+				reg++;
+			}
+		}
+		configs.sort(java.util.Comparator.comparingInt(OrderedConfig::priority).thenComparingInt(OrderedConfig::registered));
+		java.util.List<UncalledDecisionEntries.Peer> out = new ArrayList<>();
+		int order = 0;
+		for (OrderedConfig cfg : configs) {
+			for (String entry : cfg.entries()) {
+				int myOrder = order++;
+				if (!stillApplied(cfg.name(), entry)) continue;
+				byte[] bytes = readAdapterClass(cfg.pkgPath() + "/" + entry.replace('.', '/') + ".class");
+				if (bytes == null) continue;
+				try {
+					ClassNode mixin = MixinFit.parse(bytes);
+					int priority = MixinAddedMembers.priorityOf(mixin, cfg.mixinPriority());
+					out.add(new UncalledDecisionEntries.Peer(mixin, priority, myOrder));
+				} catch (RuntimeException unreadable) {
+					Caught.warn(unreadable, "[Forbric/Mixin] could not read mixin %s.%s in %s for hook ordering",
+							cfg.pkgPath(), entry, cfg.name());
+				}
+			}
+		}
+		return out;
 	}
 
 	/** Each mixin {@link #registeredMixins} listed, by internal name, with its config and entry. */
