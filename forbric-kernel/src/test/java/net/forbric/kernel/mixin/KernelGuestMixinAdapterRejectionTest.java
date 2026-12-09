@@ -371,10 +371,13 @@ class KernelGuestMixinAdapterRejectionTest {
 		return mixin;
 	}
 
-	/** Another mod's mixin into the same class, which is what makes the UNFIT one a cross-mod layer the adapter keeps. */
+	/** Another mod's mixin into the same class adding {@code gone()V}, which makes the UNFIT one a cross-mod layer the adapter keeps. */
 	private static ClassNode claimingMixin() {
 		ClassNode other = mixinNode("net/example/othermod", "OtherMixin");
 		other.methods.removeLast();
+		MethodNode gone = new MethodNode(Opcodes.ACC_PUBLIC, "gone", "()V", null, null);
+		gone.instructions.add(new InsnNode(Opcodes.RETURN));
+		other.methods.add(gone);
 		return other;
 	}
 

@@ -740,24 +740,40 @@ public final class KernelGuestMixinAdapter {
 				if (fit.verdict() == MixinFit.Verdict.UNFIT && retargeted(configName, pkg, mixin, pluginClass, classBytes,
 						required, judged, fit, resource, added, configMinimum, suppress, nativeView)) continue;
 				// UNFIT means "no anchor resolves against the base", which the adapter reads as dead weight.
-				// It is not dead weight when the anchor belongs to ANOTHER mod: a cross-mod compatibility mixin
+				// It is not dead weight when the missing member belongs to ANOTHER mod: a cross-mod compatibility mixin
 				// targets a member that mod's own mixin adds at runtime. See ForeignMixinTargets for the two Physics
 				// Mod cases (Sodium's SpriteCoordinateExpander.transform, Iris' VertexFormat.bindAttributesIris) that
-				// this rule was silently deleting. Keeping it is cheap — a relaxed injector soft-skips if the member
-				// really is absent — while dropping it removes a working feature with no error anywhere.
-				if (fit.verdict() == MixinFit.Verdict.UNFIT && ForeignMixinTargets.claimedByAnotherConfig(
-						configName, MixinFit.mixinTargets(MixinFit.parse(classBytes)), resource)) {
-					// Kept for the other mod's sake -- but not with an injector Mixin rejects outright, which fails it all the
-					// same: taken out where it can go alone, or the mixin is left out.
-					if (answerRejections(configName, pkg, mixin, pluginClass, classBytes, required, judged, fit, resource, added,
-							configMinimum, true, nativeView) == null) {
-						suppress.add(mixin);
+				// this rule was silently deleting — and for why another config merely targeting the same class with
+				// unrelated members does not qualify (unless -Dforbric.foreignKeep=class restores the legacy check).
+				if (fit.verdict() == MixinFit.Verdict.UNFIT) {
+					ClassNode parsedJudged = MixinFit.parse(judged);
+					ForeignMixinTargets.Supplied supplied = ForeignMixinTargets.classLevelFallback()
+							? (ForeignMixinTargets.claimedByAnotherConfig(configName, MixinFit.mixinTargets(parsedJudged), resource)
+									? new ForeignMixinTargets.Supplied(null, null, null, null) : null)
+							: ForeignMixinTargets.suppliesMissing(configName, parsedJudged, resource);
+					if (supplied != null) {
+						// Kept for the other mod's sake -- but not with an injector Mixin rejects outright, which fails it all the
+						// same: taken out where it can go alone, or the mixin is left out.
+						if (answerRejections(configName, pkg, mixin, pluginClass, classBytes, required, judged, fit, resource, added,
+								configMinimum, true, nativeView) == null) {
+							suppress.add(mixin);
+							continue;
+						}
+						if (supplied.config() != null) {
+							String simpleTarget = supplied.target().substring(supplied.target().lastIndexOf('/') + 1);
+							ForbricLog.info("[Forbric/Mixin] keeping guest mixin %s:%s — %s, because %s:%s adds %s.%s "
+									+ "(cross-mod compatibility layer, not dead weight)",
+									MixinConfigOwners.describe(configName), mixin, fit.reason(),
+									MixinConfigOwners.describe(supplied.config()), supplied.mixin(),
+									simpleTarget, supplied.member());
+						} else {
+							ForbricLog.info("[Forbric/Mixin] keeping guest mixin %s:%s — %s, but another loaded mod's mixin "
+									+ "targets the same class, so the missing member is that mod's to add (cross-mod "
+									+ "compatibility layer, not dead weight)",
+									MixinConfigOwners.describe(configName), mixin, fit.reason());
+						}
 						continue;
 					}
-					ForbricLog.info("[Forbric/Mixin] keeping guest mixin %s:%s — %s, but another loaded mod's mixin "
-							+ "targets the same class, so the missing member is that mod's to add (cross-mod "
-							+ "compatibility layer, not dead weight)", MixinConfigOwners.describe(configName), mixin, fit.reason());
-					continue;
 				}
 				suppress.add(mixin);
 				String optional = OptionalMixinDependencies.absent(configName, MixinFit.parse(classBytes), net.forbric.api.ModPresence::isLoaded);

@@ -21,6 +21,7 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -29,7 +30,10 @@ import java.util.Set;
 import java.util.function.Function;
 
 import com.electronwill.nightconfig.core.UnmodifiableConfig;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodNode;
 
 import net.forbric.kernel.util.Caught;
 import net.forbric.kernel.util.ForbricLog;
@@ -55,28 +59,170 @@ import net.forbric.kernel.util.ForbricLog;
  * Neither member exists in the game base, so every anchor failed to resolve, both were auto-suppressed, and
  * Physics Mod lost its Sodium and Iris rendering integration silently — no error, just no effects.
  *
- * <p>So the adapter asks this class first: is some other registered config also mixing into that target? If it is,
- * the missing member may be that mod's contribution and the mixin is kept. Getting it wrong in this direction is
- * cheap — a guest config's injectors are relaxed ({@code injectors.defaultRequire -> 0}), so an anchor that really is
- * absent soft-skips, which is precisely what the mod's own {@code "defaultRequire": -1} already asks for. Getting it
- * wrong the other way deletes a working feature.
+ * <p>So the adapter asks this class first ({@link #suppliesMissing}): does some other registered config's mixin
+ * actually add a member to that target that satisfies one of this mixin's anchors (an injector selector, an
+ * {@code @Overwrite}, or an {@code @Accessor}/{@code @Invoker})? Asking only whether another config targets the same
+ * class ({@link #claimedByAnotherConfig}, kept as the {@code -Dforbric.foreignKeep=class} fallback) was too coarse:
+ * an UNFIT mixin whose target happened to be mixed into by any unrelated mod flipped from suppressed ({@code CONFIRMED},
+ * {@code DEGRADED}) to kept ({@code SUSPECTED}, {@code OK}) purely based on which other mods were installed.
  *
- * <p>The index is built once, lazily — only a config that actually produced an UNFIT verdict pays for it — and reads
- * each config's mixin classes through the same resolver the adapter already uses, so the reads are cache hits.
+ * <p>The member index lives in {@link MixinAddedMembers} and is built once, lazily — only when needed — reading each
+ * config's mixin classes through the same resolver the adapter already uses.
  */
 public final class ForeignMixinTargets {
+	/** {@code -Dforbric.foreignKeep=class} falls back to the legacy class-level {@link #claimedByAnotherConfig} rule. */
+	public static final String PROPERTY = "forbric.foreignKeep";
+	private static final String OVERWRITE_DESC = "Lorg/spongepowered/asm/mixin/Overwrite;";
+
 	private static volatile Map<String, Set<String>> index;
+
+	/**
+	 * A member another registered config's mixin adds to {@code target} that satisfies an anchor of the asking mixin.
+	 *
+	 * @param target internal name of the target class
+	 * @param member the added member ({@code name + desc} for a method, {@code name + ":" + desc} for a field)
+	 * @param config the registered config whose mixin adds it
+	 * @param mixin  the entry name of that mixin inside {@code config}
+	 */
+	public record Supplied(String target, String member, String config, String mixin) {
+	}
 
 	private ForeignMixinTargets() {
 	}
 
-	/** Forgets the built index. For tests, which register different config sets in one JVM. */
+	static boolean classLevelFallback() {
+		return "class".equalsIgnoreCase(System.getProperty(PROPERTY, "member"));
+	}
+
+	/** Forgets the built indexes. For tests, which register different config sets in one JVM. */
 	static void reset() {
 		index = null;
+		MixinAddedMembers.reset();
+	}
+
+	/**
+	 * Whether another registered config's mixin (applied on this side) adds a member to one of {@code mixin}'s targets
+	 * that satisfies an anchor of {@code mixin} — regardless of priority or registration order, since Mixin runs every
+	 * mixin's {@code MAIN} pass before {@code PREINJECT} and {@code INJECT}.
+	 *
+	 * <p>Checks injector {@code method} selectors (matched by {@link MixinTargetSelectors}: bare names, descriptors,
+	 * owner prefixes, patterns and quantifiers), {@code @Overwrite} methods (own name or aliases, exact descriptor),
+	 * and {@code @Accessor}/{@code @Invoker} members (exact or unique case-insensitive name, exact descriptor). Does
+	 * not match {@code @Shadow} (which is order-sensitive and already handled by {@link MixinAddedMembers#before} in
+	 * {@link MixinFit}).
+	 *
+	 * @return the first foreign-added member that satisfies an anchor of {@code mixin}, or {@code null} when none does
+	 */
+	public static Supplied suppliesMissing(String configName, ClassNode mixin, Function<String, byte[]> resource) {
+		if (mixin == null || resource == null) return null;
+		List<String> declaredTargets = MixinFit.mixinTargets(mixin);
+		if (declaredTargets.isEmpty() || mixin.methods == null || mixin.methods.isEmpty()) return null;
+
+		Set<String> targets = new LinkedHashSet<>();
+		for (String declared : declaredTargets) {
+			targets.add(declared);
+			String moved = MixinAnonymousRetarget.home(mixin.name, declared, name -> resource.apply(name + ".class") != null);
+			if (moved != null) targets.add(moved);
+		}
+
+		for (String target : targets) {
+			List<MixinAddedMembers.Added> added = MixinAddedMembers.addedByOtherConfigs(configName, target, resource);
+			if (added.isEmpty()) continue;
+			Supplied match = matchAnchors(mixin, target, added);
+			if (match != null) return match;
+		}
+		return null;
+	}
+
+	private static Supplied matchAnchors(ClassNode mixin, String target, List<MixinAddedMembers.Added> added) {
+		ClassNode syntheticTarget = null;
+		Map<MethodNode, MixinAddedMembers.Added> methodOwners = null;
+
+		for (MethodNode m : mixin.methods) {
+			if (m.name.startsWith("<")) continue;
+
+			AnnotationNode overwrite = MixinFit.annotation(m, OVERWRITE_DESC);
+			if (overwrite != null) {
+				for (String name : MixinFit.memberNames(m.name, overwrite, false)) {
+					for (MixinAddedMembers.Added a : added) {
+						if (!a.field() && a.name().equals(name) && a.desc().equals(m.desc)) {
+							return new Supplied(target, a.name() + a.desc(), a.by().config(), a.by().entry());
+						}
+					}
+				}
+				continue;
+			}
+
+			MixinFit.Member accessor = MixinFit.accessorTarget(m);
+			if (accessor != null) {
+				MixinAddedMembers.Added match = matchAccessor(added, true, accessor.name(), accessor.desc());
+				if (match != null) {
+					return new Supplied(target, match.name() + ":" + match.desc(), match.by().config(), match.by().entry());
+				}
+				continue;
+			}
+
+			MixinFit.Member invoker = MixinFit.invokerTarget(m);
+			if (invoker != null) {
+				MixinAddedMembers.Added match = matchAccessor(added, false, invoker.name(), invoker.desc());
+				if (match != null) {
+					return new Supplied(target, match.name() + match.desc(), match.by().config(), match.by().entry());
+				}
+				continue;
+			}
+
+			AnnotationNode injector = MixinFit.injectorOf(m);
+			if (injector == null) continue;
+			List<String> selectors = MixinFit.stringList(MixinFit.value(injector, "method"));
+			if (selectors.isEmpty()) continue;
+
+			if (syntheticTarget == null) {
+				syntheticTarget = new ClassNode();
+				syntheticTarget.name = target;
+				syntheticTarget.methods = new ArrayList<>();
+				methodOwners = new IdentityHashMap<>();
+				for (MixinAddedMembers.Added a : added) {
+					if (a.field()) continue;
+					MethodNode syntheticMethod = new MethodNode(0, a.name(), a.desc(), null, null);
+					syntheticTarget.methods.add(syntheticMethod);
+					methodOwners.put(syntheticMethod, a);
+				}
+			}
+			if (syntheticTarget.methods.isEmpty()) continue;
+
+			boolean staticHandler = (m.access & Opcodes.ACC_STATIC) != 0;
+			for (String selector : selectors) {
+				if (selector == null || selector.isBlank() || MixinTargetSelectors.unmodelled(selector)) continue;
+				List<MethodNode> bound = MixinTargetSelectors.bound(List.of(selector), syntheticTarget, staticHandler);
+				if (bound != null && !bound.isEmpty()) {
+					MixinAddedMembers.Added match = methodOwners.get(bound.getFirst());
+					return new Supplied(target, match.name() + match.desc(), match.by().config(), match.by().entry());
+				}
+			}
+		}
+		return null;
+	}
+
+	/** Matches an {@code @Accessor}/{@code @Invoker} target as {@link MixinFit} does: exact name, else unique ignoring case. */
+	private static MixinAddedMembers.Added matchAccessor(List<MixinAddedMembers.Added> added, boolean field,
+			String name, String desc) {
+		MixinAddedMembers.Added ignoreCase = null;
+		int ignoreCaseCount = 0;
+		for (MixinAddedMembers.Added a : added) {
+			if (a.field() != field || !a.desc().equals(desc)) continue;
+			if (a.name().equals(name)) return a;
+			if (a.name().equalsIgnoreCase(name)) {
+				ignoreCase = a;
+				ignoreCaseCount++;
+			}
+		}
+		return ignoreCaseCount == 1 ? ignoreCase : null;
 	}
 
 	/**
 	 * Whether any config other than {@code configName} mixes into one of {@code targets} (internal names).
+	 * Kept as the {@code -Dforbric.foreignKeep=class} fallback; the default member-level check is
+	 * {@link #suppliesMissing}.
 	 *
 	 * @param resource resolves a resource path — a config name, or {@code some/pkg/Name.class} — to its bytes
 	 */

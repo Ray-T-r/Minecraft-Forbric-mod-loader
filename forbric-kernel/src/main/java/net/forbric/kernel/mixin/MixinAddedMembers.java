@@ -164,6 +164,40 @@ public final class MixinAddedMembers {
 		return false;
 	}
 
+	/**
+	 * Every member a mixin of another registered config adds to {@code target} (internal name) on this side,
+	 * regardless of priority or registration order. Mixin merges every mixin's fields and concrete methods during
+	 * {@code MAIN} before running {@code PREINJECT} or {@code INJECT}, so an injector, {@code @Accessor} or
+	 * {@code @Invoker} binds a member another config adds whichever applies first.
+	 */
+	static List<Added> addedByOtherConfigs(String configName, String target, Function<String, byte[]> resource) {
+		if (target == null || resource == null) return List.of();
+		List<Added> all = index(resource).byTarget().get(target);
+		if (all == null || all.isEmpty()) return List.of();
+		List<Added> out = new ArrayList<>();
+		for (Added added : all) {
+			if (!added.by().config().equals(configName)) out.add(added);
+		}
+		return List.copyOf(out);
+	}
+
+	/**
+	 * The first member another registered config adds to {@code target} matching {@code field}, {@code name} and
+	 * (when non-null) {@code descOrNull}, regardless of application order; {@code null} when none does.
+	 */
+	static Added addedByAnother(String configName, String target, boolean field, String name, String descOrNull,
+			Function<String, byte[]> resource) {
+		if (target == null || name == null || resource == null) return null;
+		for (Added added : index(resource).byTarget().getOrDefault(target, List.of())) {
+			if (added.field() != field) continue;
+			if (added.by().config().equals(configName)) continue;
+			if (!added.name().equals(name)) continue;
+			if (descOrNull != null && !added.desc().equals(descOrNull)) continue;
+			return added;
+		}
+		return null;
+	}
+
 	private static Index index(Function<String, byte[]> resource) {
 		Index built = index;
 		if (built != null) return built;
