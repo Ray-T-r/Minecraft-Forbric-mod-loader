@@ -314,10 +314,26 @@ public final class MixinFit {
 			NativeAbsentTargets.Context nativeView) {
 		ClassNode mixin = read(mixinBytes, false);
 		// Most checks need only annotation metadata. A same-mixin target also needs the body Mixin will add.
+		boolean hasMixinCode = false;
 		if (mixin.methods.stream().anyMatch(MixinFit::selfAddedCandidate)) {
 			mixin = new ClassNode();
 			new ClassReader(mixinBytes).accept(mixin, ClassReader.SKIP_FRAMES);
+			hasMixinCode = true;
 		}
+		final ClassNode initialMixin = mixin;
+		final boolean initiallyWithCode = hasMixinCode;
+		Supplier<ClassNode> mixinWithCode = new Supplier<>() {
+			private ClassNode parsed = initiallyWithCode ? initialMixin : null;
+
+			@Override
+			public ClassNode get() {
+				if (parsed == null) {
+					parsed = new ClassNode();
+					new ClassReader(mixinBytes).accept(parsed, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+				}
+				return parsed;
+			}
+		};
 		List<String> targets = mixinTargets(mixin);
 		if (targets.isEmpty()) return new Result(Verdict.FIT, List.of(), 0, 0, List.of());
 
@@ -359,8 +375,8 @@ public final class MixinFit {
 			NativeAbsentTargets.Context asked = moved == null && nativeView != null
 					&& (gameOwned || NativeAbsentTargets.inVanillaPackages(targetName))
 					? nativeView : NativeAbsentTargets.Context.NONE;
-			List<Anchor> anchors = new ArrayList<>(anchorsOf(mixin, target, targetResolver,
-					added == null ? MixinAddedMembers.View.NONE : added, declared, asked));
+			List<Anchor> anchors = new ArrayList<>(anchorsOf(mixin, mixinWithCode, target, targetResolver,
+					added == null ? MixinAddedMembers.View.NONE : added, declared, asked, gameClass));
 			// A renumbered anonymous class: every member anchor may resolve and still belong to a different class
 			// than the one vanilla compiled at that name. Soft — it forces PARTIAL, never UNFIT.
 			if (moved == null && gameOwned && MergedBaseAnonymousDrift.drifted(targetName)) {
@@ -475,8 +491,15 @@ public final class MixinFit {
 		}
 
 		/** An injector bound only to methods nothing in the game calls: soft, and bound. */
-		static Anchor neverRuns(String detail) {
-			return new Anchor("@Inject target", detail, false, true, false, true);
+		static Anchor neverRuns(String injectorDesc, String detail) {
+			return new Anchor(injectorKind(injectorDesc) + " target", detail, false, true, false, true);
+		}
+
+		private static String injectorKind(String desc) {
+			if (desc == null || desc.isEmpty()) return "@Inject";
+			int slash = desc.lastIndexOf('/');
+			int end = desc.endsWith(";") ? desc.length() - 1 : desc.length();
+			return slash >= 0 && slash + 1 < end ? "@" + desc.substring(slash + 1, end) : "@Inject";
 		}
 
 		/** An injector whose every target the mod's own platform lacks too, and which nothing requires to inject. */
@@ -504,8 +527,9 @@ public final class MixinFit {
 		}
 	}
 
-	private static List<Anchor> anchorsOf(ClassNode mixin, ClassNode target, Function<String, byte[]> resolver,
-			MixinAddedMembers.View added, String declared, NativeAbsentTargets.Context nativeView) {
+	private static List<Anchor> anchorsOf(ClassNode mixin, Supplier<ClassNode> mixinWithCode, ClassNode target,
+			Function<String, byte[]> resolver, MixinAddedMembers.View added, String declared,
+			NativeAbsentTargets.Context nativeView, java.util.function.Predicate<String> gameClass) {
 		ClassNode injectionTarget = withSelfAddedMethods(mixin, target);
 		// The target again with its local variable tables, read once and only if an injector needs it.
 		Supplier<ClassNode> withLocals = new Supplier<>() {
@@ -571,7 +595,7 @@ public final class MixinFit {
 			AnnotationNode injector = injectorOf(m);
 			if (injector == null) continue;
 			int first = out.size();
-			injectorAnchors(mixin, m, injector, injectionTarget, resolver, withLocals, nativeView, out);
+			injectorAnchors(mixin, mixinWithCode, m, injector, injectionTarget, resolver, withLocals, nativeView, gameClass, out);
 			String group = groupOf(m);
 			if (group != null) {
 				for (int i = first; i < out.size(); i++) out.get(i).alternativeOf(group, m);
@@ -629,9 +653,9 @@ public final class MixinFit {
 	 * The anchors one injector names: its target selectors, then each {@code @At} point inside what they bind. Appended
 	 * to {@code out}; nothing when the injector names no selector.
 	 */
-	private static void injectorAnchors(ClassNode mixin, MethodNode m, AnnotationNode injector, ClassNode target,
-			Function<String, byte[]> resolver, Supplier<ClassNode> withLocals, NativeAbsentTargets.Context nativeView,
-			List<Anchor> out) {
+	private static void injectorAnchors(ClassNode mixin, Supplier<ClassNode> mixinWithCode, MethodNode m,
+			AnnotationNode injector, ClassNode target, Function<String, byte[]> resolver, Supplier<ClassNode> withLocals,
+			NativeAbsentTargets.Context nativeView, java.util.function.Predicate<String> gameClass, List<Anchor> out) {
 		// An injector's `method` is a list of CANDIDATE selectors, not a conjunction. Mixin's default
 		// require=1 counts matches across the whole list, so mods routinely ship alternative names to span
 		// mappings or MC versions — Iris's LevelRenderer mixin carries both `lambda$addSkyPass$0` AND
@@ -776,8 +800,8 @@ public final class MixinFit {
 		// never fires: Better Mount HUD's XP redirect in Hud.extractHotbarAndDecorations, whose vanilla caller
 		// NeoForge's HUD layers replaced, and malilib's tooltip hook in the renamed tooltip body R3 moves it to. Soft —
 		// it makes the mixin PARTIAL with the reason, never UNFIT, and no injector moves because of it.
-		String never = neverRuns(mixin, target, hits, resolver);
-		Anchor bound = never == null ? new Anchor("@Inject target", where, true) : Anchor.neverRuns(never);
+		String never = neverRuns(mixin, mixinWithCode, m, target, hits, resolver, gameClass);
+		Anchor bound = never == null ? new Anchor("@Inject target", where, true) : Anchor.neverRuns(injector.desc, never);
 		bound.injector = m;
 		out.add(bound);
 
@@ -1194,6 +1218,20 @@ public final class MixinFit {
 		return false;
 	}
 
+	/** How many points an {@code @At} of {@code kind}/{@code target}/{@code opcode} matches in {@code method}; -1 if unmodelled. */
+	static int pointCount(MethodNode method, String kind, String target, int opcode) {
+		if (method == null || method.instructions == null || kind == null) return -1;
+		return switch (kind) {
+			case "HEAD" -> method.instructions.size() > 0 ? 1 : 0;
+			case "TAIL" -> returns(method) > 0 ? 1 : 0;
+			case "RETURN" -> returns(method);
+			case "INVOKE", "INVOKE_ASSIGN", "FIELD" -> target == null || parseMember(target) == null ? -1
+					: occurrences(method, kind, target, opcode);
+			case "NEW" -> target == null || target.isEmpty() ? -1 : constructions(method, target);
+			default -> -1;
+		};
+	}
+
 	/** How many returns of its own type {@code method} has: what {@code RETURN} and {@code TAIL} look for. */
 	private static int returns(MethodNode method) {
 		int opcode = Type.getReturnType(method.desc).getOpcode(Opcodes.IRETURN);
@@ -1316,8 +1354,9 @@ public final class MixinFit {
 	 * where R3 moves malilib's tooltip hook), and the live bytes agree; null when any may run, the rule is off, or the
 	 * mod's ecosystem is unknown (a config two mods claim).
 	 */
-	private static String neverRuns(ClassNode mixin, ClassNode target, List<MethodNode> hits,
-			Function<String, byte[]> resolver) {
+	private static String neverRuns(ClassNode mixin, Supplier<ClassNode> mixinWithCode, MethodNode handler,
+			ClassNode target, List<MethodNode> hits, Function<String, byte[]> resolver,
+			java.util.function.Predicate<String> gameClass) {
 		if (!asksLiveness()) return null;
 		for (MethodNode hit : hits) {
 			if (!MergedBaseUncalledMethods.lists(hit.name, hit.desc) && !CarrierRenames.listsUncalled(target.name)) return null;
@@ -1341,6 +1380,13 @@ public final class MixinFit {
 			if (why != null && UncalledValueRelay.relays(owner.name, hit.name, hit.desc, ecosystem)) why = null;
 			if (why == null) return null;
 			String line = hit.name + " never runs: " + why;
+			if (hits.size() == 1 && owner == target) {
+				ClassNode fullMixin = mixinWithCode.get();
+				MethodNode fullHandler = fullMixin.methods == null ? null : fullMixin.methods.stream()
+						.filter(x -> x.name.equals(handler.name) && x.desc.equals(handler.desc)).findFirst().orElse(null);
+				String nativeHook = NativeHookOverrides.evidence(fullMixin, fullHandler, target, hit, ecosystem, resolver, gameClass);
+				if (nativeHook != null) line = line + "; " + nativeHook;
+			}
 			if (!dead.contains(line)) dead.add(line);
 		}
 		return dead.isEmpty() ? null : String.join("; ", dead);

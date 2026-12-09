@@ -43,7 +43,7 @@ class MixinFitLivenessTest {
 		MixinFit.Result fit = MixinFit.evaluate(redirect(HUD, HOTBAR, HAS_EXPERIENCE), resolver(Map.of(HUD, hud(false))));
 		assertEquals(MixinFit.Verdict.PARTIAL, fit.verdict(), fit.unresolved().toString());
 		assertEquals(1, fit.resolved(), "the @At member is still there");
-		assertEquals(List.of("@Inject target Hud.extractHotbarAndDecorations never runs: nothing in the game calls it; "
+		assertEquals(List.of("@Redirect target Hud.extractHotbarAndDecorations never runs: nothing in the game calls it; "
 				+ "vanilla calls it from Hud.extractRenderState"), fit.unresolved());
 		assertTrue(!fit.shouldSuppress(), "soft: reported, never dropped");
 	}

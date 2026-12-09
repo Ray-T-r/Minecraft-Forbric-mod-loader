@@ -16,8 +16,14 @@
 
 package net.forbric.kernel.mixin;
 
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+
 import org.spongepowered.asm.logging.Level;
 import org.spongepowered.asm.logging.LoggerAdapterAbstract;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfig;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 import org.spongepowered.asm.mixin.transformer.throwables.InvalidMixinException;
 
@@ -69,9 +75,51 @@ final class ForbricMixinLogger extends LoggerAdapterAbstract {
 		}
 	}
 
+	/** A prepare/validation failure Mixin logged at ERROR/FATAL while carrying an {@link IMixinInfo}. */
+	record PrepareError(String config, String mixin, String exceptionType, String message, String detail) { }
+
+	/** A generic ERROR/FATAL with a throwable that carried no {@link IMixinInfo} (MixinConfig's {@code catch (Exception)}). */
+	record GenericError(String rendered, String exceptionType, String detail) { }
+
+	private static final Map<String, PrepareError> PREPARE_ERRORS = new ConcurrentHashMap<>();
+	private static final List<GenericError> GENERIC_ERRORS = new CopyOnWriteArrayList<>();
+
+	static void reset() {
+		PREPARE_ERRORS.clear();
+		GENERIC_ERRORS.clear();
+	}
+
+	static List<PrepareError> prepareErrors() {
+		return List.copyOf(PREPARE_ERRORS.values());
+	}
+
+	static PrepareError prepareError(String config, String mixin) {
+		return config == null || mixin == null ? null : PREPARE_ERRORS.get(config + ":" + mixin);
+	}
+
+	/** Best matching generic ERROR for {@code config}:{@code mixin}, or null when none mentions it. */
+	static GenericError genericErrorFor(String config, String mixin) {
+		if (GENERIC_ERRORS.isEmpty() || mixin == null) return null;
+		String simple = mixin.substring(mixin.lastIndexOf('.') + 1);
+		for (GenericError err : GENERIC_ERRORS) {
+			if (err.rendered().contains(mixin) || err.detail().contains(mixin)
+					|| (config != null && err.rendered().contains(config) && err.rendered().contains(simple))) {
+				return err;
+			}
+		}
+		return null;
+	}
+
+	static GenericError anyGenericError() {
+		return GENERIC_ERRORS.isEmpty() ? null : GENERIC_ERRORS.getFirst();
+	}
+
 	@Override
 	public void log(Level level, String message, Throwable t) {
 		String rendered = prefix(message);
+		if ((level == Level.ERROR || level == Level.FATAL) && t != null) {
+			captureError(rendered, t);
+		}
 
 		if (supersededFailure(level, t)) {
 			ForbricLog.debug(rendered + ": " + t);
@@ -85,6 +133,33 @@ final class ForbricMixinLogger extends LoggerAdapterAbstract {
 			// default console but retain the stack trace under -Dforbric.debug.
 			default -> ForbricLog.debug(rendered + ": " + t);
 		}
+	}
+
+	private static void captureError(String rendered, Throwable t) {
+		InvalidMixinException invalid = unwrapInvalidMixin(t);
+		if (invalid != null && invalid.getMixin() != null) {
+			IMixinInfo info = invalid.getMixin();
+			IMixinConfig config = info.getConfig();
+			String configName = config == null ? null : config.getName();
+			String mixinName = info.getClassName();
+			if (configName != null && mixinName != null) {
+				PREPARE_ERRORS.putIfAbsent(configName + ":" + mixinName,
+						new PrepareError(configName, mixinName, t.getClass().getSimpleName(),
+								t.getMessage() == null ? "" : t.getMessage(), t.toString()));
+				return;
+			}
+		}
+		if (GENERIC_ERRORS.size() < 64) {
+			GENERIC_ERRORS.add(new GenericError(rendered, t.getClass().getSimpleName(), t.toString()));
+		}
+	}
+
+	private static InvalidMixinException unwrapInvalidMixin(Throwable t) {
+		Throwable cur = t;
+		for (int depth = 0; cur != null && depth < 8; depth++, cur = cur.getCause()) {
+			if (cur instanceof InvalidMixinException invalid) return invalid;
+		}
+		return null;
 	}
 
 	/**

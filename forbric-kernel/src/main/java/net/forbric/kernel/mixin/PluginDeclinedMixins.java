@@ -73,8 +73,30 @@ public final class PluginDeclinedMixins {
 	private static final List<Pending> PENDING = java.util.Collections.synchronizedList(new ArrayList<>());
 	/** Dotted plugin class name → the instance Mixin built. */
 	private static final Map<String, Object> PLUGINS = new ConcurrentHashMap<>();
+	/** Mixin config name → its declared plugin class name, when the config declares one. */
+	private static final Map<String, String> CONFIG_PLUGINS = new ConcurrentHashMap<>();
 
 	private PluginDeclinedMixins() {
+	}
+
+	/** Remembers the plugin class declared by {@code configName}, read from its original JSON. */
+	static void rememberConfigPlugin(String configName, String pluginClass) {
+		if (configName != null && pluginClass != null && !pluginClass.isBlank()) {
+			CONFIG_PLUGINS.put(configName, pluginClass.trim());
+		}
+	}
+
+	/** Whether {@code configName}'s captured plugin explicitly declines {@code mixinClass} for every target in {@code targets}. */
+	static boolean declinesAll(String configName, String mixinClass, List<String> targets) {
+		if (!enabled() || configName == null || mixinClass == null || targets == null || targets.isEmpty()) return false;
+		String pluginClass = CONFIG_PLUGINS.get(configName);
+		if (pluginClass == null) return false;
+		Object plugin = PLUGINS.get(pluginClass);
+		if (plugin == null) return false;
+		for (String target : targets) {
+			if (!Boolean.FALSE.equals(askThePlugin(plugin, pluginClass, mixinClass, target))) return false;
+		}
+		return true;
 	}
 
 	static boolean enabled() {
@@ -200,14 +222,18 @@ public final class PluginDeclinedMixins {
 	 */
 	private static Boolean askThePlugin(Pending p, String target) {
 		Object plugin = PLUGINS.get(p.pluginClass());
+		return askThePlugin(plugin, p.pluginClass(), p.mixinClass(), target);
+	}
+
+	private static Boolean askThePlugin(Object plugin, String pluginClass, String mixinClass, String target) {
 		if (plugin == null) return null;
 		try {
 			Method m = plugin.getClass().getMethod("shouldApplyMixin", String.class, String.class);
-			Object answer = m.invoke(plugin, target, p.mixinClass());
+			Object answer = m.invoke(plugin, target, mixinClass);
 			return answer instanceof Boolean b ? b : null;
 		} catch (Throwable noAnswer) {
 			Caught.warn(noAnswer, "[Forbric/Mixin] could not ask %s about %s; the decline stays attributed",
-					p.pluginClass(), p.mixinClass());
+					pluginClass, mixinClass);
 			return null;
 		}
 	}
@@ -221,5 +247,6 @@ public final class PluginDeclinedMixins {
 	static void reset() {
 		PENDING.clear();
 		PLUGINS.clear();
+		CONFIG_PLUGINS.clear();
 	}
 }

@@ -16,13 +16,17 @@ public final class MixinCompatibility {
 	private MixinCompatibility() { }
 
 	/** Every new loader session re-reads its own original declarations. */
-	public static void reset() { ORIGINAL_REQUIRED.clear(); WARNED_INJECTIONS.clear(); FinalMixinApplications.reset(); SupersededMixins.reset(); }
+	public static void reset() { ORIGINAL_REQUIRED.clear(); WARNED_INJECTIONS.clear(); ForbricMixinLogger.reset(); FinalMixinApplications.reset(); SupersededMixins.reset(); }
 
 	/** Keep the mod's declaration before Forbric relaxes required=true in the bytes handed to Mixin. */
 	static void rememberOriginalConfig(String config, byte[] bytes) {
 		try {
 			var parsed = MixinConfigJson.parse(bytes);
 			ORIGINAL_REQUIRED.put(config, Boolean.TRUE.equals(parsed.get(java.util.List.of("required"))));
+			Object plugin = parsed.get(java.util.List.of("plugin"));
+			if (plugin instanceof String pluginClass && !pluginClass.isBlank()) {
+				PluginDeclinedMixins.rememberConfigPlugin(config, pluginClass);
+			}
 			FinalMixinApplications.config(config, parsed);
 		} catch (RuntimeException invalid) {
 			// Mixin reports an unreadable config; diagnostics must not prevent that report.

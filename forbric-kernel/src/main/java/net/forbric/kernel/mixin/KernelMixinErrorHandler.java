@@ -97,4 +97,26 @@ public final class KernelMixinErrorHandler implements IMixinErrorHandler {
 		}
 		if (replacement != null) SupersededMixins.awaitProof(configName, mixinName);
 	}
+
+	/**
+	 * Records a mixin that failed during {@code MixinConfig}'s prepare/validation phase on a relaxed config (where
+	 * Mixin catches and logs the exception without invoking {@link #onPrepareError}). Keeps {@code required=false} so
+	 * newly surfaced prepare losses mark the mod row without turning into continue/quit prompts on packs that already
+	 * run, while preserving the config's original {@code required} declaration in evidence.
+	 */
+	static void recordPrepareAudit(String configName, String mixinName, String exceptionType, String errorDetail,
+			boolean confirmed) {
+		String cause = exceptionType == null || exceptionType.isEmpty() ? "" : " (" + exceptionType + ")";
+		String replacement = SupersededMixins.replacementFor(mixinName);
+		boolean originalRequired = MixinCompatibility.required(configName, false);
+		String detail = "its mixin " + mixinName + " failed to prepare" + cause;
+		java.util.List<String> evidence = new java.util.ArrayList<>();
+		evidence.add("failed to prepare");
+		if (errorDetail != null && !errorDetail.isEmpty()) evidence.add(errorDetail);
+		evidence.add("config required=" + originalRequired);
+		MixinCompatibility.record(configName, mixinName, detail,
+				confirmed ? CompatibilityFinding.Confidence.CONFIRMED : CompatibilityFinding.Confidence.SUSPECTED,
+				false, java.util.List.copyOf(evidence));
+		if (replacement != null) SupersededMixins.awaitProof(configName, mixinName);
+	}
 }
