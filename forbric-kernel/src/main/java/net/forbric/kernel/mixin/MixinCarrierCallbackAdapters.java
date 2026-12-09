@@ -94,6 +94,8 @@ public final class MixinCarrierCallbackAdapters {
             MixinFit.Member member=wrapped(handler,at,source);
             if(member==null)continue;
             String spelled=MixinFit.asString(MixinFit.value(at,"target"));
+            List<String> selectors=MixinFit.stringList(MixinFit.value(injector,"method"));
+            if(selectors.size()==1&&MixinOverloadPin.destination(mixin,handler,selectors.getFirst(),target,references)!=null)continue;
             MethodNode host=MixinTargetSelectors.one(handler,target);if(host==null||MixinFit.containsMember(host,spelled))continue;
             List<MethodInsnNode> calls=new ArrayList<>();
             for(var instruction:host.instructions)if(instruction instanceof MethodInsnNode call&&pureDelegate(call,member,targets))calls.add(call);

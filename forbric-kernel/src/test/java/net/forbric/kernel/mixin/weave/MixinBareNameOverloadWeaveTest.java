@@ -57,10 +57,10 @@ class MixinBareNameOverloadWeaveTest {
 	}
 
 	@Test void wrapOperationModifyArgAndAnchorDependentInjectPinToVanillasOverload() throws Exception {
-		assertEquals("lit:amber!+wrapped [carrier:amber:carrier:3, wrap:amber, modifyArg:amber, inject, ping:amber!]",
+		assertEquals("lit:amber!+wrapped [carrier:amber:carrier:3, modifyArg:amber, inject, wrap:amber!, ping:amber!]",
 				resultLine(pinned), pinned.describe());
 		assertEquals(List.of(), pinned.findings(), "MixinFit and FinalMixinApplications must report zero findings: " + pinned.findings());
-		assertTrue(pinned.printed("pinned to signal" + VANILLA), pinned.describe());
+		assertTrue(pinned.printed("flare$wrapPing selects signal by name") && pinned.printed("pinned to signal" + VANILLA), pinned.describe());
 		WeaveHarness.assertWovenAndVerified(pinned, TARGET, fixture);
 	}
 
