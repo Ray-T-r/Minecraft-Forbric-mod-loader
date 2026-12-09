@@ -108,7 +108,7 @@ public final class KernelGuestMixinAdapter {
 	 * after this verdict, so "never runs" here can be said of an injector that will land on a body that runs.
 	 */
 	private record Handed(String configName, String pkg, String mixin, Function<String, byte[]> resource, MixinAddedMembers.View added,
-			NativeAbsentTargets.Context nativeView, MixinFit.Result kept) {
+			NativeAbsentTargets.Context nativeView, MixinFit.Result kept, Map<String, String> movedTargets) {
 	}
 
 	/** Internal mixin name → its config-time PARTIAL verdict, until the mixin is handed to Mixin. */
@@ -128,7 +128,7 @@ public final class KernelGuestMixinAdapter {
 		try {
 			byte[] bytes = bytesOf(node);
 			MixinFit.Result fit = MixinFit.evaluate(bytes, handed.resource(), net.forbric.kernel.classloading.DelegationPolicy::alwaysGame,
-					handed.added(), handed.nativeView());
+					handed.added(), handed.nativeView(), handed.movedTargets());
 			List<String> landed = new ArrayList<>();
 			for (String missing : handed.kept().unresolved()) if (!fit.unresolved().contains(missing)) landed.add(missing);
 			// An injector still without its anchor can have nothing left to do: the class the pipeline will define for its
@@ -138,7 +138,7 @@ public final class KernelGuestMixinAdapter {
 			Map<String, String> replaced = fit.verdict() == MixinFit.Verdict.FIT ? Map.of() : replacedAsDefined(node);
 			boolean answered = !replaced.isEmpty() && MixinFit.evaluate(net.forbric.kernel.transform.GuestInjectorPruner.without(bytes,
 					List.copyOf(replaced.keySet())), handed.resource(), net.forbric.kernel.classloading.DelegationPolicy::alwaysGame,
-					handed.added(), handed.nativeView()).verdict() == MixinFit.Verdict.FIT;
+					handed.added(), handed.nativeView(), handed.movedTargets()).verdict() == MixinFit.Verdict.FIT;
 			if (landed.isEmpty() && !answered) return;
 			String key = handed.configName() + ":" + handed.mixin();
 			boolean fits = fit.verdict() == MixinFit.Verdict.FIT || answered;
@@ -231,10 +231,18 @@ public final class KernelGuestMixinAdapter {
 		return writer.toByteArray();
 	}
 
-	private static void handed(String configName, String pkg, String mixin, Function<String, byte[]> resource, MixinAddedMembers.View added,
-			NativeAbsentTargets.Context nativeView, MixinFit.Result kept) {
+	private static void handed(String configName, String pkg, String mixin, byte[] preRetargetBytes, Function<String, byte[]> resource,
+			MixinAddedMembers.View added, NativeAbsentTargets.Context nativeView, MixinFit.Result kept) {
 		if (configName == null || pkg == null || mixin == null || kept == null) return;
-		HANDED.put(pkg.replace('.', '/') + "/" + mixin.replace('.', '/'), new Handed(configName, pkg, mixin, resource, added, nativeView, kept));
+		String internalName = pkg.replace('.', '/') + "/" + mixin.replace('.', '/');
+		Map<String, String> movedTargets = new LinkedHashMap<>();
+		if (preRetargetBytes != null && resource != null) {
+			for (String declared : MixinFit.mixinTargets(MixinFit.parse(preRetargetBytes))) {
+				String moved = MixinAnonymousRetarget.home(internalName, declared, name -> resource.apply(name + ".class") != null);
+				if (moved != null) movedTargets.put(moved, declared);
+			}
+		}
+		HANDED.put(internalName, new Handed(configName, pkg, mixin, resource, added, nativeView, kept, Map.copyOf(movedTargets)));
 	}
 
 	/** Records one, keyed so the same mixin evaluated twice counts once. */
@@ -338,7 +346,7 @@ public final class KernelGuestMixinAdapter {
 				suspectDrift(config.configName(), config.pkg(), mixin, null, classBytes, config.required(), fit);
 				notePartial(config.configName(), mixin, fit);
 				preflight(config.configName(), config.pkg(), mixin, null, classBytes, config.required(), fit.reason(), fit.unresolved());
-				handed(config.configName(), config.pkg(), mixin, resource, added, config.nativeView(), fit);
+				handed(config.configName(), config.pkg(), mixin, judged, resource, added, config.nativeView(), fit);
 			} else {
 				// Selected by Mixin already, so not left out: the final class says which of its injectors attached nowhere.
 				preflight(config.configName(), config.pkg(), mixin, null, classBytes, config.required(), fit.reason(), fit.unresolved());
@@ -720,7 +728,7 @@ public final class KernelGuestMixinAdapter {
 						suspectDrift(configName, pkg, mixin, pluginClass, classBytes, required, kept);
 						notePartial(configName, mixin, kept);
 						preflight(configName, pkg, mixin, pluginClass, classBytes, required, kept.reason(), kept.unresolved());
-						handed(configName, pkg, mixin, resource, added, nativeView, kept);
+						handed(configName, pkg, mixin, judged, resource, added, nativeView, kept);
 						ForbricLog.info("[Forbric/Mixin] guest mixin %s:%s applies only partially on this base "
 								+ "— %s (kept; -Dforbric.mixinFit=strict drops these%s)", MixinConfigOwners.describe(configName), mixin,
 								kept.reason(), rejectionNote(kept));
@@ -816,7 +824,7 @@ public final class KernelGuestMixinAdapter {
 			notePartial(configName, mixin, after);
 			suspectDrift(configName, pkg, mixin, pluginClass, classBytes, required, after);
 			preflight(configName, pkg, mixin, pluginClass, classBytes, required, after.reason(), after.unresolved());
-			handed(configName, pkg, mixin, resource, added, nativeView, after);
+			handed(configName, pkg, mixin, adoption.rewritten(), resource, added, nativeView, after);
 			ForbricLog.info("[Forbric/Mixin] guest mixin %s:%s still applies only partially — %s%s",
 					MixinConfigOwners.describe(configName), mixin, after.reason(), rejectionNote(after));
 		}

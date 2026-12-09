@@ -580,7 +580,7 @@ class MixinFitTest {
 		assertTrue(!r.shouldSuppress(), "PARTIAL is kept by default");
 
 		// With NO other anchor at all it is still PARTIAL: a soft miss can never make a mixin UNFIT.
-		MixinFit.Result alone = MixinFit.evaluate(shadowlessMixin(relocated), name -> (relocated + ".class").equals(name) ? withRun(relocated) : null);
+		MixinFit.Result alone = MixinFit.evaluate(fieldOnlyMixin(relocated), name -> (relocated + ".class").equals(name) ? withRun(relocated) : null);
 		assertEquals(MixinFit.Verdict.PARTIAL, alone.verdict(), alone.unresolved().toString());
 
 		// A capture-only drift (chat_heads' ChatComponent$1) is not flagged.
@@ -589,6 +589,116 @@ class MixinFitTest {
 		// And another mod's class of a drifted-looking name is not the game's: no soft anchor.
 		String foreign = "com/example/Thing$13";
 		assertEquals(MixinFit.Verdict.FIT, MixinFit.evaluate(injectRun(foreign), name -> (foreign + ".class").equals(name) ? withRun(foreign) : null, name -> false).verdict());
+	}
+
+	/**
+	 * A mixin that is only its constructor: Mixin applies it and nothing changes, on whichever class it lands. Polymer
+	 * ships two such ({@code ByteBufCodecsHolderSetMixin}) aimed at drifted codecs; a soft "@Mixin target" anchor made
+	 * each PARTIAL, a warning that "its injections bind to unrelated code" and a SUSPECTED required row — about a mixin
+	 * with no injections.
+	 */
+	@Test
+	void aMixinThatAddsNothingIsNotFlaggedOnADriftedTarget() {
+		String relocated = "net/minecraft/network/codec/ByteBufCodecs$13";
+		MixinFit.Result empty = MixinFit.evaluate(constructorOnlyMixin(relocated),
+				name -> (relocated + ".class").equals(name) ? withRun(relocated) : null);
+		assertEquals(MixinFit.Verdict.FIT, empty.verdict(), empty.unresolved().toString());
+		MixinFit.Result bare = MixinFit.evaluate(shadowlessMixin(relocated),
+				name -> (relocated + ".class").equals(name) ? withRun(relocated) : null);
+		assertEquals(MixinFit.Verdict.FIT, bare.verdict(), bare.unresolved().toString());
+		// Anything it adds is something that can land on the wrong class: a field, an interface, a method.
+		MixinFit.Result field = MixinFit.evaluate(fieldOnlyMixin(relocated),
+				name -> (relocated + ".class").equals(name) ? withRun(relocated) : null);
+		assertEquals(MixinFit.Verdict.PARTIAL, field.verdict(), field.unresolved().toString());
+		// Even for a Fabric mixin aimed at a RESHAPED target (no home to move to), an empty mixin still fits while a
+		// contributing one is PARTIAL.
+		String reshaped = "net/minecraft/data/recipes/RecipeProvider$Runner$1";
+		try {
+			MixinStubRebind.noteEcosystem("test/TheMixin", net.forbric.api.Ecosystem.FABRIC);
+			assertEquals(MixinFit.Verdict.FIT, MixinFit.evaluate(constructorOnlyMixin(reshaped),
+					name -> (reshaped + ".class").equals(name) ? withRun(reshaped) : null).verdict());
+			assertEquals(MixinFit.Verdict.PARTIAL, MixinFit.evaluate(injectRun(reshaped),
+					name -> (reshaped + ".class").equals(name) ? withRun(reshaped) : null).verdict());
+		} finally {
+			MixinStubRebind.forget();
+		}
+	}
+
+	/**
+	 * A NeoForge mod's mixin was compiled against NeoForge's game, this base: the class at the number it names is the
+	 * class it means, so "not the class vanilla compiled at that name" is not a finding about it.
+	 */
+	@Test
+	void aMixinCompiledAgainstThisBaseIsNotFlaggedOnARenumberedName() {
+		String relocated = "net/minecraft/network/codec/ByteBufCodecs$13";
+		try {
+			MixinStubRebind.noteEcosystem("test/TheMixin", net.forbric.api.Ecosystem.NEOFORGE);
+			MixinFit.Result r = MixinFit.evaluate(injectRun(relocated), name -> (relocated + ".class").equals(name) ? withRun(relocated) : null);
+			assertEquals(MixinFit.Verdict.FIT, r.verdict(), r.unresolved().toString());
+		} finally {
+			MixinStubRebind.forget();
+		}
+	}
+
+	/**
+	 * A Fabric mod's mixin on {@code ItemStack$1} was compiled against vanilla's optional codec, which this base compiled
+	 * at {@code $2}; the verdict is about {@code $2}, the class the rewrite will apply it to.
+	 */
+	@Test
+	void aFabricMixinOnASwappedCodecIsJudgedWhereItWillBeApplied() {
+		String declared = "net/minecraft/world/item/ItemStack$1";
+		String home = "net/minecraft/world/item/ItemStack$2";
+		try {
+			MixinStubRebind.noteEcosystem("test/TheMixin", net.forbric.api.Ecosystem.FABRIC);
+			MixinFit.Result r = MixinFit.evaluate(injectRun(declared), name -> (home + ".class").equals(name) ? withRun(home)
+					: (declared + ".class").equals(name) ? shadowlessTarget(declared) : null);
+			assertEquals(MixinFit.Verdict.FIT, r.verdict(), r.unresolved().toString());
+		} finally {
+			MixinStubRebind.forget();
+		}
+	}
+
+	/** A mixin whose only member is its constructor, as javac compiles an empty abstract class. */
+	private static byte[] constructorOnlyMixin(String target) {
+		org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+		cw.visit(org.objectweb.asm.Opcodes.V21, org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_ABSTRACT,
+				"test/TheMixin", null, "java/lang/Object", null);
+		org.objectweb.asm.AnnotationVisitor mixin = cw.visitAnnotation("Lorg/spongepowered/asm/mixin/Mixin;", false);
+		org.objectweb.asm.AnnotationVisitor targets = mixin.visitArray("targets");
+		targets.visit(null, target);
+		targets.visitEnd();
+		mixin.visitEnd();
+		org.objectweb.asm.MethodVisitor init = cw.visitMethod(org.objectweb.asm.Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		init.visitCode();
+		init.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
+		init.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		init.visitInsn(org.objectweb.asm.Opcodes.RETURN);
+		init.visitMaxs(0, 0);
+		init.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	/** A mixin that adds one field and nothing else: no anchor, but something that lands on whichever class it targets. */
+	private static byte[] fieldOnlyMixin(String target) {
+		org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+		cw.visit(org.objectweb.asm.Opcodes.V21, org.objectweb.asm.Opcodes.ACC_PUBLIC, "test/TheMixin", null, "java/lang/Object", null);
+		org.objectweb.asm.AnnotationVisitor mixin = cw.visitAnnotation("Lorg/spongepowered/asm/mixin/Mixin;", false);
+		org.objectweb.asm.AnnotationVisitor targets = mixin.visitArray("targets");
+		targets.visit(null, target);
+		targets.visitEnd();
+		mixin.visitEnd();
+		cw.visitField(org.objectweb.asm.Opcodes.ACC_PRIVATE, "added", "I", null, null).visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	/** A target class without the {@code run} method {@link #injectRun} injects into. */
+	private static byte[] shadowlessTarget(String name) {
+		org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+		cw.visit(org.objectweb.asm.Opcodes.V21, org.objectweb.asm.Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+		cw.visitEnd();
+		return cw.toByteArray();
 	}
 
 	/** A mixin with no members at all — only the @Mixin annotation. */

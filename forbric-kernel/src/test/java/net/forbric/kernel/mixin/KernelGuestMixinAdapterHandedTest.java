@@ -40,6 +40,8 @@ class KernelGuestMixinAdapterHandedTest {
 		PluginDeclinedMixins.reset();
 		MixinCompatibility.reset();
 		CompatibilityFindings.reset();
+		MixinConfigOwners.reset();
+		MixinStubRebind.forget();
 	}
 
 	private static ClassNode target() {
@@ -240,5 +242,97 @@ class KernelGuestMixinAdapterHandedTest {
 		} finally {
 			System.clearProperty(KernelGuestMixinAdapter.LATE_PROPERTY);
 		}
+	}
+
+	private static ClassNode anonymousTarget(String internalName, String... methods) {
+		ClassNode node = new ClassNode();
+		node.version = Opcodes.V21;
+		node.access = Opcodes.ACC_PUBLIC;
+		node.name = internalName;
+		node.superName = "java/lang/Object";
+		for (String name : methods) {
+			MethodNode method = new MethodNode(Opcodes.ACC_PUBLIC, name, "()V", null, null);
+			method.instructions.add(new InsnNode(Opcodes.RETURN));
+			node.methods.add(method);
+		}
+		return node;
+	}
+
+	private static ClassNode anonymousMixin(String pkg, String simpleName, String targetInternalName) {
+		ClassNode node = new ClassNode();
+		node.version = Opcodes.V21;
+		node.access = Opcodes.ACC_PUBLIC;
+		node.name = pkg + "/" + simpleName;
+		node.superName = "java/lang/Object";
+		AnnotationNode type = new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
+		type.values = new ArrayList<>(List.of("targets", new ArrayList<>(List.of(targetInternalName))));
+		node.invisibleAnnotations = new ArrayList<>(List.of(type));
+		node.methods.add(handler("onEncode", "encode"));
+		node.methods.add(handler("onGone", "gone"));
+		return node;
+	}
+
+	/**
+	 * A Fabric mixin targeting a swapped anonymous class ({@code ItemStack$1 -> $2}) that was PARTIAL at config time has
+	 * already been retargeted to {@code $2} by {@code ForbricMixinService.getClassNode} before {@code judgeAsHanded} runs.
+	 * Re-applying {@code MixinAnonymousRetarget.home} there would bounce {@code $2} back to {@code $1}, changing the missing
+	 * anchor's owner or resolving it against the wrong class and falsely withdrawing the PARTIAL verdict.
+	 */
+	@Test void aRetargetedAnonymousMixinStillMissingAnAnchorIsNotDoubleRetargetedOrWithdrawn() {
+		String config = "handed-anon-still.mixins.json", pkg = "net/example/anonstill", name = "AnonStillMixin";
+		String vanillaTarget = "net/minecraft/world/item/ItemStack$1", baseHome = "net/minecraft/world/item/ItemStack$2";
+		MixinConfigOwners.publish(List.of(new MixinConfigOwners.Owned(config, "anonstill", net.forbric.api.Ecosystem.FABRIC)));
+		ClassNode mixin = anonymousMixin(pkg, name, vanillaTarget);
+		Map<String, byte[]> classes = new HashMap<>();
+		// On this base $2 is where vanilla's $1 moved (has encode, lacks gone); $1 is the swapped class (has both).
+		classes.put(baseHome + ".class", bytes(anonymousTarget(baseHome, "encode", "carried")));
+		classes.put(vanillaTarget + ".class", bytes(anonymousTarget(vanillaTarget, "encode", "gone")));
+		classes.put(mixin.name + ".class", bytes(mixin));
+		byte[] json = ("{\"package\":\"" + pkg.replace('/', '.') + "\",\"required\":true,\"mixins\":[\"" + name + "\"]}")
+				.getBytes(StandardCharsets.UTF_8);
+
+		assertEquals(List.of(), KernelGuestMixinAdapter.unfitMixins(config, json, classes::get));
+		assertTrue(KernelGuestMixinAdapter.partiallyApplied().contains(config + ":" + name), "partial at config time on $2");
+		assertEquals(CompatibilityFinding.Confidence.SUSPECTED, row(config, pkg, name).confidence());
+
+		// As ForbricMixinService.getClassNode hands the node over: @Mixin(targets) is already rewritten to $2.
+		assertEquals(1, MixinAnonymousRetarget.retarget(mixin, binary -> classes.containsKey(binary.replace('.', '/') + ".class")));
+		KernelGuestMixinAdapter.judgeAsHanded(mixin);
+
+		assertTrue(KernelGuestMixinAdapter.partiallyApplied().contains(config + ":" + name),
+				"must stay partial on $2 rather than bouncing back to $1 and withdrawing missing anchors");
+		assertEquals(CompatibilityFinding.Confidence.SUSPECTED, row(config, pkg, name).confidence(),
+				CompatibilityFindings.all().toString());
+	}
+
+	/**
+	 * The positive half: when an adapter actually repairs the missing anchor on the retargeted home ({@code $2}, where
+	 * {@code carried} exists and {@code $1} lacks it), {@code judgeAsHanded} evaluates on {@code $2} without bouncing back
+	 * to {@code $1} and without adding a spurious drifted-target soft anchor for {@code $2}, so PARTIAL resolves to FIT.
+	 */
+	@Test void aRetargetedAnonymousMixinWhoseMissingAnchorMovesOnItsNewHomeResolves() {
+		String config = "handed-anon-moved.mixins.json", pkg = "net/example/anonmoved", name = "AnonMovedMixin";
+		String vanillaTarget = "net/minecraft/world/item/ItemStack$1", baseHome = "net/minecraft/world/item/ItemStack$2";
+		MixinConfigOwners.publish(List.of(new MixinConfigOwners.Owned(config, "anonmoved", net.forbric.api.Ecosystem.FABRIC)));
+		ClassNode mixin = anonymousMixin(pkg, name, vanillaTarget);
+		Map<String, byte[]> classes = new HashMap<>();
+		classes.put(baseHome + ".class", bytes(anonymousTarget(baseHome, "encode", "carried")));
+		classes.put(vanillaTarget + ".class", bytes(anonymousTarget(vanillaTarget, "encode")));
+		classes.put(mixin.name + ".class", bytes(mixin));
+		byte[] json = ("{\"package\":\"" + pkg.replace('/', '.') + "\",\"required\":true,\"mixins\":[\"" + name + "\"]}")
+				.getBytes(StandardCharsets.UTF_8);
+
+		assertEquals(List.of(), KernelGuestMixinAdapter.unfitMixins(config, json, classes::get));
+		assertTrue(KernelGuestMixinAdapter.partiallyApplied().contains(config + ":" + name));
+
+		assertEquals(1, MixinAnonymousRetarget.retarget(mixin, binary -> classes.containsKey(binary.replace('.', '/') + ".class")));
+		AnnotationNode inject = MixinFit.injectorOf(mixin.methods.stream().filter(m -> m.name.equals("onGone")).findFirst().orElseThrow());
+		inject.values.set(inject.values.indexOf("method") + 1, new ArrayList<>(List.of("carried")));
+		KernelGuestMixinAdapter.judgeAsHanded(mixin);
+
+		assertFalse(KernelGuestMixinAdapter.partiallyApplied().contains(config + ":" + name),
+				"repaired on $2, the mixin fits as handed to Mixin");
+		assertEquals(CompatibilityFinding.Confidence.RESOLVED, row(config, pkg, name).confidence(),
+				CompatibilityFindings.all().toString());
 	}
 }

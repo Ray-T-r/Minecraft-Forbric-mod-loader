@@ -314,6 +314,19 @@ public final class MixinFit {
 	public static Result evaluate(byte[] mixinBytes, Function<String, byte[]> targetResolver,
 			java.util.function.Predicate<String> gameClass, MixinAddedMembers.View added,
 			NativeAbsentTargets.Context nativeView) {
+		return evaluate(mixinBytes, targetResolver, gameClass, added, nativeView, null);
+	}
+
+	/**
+	 * As {@link #evaluate(byte[], Function, java.util.function.Predicate, MixinAddedMembers.View, NativeAbsentTargets.Context)},
+	 * with {@code alreadyMoved} non-null when {@link MixinAnonymousRetarget#retarget} has already rewritten the mixin's
+	 * {@code @Mixin} targets (mapping each moved base target back to the vanilla target it replaced): anonymous
+	 * retargeting is not applied a second time, and targets already moved are neither re-asked of {@code nativeView}
+	 * nor flagged as unmoved drifted names.
+	 */
+	static Result evaluate(byte[] mixinBytes, Function<String, byte[]> targetResolver,
+			java.util.function.Predicate<String> gameClass, MixinAddedMembers.View added,
+			NativeAbsentTargets.Context nativeView, Map<String, String> alreadyMoved) {
 		ClassNode mixin = read(mixinBytes, false);
 		// Most checks need only annotation metadata. A same-mixin target also needs the body Mixin will add: read it when
 		// an injector can name a method this mixin merges, and, as since such targets were first judged, whenever the
@@ -340,12 +353,18 @@ public final class MixinFit {
 		// Injectors Mixin will reject outright, by the first target that shows it, and those some target binds as written.
 		Map<MethodNode, String> rejectedIn = new java.util.LinkedHashMap<>();
 		Set<MethodNode> boundIn = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-		for (String declared : targets) {
+		for (String targetEntry : targets) {
 			// The same move MixinAnonymousRetarget will make to the @Mixin annotation. Judged here too, because a
 			// verdict about the class the mixin will NOT be applied to is worse than no verdict: Polymer's two
 			// ByteBufCodecs mixins were suppressed as UNFIT for anchors that resolve perfectly in their real home.
-			String moved = MixinAnonymousRetarget.home(declared, name -> targetResolver.apply(name + ".class") != null);
-			String targetName = moved != null ? moved : declared;
+			// Never repeated when alreadyMoved is supplied (judgeAsHanded reads the node after retarget() ran).
+			String moved = alreadyMoved == null
+					? MixinAnonymousRetarget.home(mixin.name, targetEntry, name -> targetResolver.apply(name + ".class") != null)
+					: null;
+			boolean anonymousMoved = moved != null || (alreadyMoved != null && alreadyMoved.containsKey(targetEntry));
+			String declared = moved != null ? targetEntry
+					: alreadyMoved != null ? alreadyMoved.getOrDefault(targetEntry, targetEntry) : targetEntry;
+			String targetName = moved != null ? moved : targetEntry;
 			byte[] targetBytes = targetResolver.apply(targetName + ".class");
 			// Not a class we can see (JDK, a mixin-generated type): nothing to prove, assume it fits.
 			if (targetBytes == null) continue;
@@ -362,14 +381,17 @@ public final class MixinFit {
 			// Minecraft's own libraries are (brigadier, DataFixerUpper): the kernel loads them beside the game rather than
 			// as game classes, so they are not game-owned here, and NativeAbsentTargets answers for exactly the library
 			// jars every platform loads, by the jar that serves the class.
-			NativeAbsentTargets.Context asked = moved == null && nativeView != null
+			NativeAbsentTargets.Context asked = !anonymousMoved && nativeView != null
 					&& (gameOwned || NativeAbsentTargets.inVanillaPackages(targetName))
 					? nativeView : NativeAbsentTargets.Context.NONE;
 			List<Anchor> anchors = new ArrayList<>(anchorsOf(mixin, target, targetResolver,
 					added == null ? MixinAddedMembers.View.NONE : added, declared, asked));
 			// A renumbered anonymous class: every member anchor may resolve and still belong to a different class
-			// than the one vanilla compiled at that name. Soft — it forces PARTIAL, never UNFIT.
-			if (moved == null && gameOwned && MergedBaseAnonymousDrift.drifted(targetName)) {
+			// than the one vanilla compiled at that name. Soft — it forces PARTIAL, never UNFIT. Not for a mixin built
+			// against this base's own numbers (a NeoForge mod's), whose class that name is, nor for one that adds
+			// nothing: applied anywhere, it changes nothing, so nothing can bind to unrelated code.
+			if (!anonymousMoved && gameOwned && MergedBaseAnonymousDrift.drifted(targetName)
+					&& !MixinAnonymousRetarget.compiledAgainstThisBase(mixin.name) && contributes(mixinBytes)) {
 				anchors.add(new Anchor("@Mixin target", targetName.substring(targetName.lastIndexOf('/') + 1)
 						+ " is not the class vanilla compiled at that name (" + MergedBaseAnonymousDrift.describe(targetName)
 						+ ")", false, true));
@@ -413,6 +435,29 @@ public final class MixinFit {
 		boolean anyHardResolved = resolved > 0 || bound > 0 || !open.isEmpty() || unresolved.size() == softMisses;
 		return new Result(anyHardResolved ? Verdict.PARTIAL : Verdict.UNFIT, unresolved, resolved, total,
 				List.copyOf(foreign), absent, softMisses, rejections(rejectedIn, boundIn), open);
+	}
+
+	/**
+	 * Whether applying the mixin changes its target at all: a method besides its constructor and static initializer, a
+	 * field, an interface, a static initializer Mixin appends to the target's, or a constructor with code besides the
+	 * call to its superclass's (an instance initializer, which Mixin merges into the target's constructors). A mixin that
+	 * is only {@code super()} — what javac compiles an empty class to — is applied as nothing, wherever it lands.
+	 */
+	static boolean contributes(byte[] mixinBytes) {
+		ClassNode mixin = read(mixinBytes, true);
+		if (mixin.interfaces != null && !mixin.interfaces.isEmpty()) return true;
+		if (mixin.fields != null && !mixin.fields.isEmpty()) return true;
+		for (MethodNode method : mixin.methods) {
+			if ("<clinit>".equals(method.name)) return true;
+			if (!"<init>".equals(method.name)) return true;
+			for (AbstractInsnNode insn : method.instructions) {
+				if (insn.getOpcode() < 0 || insn.getOpcode() == Opcodes.ALOAD || insn.getOpcode() == Opcodes.RETURN) continue;
+				if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESPECIAL && "<init>".equals(call.name)
+						&& call.owner.equals(mixin.superName)) continue;
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** The rejections, in the mixin's own order: each handler once, with whether some target binds it where it fits. */

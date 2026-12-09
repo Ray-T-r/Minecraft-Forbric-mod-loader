@@ -70,7 +70,11 @@ public final class NativeOccurrences {
 		Ecosystem ecosystem = MixinStubRebind.ecosystemOf(mixin.name);
 		if (ecosystem == null) return 0;
 		boolean anyNative = false;
-		for (String target : MixinOverloadPin.targetsOf(mixin)) anyNative |= hasNativeBody.test(ecosystem, target);
+		for (String target : MixinOverloadPin.targetsOf(mixin)) {
+			String nativeTarget = ecosystem == Ecosystem.FABRIC
+					? MixinAnonymousRetarget.nativeOwner(mixin.name, target) : target;
+			anyNative |= hasNativeBody.test(ecosystem, nativeTarget);
+		}
 		if (!anyNative) return 0;
 		int handed = 0;
 		for (MethodNode handler : mixin.methods) {

@@ -264,6 +264,8 @@ test	net.forbric.kernel.mixin.MergedBaseGateSpellingTest	aShortFreezePointThatAl
 test	net.forbric.kernel.mixin.MergedBaseGateSpellingTest	aShortLoaderPointThatAlsoNamesAnotherCallIsNotTheProtocol()	[fixture:third-party] fabric-registry-sync's released mixins: build/compat-inputs/player-loading/api/fabric-registry-sync-v0-7.1.1+c7bd5b8e9e.jar
 test	net.forbric.kernel.mixin.MergedBaseMixinCompatPinnedContractsTest	thePinnedContractPrefilterTurnsAwayOnlyWhatTheParseWould()	[fixture:third-party] build/compat-inputs/sweep90/mods/owo-lib-0.13.1+26.2.jar is not present beside this checkout or the staged one
 test	net.forbric.kernel.mixin.MixinAddedMembersTest	morecullingsShadowOfFabricRenderersMeshResolves()	[fixture:third-party] sweep90 pack absent
+test	net.forbric.kernel.mixin.MixinAnonymousRetargetStagedTest	polymersEmptyHolderSetMixinFits()	[fixture:third-party] better_leads 1.2.2 absent
+test	net.forbric.kernel.mixin.MixinAnonymousRetargetStagedTest	polymersItemCodecMixinFitsTheCodecItWasCompiledAgainstAndIsMovedThere()	[fixture:third-party] better_leads 1.2.2 absent
 test	net.forbric.kernel.mixin.MixinAtShapeTest	architecturysNaturalSpawnerRedirectIsUnwrapped()	[fixture:third-party] popular inputs absent
 test	net.forbric.kernel.mixin.MixinBlockInteractionCaptureTest	theReleasedControlsHandEachCaptureTheSlotHoldingItsNativeValue()	[fixture:third-party] real fixture required: $ROOT/forbric-kernel/build/compat-inputs/create-fly/create-fly.jar
 test	net.forbric.kernel.mixin.MixinCallbackContractsTest	GUI item / MixinGuiItemCaptureAdapter	[fixture:third-party] real fixture required: build/sweep80-mac/v020-rounds/r3/mods/itemglintrelight-fabric-26.2-0.3.0+26.2.jar
