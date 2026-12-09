@@ -25,6 +25,18 @@ public final class KernelWrapOperations {
 	public static <R> Operation<R> supplied(java.util.function.Supplier<R> nativeQuery) { return args -> nativeQuery.get(); }
 
 	/**
+	 * The original a guest's {@code @WrapMethod} gate is handed where MixinSplitBodyEdges made it the start of the pieces a
+	 * carrier split the method into: calling it notes, in {@code proceeded[0]}, that the gate lets the method run, and does
+	 * nothing else — the method's work is the pieces', which run after the gate returns unless it did not call this.
+	 */
+	public static <R> Operation<R> proceeds(boolean[] proceeded) {
+		return args -> {
+			proceeded[0] = true;
+			return null;
+		};
+	}
+
+	/**
 	 * The original of a wrapped receiver-only call ({@code state.getSoundType()}, {@code hud.nextContextualInfoState()}),
 	 * run on the receiver the handler passes: {@code original} is the next callback frame inward or the native call.
 	 */

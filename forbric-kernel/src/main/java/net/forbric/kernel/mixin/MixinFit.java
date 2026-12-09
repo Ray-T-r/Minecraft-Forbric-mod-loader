@@ -318,8 +318,9 @@ public final class MixinFit {
 		// Most checks need only annotation metadata. A same-mixin target also needs the body Mixin will add: read it when
 		// an injector can name a method this mixin merges, and, as since such targets were first judged, whenever the
 		// mixin has a @Unique one (the reread's other readers -- the mixin's own field writes -- see what they saw then).
+		// A @WrapMethod also needs its body so MixinSplitBodyEdges can tell whether it only gates its method.
 		ClassNode metadata = mixin;
-		if (mixin.methods.stream().anyMatch(m -> selfAddedCandidate(m) && (unique(m) || selectable(metadata, m.name)))) {
+		if (mixin.methods.stream().anyMatch(m -> (selfAddedCandidate(m) && (unique(m) || selectable(metadata, m.name))) || wrapsMethod(m))) {
 			mixin = new ClassNode();
 			new ClassReader(mixinBytes).accept(mixin, ClassReader.SKIP_FRAMES);
 		}
@@ -639,6 +640,12 @@ public final class MixinFit {
 			view.methods.add(copy);
 		}
 		return view;
+	}
+
+	/** Whether {@code method} is a {@code @WrapMethod} handler, whose body MixinSplitBodyEdges reads to tell whether it only gates. */
+	private static boolean wrapsMethod(MethodNode method) {
+		AnnotationNode injector = injectorOf(method);
+		return injector != null && "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;".equals(injector.desc);
 	}
 
 	/**
