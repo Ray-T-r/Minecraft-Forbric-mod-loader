@@ -836,6 +836,51 @@ class NestedCandidateSelectionTest {
 		return writer.toByteArray();
 	}
 
+	@Test void equalVersionFabricNestedCandidatesFollowFabricNestLevelAndParentPriority() throws Exception {
+		byte[] libA = fabric("lib", "1.0.0+a", Map.of(), "", Map.of("marker.txt", "copy-a".getBytes(StandardCharsets.UTF_8)));
+		byte[] libB = fabric("lib", "1.0.0+b", Map.of(), "", Map.of("marker.txt", "copy-b".getBytes(StandardCharsets.UTF_8)));
+		assertNotEquals(sha(libA), sha(libB));
+
+		// Orientation 1: aaa nests libA, zzz nests libB -> aaa wins.
+		Path dir1 = root.resolve("tie1");
+		Files.createDirectories(dir1);
+		Files.write(dir1.resolve("aaa.jar"), fabric("aaa", "1.0.0", Map.of("META-INF/jars/lib.jar", libA), "", Map.of()));
+		Files.write(dir1.resolve("zzz.jar"), fabric("zzz", "1.0.0", Map.of("META-INF/jars/lib.jar", libB), "", Map.of()));
+		DuplicateModArbiter.arbitrate(dir1, EnvType.CLIENT);
+		var plan1 = DuplicateModArbiter.currentPlan();
+		assertEquals(1, plan1.nestedFiles().size());
+		assertEquals("copy-a", new String(zip(Files.readAllBytes(plan1.nestedFiles().getFirst())).get("marker.txt"), StandardCharsets.UTF_8),
+				"aaa has higher parent priority than zzz (orientation 1)");
+
+		// Orientation 2: swap payloads so aaa nests libB and zzz nests libA -> aaa STILL wins regardless of content digest.
+		DuplicateModArbiter.reset();
+		MultiLoaderArbiter.reset();
+		Path dir2 = root.resolve("tie2");
+		Files.createDirectories(dir2);
+		Files.write(dir2.resolve("aaa.jar"), fabric("aaa", "1.0.0", Map.of("META-INF/jars/lib.jar", libB), "", Map.of()));
+		Files.write(dir2.resolve("zzz.jar"), fabric("zzz", "1.0.0", Map.of("META-INF/jars/lib.jar", libA), "", Map.of()));
+		DuplicateModArbiter.arbitrate(dir2, EnvType.CLIENT);
+		var plan2 = DuplicateModArbiter.currentPlan();
+		assertEquals(1, plan2.nestedFiles().size());
+		assertEquals("copy-b", new String(zip(Files.readAllBytes(plan2.nestedFiles().getFirst())).get("marker.txt"), StandardCharsets.UTF_8),
+				"aaa has higher parent priority than zzz even with content digests swapped (orientation 2)");
+
+		// Nest level precedes parent priority: zzz nests lib at depth 1, aaa nests mid -> lib at depth 2 -> shallower zzz wins.
+		DuplicateModArbiter.reset();
+		MultiLoaderArbiter.reset();
+		Path dir3 = root.resolve("tie3");
+		Files.createDirectories(dir3);
+		byte[] mid = fabric("mid", "1.0.0", Map.of("META-INF/jars/lib.jar", libA), "", Map.of());
+		Files.write(dir3.resolve("aaa.jar"), fabric("aaa", "1.0.0", Map.of("META-INF/jars/mid.jar", mid), "", Map.of()));
+		Files.write(dir3.resolve("zzz.jar"), fabric("zzz", "1.0.0", Map.of("META-INF/jars/lib.jar", libB), "", Map.of()));
+		DuplicateModArbiter.arbitrate(dir3, EnvType.CLIENT);
+		var plan3 = DuplicateModArbiter.currentPlan();
+		Path chosenLib = plan3.nestedFiles().stream()
+				.filter(p -> p.getFileName().toString().equals("lib.jar")).findFirst().orElseThrow();
+		assertEquals("copy-b", new String(zip(Files.readAllBytes(chosenLib)).get("marker.txt"), StandardCharsets.UTF_8),
+				"shallower nest level (depth 1 under zzz) must beat deeper nest level (depth 2 under aaa -> mid)");
+	}
+
 	private static String sha(byte[] bytes) throws Exception {
 		return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
 	}

@@ -351,9 +351,66 @@ final class ReachableCandidateSelector {
 					if (aa == null || ba == null) return aa == null ? 1 : -1;
 					version = VersionPredicate.compare(ba, aa); if (version != 0) return version;
 				}
+				// Equal-version nested Fabric candidates follow Fabric Loader's ModPrioSorter before falling back to
+				// content-digest paths: shallower nesting level first, then highest-priority parent (root first, id
+				// ascending, version descending, recursively).
+				if (family(a) == Ecosystem.FABRIC && !graph.nodes().get(a).root() && !graph.nodes().get(b).root()) {
+					int fabricTie = compareFabricTie(a, b);
+					if (fabricTie != 0) return fabricTie;
+				}
 			}
 			return a.toString().compareTo(b.toString());
 		};
+	}
+
+	private int compareFabricTie(Path a, Path b) {
+		int nest = Integer.compare(depth.getOrDefault(a, Integer.MAX_VALUE), depth.getOrDefault(b, Integer.MAX_VALUE));
+		if (nest != 0) return nest;
+		return compareFabricParents(a, b, NestedCandidateInventory.MAX_DEPTH + 2);
+	}
+
+	private int compareFabricParents(Path a, Path b, int limit) {
+		if (limit <= 0) return 0;
+		Path bestA = bestFabricParent(a, limit - 1);
+		Path bestB = bestFabricParent(b, limit - 1);
+		if (bestA == null && bestB == null) return 0;
+		if (bestA == null) return 1;
+		if (bestB == null) return -1;
+		return compareFabricNode(bestA, bestB, limit - 1);
+	}
+
+	private Path bestFabricParent(Path child, int limit) {
+		Path best = null;
+		for (Path parent : parents.getOrDefault(child, List.of())) {
+			var node = graph.nodes().get(parent);
+			if (node == null || node.excluded()) continue;
+			if (best == null || compareFabricNode(parent, best, limit) < 0) best = parent;
+		}
+		return best;
+	}
+
+	private int compareFabricNode(Path a, Path b, int limit) {
+		if (a.equals(b)) return 0;
+		boolean aRoot = graph.nodes().get(a).root();
+		boolean bRoot = graph.nodes().get(b).root();
+		if (aRoot != bRoot) return aRoot ? -1 : 1;
+		int idCmp = primaryId(a).compareTo(primaryId(b));
+		if (idCmp != 0) return idCmp;
+		int verCmp = VersionPredicate.compare(primaryVersion(b), primaryVersion(a));
+		if (verCmp != 0) return verCmp;
+		int nest = Integer.compare(depth.getOrDefault(a, Integer.MAX_VALUE), depth.getOrDefault(b, Integer.MAX_VALUE));
+		if (nest != 0 || aRoot) return nest;
+		return compareFabricParents(a, b, limit);
+	}
+
+	private String primaryId(Path path) {
+		var claim = graph.nodes().get(path).claim();
+		return claim == null || claim.modIds().isEmpty() ? "" : claim.modIds().getFirst();
+	}
+
+	private String primaryVersion(Path path) {
+		var claim = graph.nodes().get(path).claim();
+		return claim == null || claim.modIds().isEmpty() ? "0" : claim.versionOf(claim.modIds().getFirst());
 	}
 
 	/** The artifactVersion a bundling parent's JarJar metadata recorded for {@code candidate}, or null. */

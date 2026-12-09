@@ -136,16 +136,28 @@ class EntrypointResolveFailureTest {
 		assertTrue(ModCatalog.failures().isEmpty(), "the mod itself started");
 	}
 
-	/** A class that loads and is simply another type is not a failure: it stays a silent skip. */
+	/**
+	 * A class that loads and is simply another type is not a load failure: on a polymorphic non-lifecycle key it stays
+	 * a silent skip, while on a lifecycle key ({@code main}) it is still skipped without failing the mod but records a
+	 * visible non-required {@code SUSPECTED} finding so the drop is no longer silent.
+	 */
 	@Test void anEntrypointOfAnotherTypeIsStillASilentSkip() throws Exception {
 		KernelFabricLoader loader = loader();
 		register(loader, "othertype", "main", NotAnInitializer.class.getName());
+		register(loader, "polymorphic", "custom:api", NotAnInitializer.class.getName());
 		loader.freeze();
-		ModCatalog.publish(List.of(entry("othertype")));
+		ModCatalog.publish(List.of(entry("othertype"), entry("polymorphic")));
+
+		assertTrue(loader.getEntrypointContainers("custom:api", ModInitializer.class).isEmpty());
+		assertTrue(CompatibilityFindings.all().isEmpty(), "non-lifecycle polymorphic keys stay silent on type mismatch");
 
 		assertEquals(0, invokeMain(loader));
 		assertTrue(ModCatalog.failures().isEmpty());
-		assertTrue(CompatibilityFindings.all().isEmpty());
+		List<CompatibilityFinding> found = CompatibilityFindings.all();
+		assertEquals(1, found.size(), found.toString());
+		assertEquals("othertype", found.getFirst().modId());
+		assertEquals(CompatibilityFinding.Confidence.SUSPECTED, found.getFirst().confidence());
+		assertFalse(found.getFirst().required());
 	}
 
 	/** A loader whose classes named probe.* fail to define, as a class whose mixin weave threw does. */

@@ -243,7 +243,7 @@ public final class KernelDeclarationReaders {
 
 	private static List<Declarer> all() {
 		if (!CrossEcosystemDeclarations.enabled()) return List.of();
-		List<DiscoveredMod> fabric = ModPresence.fabricMods();
+		List<DiscoveredMod> fabric = ModPresence.fabricVisibleToForgeFamily();
 		if (fabric != builtFrom) {
 			synchronized (LOCK) {
 				if (fabric != builtFrom) {

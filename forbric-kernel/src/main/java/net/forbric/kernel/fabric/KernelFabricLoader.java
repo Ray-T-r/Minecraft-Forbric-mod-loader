@@ -681,11 +681,14 @@ public final class KernelFabricLoader implements FabricLoader {
 		/** Non-null for an entrypoint a mod added through the storage; it is then also the storage entry. */
 		private final EntrypointStorage.Entry added;
 
-		private volatile Object value;
+		/** Per-requested-type instance cache, matching Fabric Loader's {@code EntrypointStorage$NewEntry}. */
+		private final Map<Class<?>, Object> instances = new IdentityHashMap<>();
 		private volatile Class<?> resolvedClass;
 		private volatile EntrypointStorage.Entry storageEntry;
 		/** Whether this declaration's load failure has been said; {@link #provides} runs once per query of its key. */
 		private volatile boolean unresolvableReported;
+		/** Whether a lifecycle-key type mismatch has been logged and recorded. */
+		private volatile boolean mismatchReported;
 
 		Entrypoint(String key, KernelModContainer provider, EntrypointDecl decl) {
 			this.key = key;
@@ -723,38 +726,59 @@ public final class KernelFabricLoader implements FabricLoader {
 			if (!decl.isDefaultAdapter()) return true;
 
 			try {
-				String v = decl.value();
-				int sep = v.indexOf("::");
-
-				if (sep < 0) {
-					return type.isAssignableFrom(loadClass(v));
-				}
-
-				Class<?> owner = loadClass(v.substring(0, sep));
-				String member = v.substring(sep + 2);
-
-				for (Field field : owner.getDeclaredFields()) {
-					if (field.getName().equals(member) && Modifier.isStatic(field.getModifiers())) {
-						return type.isAssignableFrom(field.getType());
-					}
-				}
-
-				// A method reference can satisfy any functional interface; the exact shape is checked on construction.
-				// Static or instance alike, and `::<init>` names the constructors, which getDeclaredMethods never lists:
-				// leaving that out here dropped such an entrypoint before construction was ever tried.
-				for (Method method : owner.getDeclaredMethods()) {
-					if (method.getName().equals(member)) return type.isInterface();
-				}
-				if (KernelLanguageAdapters.CONSTRUCTOR.equals(member)) {
-					return type.isInterface() && owner.getDeclaredConstructors().length > 0;
-				}
-
-				return false;
+				boolean match = matchesType(type);
+				if (!match) reportLifecycleMismatch(type);
+				return match;
 			} catch (Throwable t) {
 				Caught.warn(t, "[Forbric/Fabric] %s: its '%s' entrypoint '%s' cannot be loaded here — %s",
 						provider.getMetadata().getId(), key, decl.value(), unresolvedOutcome());
 				return unresolvable(t);
 			}
+		}
+
+		private boolean matchesType(Class<?> type) throws ClassNotFoundException {
+			String v = decl.value();
+			int sep = v.indexOf("::");
+
+			if (sep < 0) {
+				return type.isAssignableFrom(loadClass(v));
+			}
+
+			Class<?> owner = loadClass(v.substring(0, sep));
+			String member = v.substring(sep + 2);
+
+			for (Field field : owner.getDeclaredFields()) {
+				if (field.getName().equals(member) && Modifier.isStatic(field.getModifiers())) {
+					return type.isAssignableFrom(field.getType());
+				}
+			}
+
+			// A method reference can satisfy any functional interface; the exact shape is checked on construction.
+			// Static or instance alike, and `::<init>` names the constructors, which getDeclaredMethods never lists:
+			// leaving that out here dropped such an entrypoint before construction was ever tried.
+			for (Method method : owner.getDeclaredMethods()) {
+				if (method.getName().equals(member)) return type.isInterface();
+			}
+			if (KernelLanguageAdapters.CONSTRUCTOR.equals(member)) {
+				return type.isInterface() && owner.getDeclaredConstructors().length > 0;
+			}
+
+			return false;
+		}
+
+		private void reportLifecycleMismatch(Class<?> type) {
+			if (!LIFECYCLE_KEYS.contains(key) || mismatchReported) return;
+			mismatchReported = true;
+			String id = provider.getMetadata().getId();
+			String expected = type == null ? "null" : type.getName();
+			ForbricLog.warn("[Forbric/Fabric] %s: its '%s' entrypoint '%s' does not match expected type %s — skipped",
+					id, key, decl.value(), expected);
+			net.forbric.api.CompatibilityFindings.record(new net.forbric.api.CompatibilityFinding(
+					"entrypoint-type:" + key + ":" + decl.value(), id, "Mod initialization",
+					"KernelFabricLoader entrypoint type check", net.forbric.api.CompatibilityFinding.Confidence.SUSPECTED,
+					false, "its '" + key + "' entrypoint " + decl.value() + " does not match expected type " + expected
+							+ ", so it was skipped",
+					List.of("key=" + key, "entrypoint=" + decl.value(), "expectedType=" + expected)));
 		}
 
 		/**
@@ -813,20 +837,19 @@ public final class KernelFabricLoader implements FabricLoader {
 				}
 			}
 
-			Object v = value;
-			if (v != null) return v;
-
 			synchronized (this) {
-				if (value != null) return value;
+				if (instances.containsKey(type)) return instances.get(type);
 
+				Object created;
 				try {
-					value = construct(type);
+					created = construct(type);
 				} catch (Throwable t) {
 					throw new RuntimeException("could not construct entrypoint '" + decl.value() + "' of mod "
 							+ provider.getMetadata().getId(), t);
 				}
 
-				return value;
+				instances.put(type, created);
+				return created;
 			}
 		}
 

@@ -79,7 +79,8 @@ class ModPresenceTest {
 	/**
 	 * The negative control. gate-m18 runs the same instance with the switch off and asserts the compatibility
 	 * branch flips back — a branch that is supposed to flip has to be shown flipping, so "off" must restore
-	 * per-ecosystem blindness completely, lists included.
+	 * per-ecosystem blindness on cross-ecosystem visibility accessors while keeping the kernel's own internal
+	 * discovered lists intact.
 	 */
 	@Test
 	void theSwitchRestoresPerEcosystemBlindness() {
@@ -89,11 +90,15 @@ class ModPresenceTest {
 		System.setProperty(ModPresence.SWITCH, "off");
 		assertFalse(ModPresence.isLoaded("sodium"));
 		assertFalse(ModPresence.isLoaded("jade"));
-		assertEquals(List.of(), ModPresence.fabricMods());
-		assertEquals(List.of(), ModPresence.forgeFamilyMods());
+		assertEquals(List.of(), ModPresence.fabricVisibleToForgeFamily());
+		assertEquals(List.of(), ModPresence.forgeFamilyVisibleToFabric());
+		assertEquals(1, ModPresence.fabricMods().size(), "internal discovery list must ignore the cross-ecosystem switch");
+		assertEquals(1, ModPresence.forgeFamilyMods().size(), "internal discovery list must ignore the cross-ecosystem switch");
 
 		System.setProperty(ModPresence.SWITCH, "on");
 		assertTrue(ModPresence.isLoaded("sodium"), "and back on again, in the same JVM");
+		assertEquals(1, ModPresence.fabricVisibleToForgeFamily().size());
+		assertEquals(1, ModPresence.forgeFamilyVisibleToFabric().size());
 	}
 
 	/**

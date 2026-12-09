@@ -401,7 +401,7 @@ public final class ForbricMixinService
 		MixinEntitySoundCallbackAdapter.adapt(node, this::mergedBaseNodeWithCode);
 		MixinHudContextAdapter.adapt(node, this::mergedBaseNodeWithCode);
 		FabricRegistryLoaderMixinAdapter.adapt(node, this::mergedBaseNodeWithCode);
-		FabricRegistryInitializationMixinAdapter.adapt(node, this::mergedBaseNode);
+		FabricRegistryInitializationMixinAdapter.adapt(node, this::mergedBaseNodeWithCode);
 		FabricFreezeHookMixinAdapter.adapt(node, this::mergedBaseNode);
 		FabricCreativePagerMixinAdapter.adapt(node, this::mergedBaseNode);
 		MixinGuiItemCaptureAdapter.adapt(node, this::mergedBaseNodeWithCode);

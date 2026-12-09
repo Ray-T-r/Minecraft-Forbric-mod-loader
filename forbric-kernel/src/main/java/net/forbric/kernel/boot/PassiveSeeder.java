@@ -398,7 +398,7 @@ public final class PassiveSeeder {
 		// The Forge-family mods that came out of another mod's jar go in beside them. See the method.
 		List<DiscoveredMod> nested = arbitratedNestedForgeFamilyMods(nestedJars, presenceIds);
 		presence.addAll(nested);
-		for (DiscoveredMod mod : ModPresence.fabricMods()) {
+		for (DiscoveredMod mod : ModPresence.fabricVisibleToForgeFamily()) {
 			if (mod.getId() != null && mod.getSource() != null && presenceIds.add(mod.getId())) presence.add(mod);
 		}
 

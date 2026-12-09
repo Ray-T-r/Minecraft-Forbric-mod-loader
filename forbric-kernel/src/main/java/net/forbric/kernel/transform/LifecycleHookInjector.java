@@ -91,14 +91,14 @@ public final class LifecycleHookInjector implements ClassTransformer {
 	static final String EARLY_FAILURE_HOOK = "onEarlyStartupFailure";
 
 	/** Fabric Loader's hook class, whose calls mods anchor on. Shipped by the kernel, parent-loaded. */
-	static final String FABRIC_HOOKS = "net/fabricmc/loader/impl/game/minecraft/Hooks";
+	public static final String FABRIC_HOOKS = "net/fabricmc/loader/impl/game/minecraft/Hooks";
 	/** {@code Hooks.startServer} / {@code Hooks.startClient}: {@code (File runDir, Object gameInstance)}. */
-	static final String FABRIC_HOOK_DESC = "(Ljava/io/File;Ljava/lang/Object;)V";
+	public static final String FABRIC_HOOK_DESC = "(Ljava/io/File;Ljava/lang/Object;)V";
 	/** {@code -Dforbric.fabricHooks=off}: emit neither Fabric hook call, exactly the bytecode from before they existed. */
 	public static final String FABRIC_HOOKS_SWITCH = "forbric.fabricHooks";
 
 	/** Whether the entries carry Fabric's {@code Hooks.startServer}/{@code startClient} calls. Read per transform. */
-	static boolean fabricHooksEnabled() {
+	public static boolean fabricHooksEnabled() {
 		return !"off".equalsIgnoreCase(System.getProperty(FABRIC_HOOKS_SWITCH, "on"));
 	}
 

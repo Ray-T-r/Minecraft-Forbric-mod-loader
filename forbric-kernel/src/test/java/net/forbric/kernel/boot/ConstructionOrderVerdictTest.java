@@ -19,8 +19,12 @@ import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
+import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
+import net.forbric.api.ModPresence;
+import net.forbric.api.UnifiedDependency;
 import net.forbric.kernel.ExpectCaught;
 import net.forbric.kernel.discovery.ModAnnotationScanner.ModClassInfo;
 
@@ -36,12 +40,16 @@ import net.forbric.kernel.discovery.ModAnnotationScanner.ModClassInfo;
  * <p>Each case below is decided by the two scripts' OWN patterns, read out of the scripts and run through
  * {@code grep -acE} as they run them, so the wording and the checks cannot drift apart.
  */
+@ResourceLock("system-properties")
 class ConstructionOrderVerdictTest {
 	@TempDir Path temporary;
 
 	@AfterEach
 	void clear() {
 		System.clearProperty(ModConstructionOrder.SWITCH);
+		System.clearProperty("forbric.crossEcosystemPresence");
+		ModPresence.publishForgeFamily(List.of());
+		ModPresence.publishFabric(List.of());
 	}
 
 	private static ModClassInfo mod(String id) {
@@ -106,13 +114,58 @@ class ConstructionOrderVerdictTest {
 		assertFalse(matchesGates(run.log()), "ordering that was switched off is not dependency order:\n" + run.log());
 	}
 
-	/** Discovery published nothing to order by (the caller already warned if that was a failure): no claim is made. */
+	/**
+	 * Discovery published nothing to order by while {@code @Mod} classes are being constructed: warns in the same
+	 * format as {@code named == 0} instead of staying silent, and does not satisfy the gates' dependency-order check.
+	 */
 	@Test
 	void noOrderToApplyMakesNoClaim() throws Exception {
 		Run run = order(List.of(mod("architectury"), mod("zzzlib")), List.of());
 
-		assertEquals(List.of(), run.lines(), run.log());
-		assertFalse(matchesGates(run.log()));
+		assertEquals(1, run.lines().size(), run.log());
+		assertFalse(run.log().contains(KernelModLoader.ORDER_APPLIED), run.log());
+		assertFalse(matchesGates(run.log()), run.log());
+	}
+
+	/**
+	 * Turning {@code -Dforbric.crossEcosystemPresence=off} hides ecosystems from each other, not from the kernel's
+	 * own discovery state: {@code publishNestedPresence} must keep top-level Forge-family mods in {@link ModPresence},
+	 * and {@code KernelModLoader.dependencyOrder()} must still compute the order and {@code dependencyAfter} wait edges.
+	 */
+	@Test
+	@SuppressWarnings("unchecked")
+	void crossEcosystemPresenceOffKeepsMetadataDependencyOrderAndEdges() throws Exception {
+		DiscoveredMod arch = new DiscoveredMod(Ecosystem.NEOFORGE, "architectury", "1.0.0", "Architectury",
+				List.of(new UnifiedDependency("zzzlib", "*", true, UnifiedDependency.Ordering.AFTER, UnifiedDependency.SideScope.BOTH)),
+				List.of(), null, "architectury.jar");
+		DiscoveredMod zzz = new DiscoveredMod(Ecosystem.NEOFORGE, "zzzlib", "2.0.0", "ZZZLib",
+				List.of(), List.of(), null, "zzzlib.jar");
+		ModPresence.publishForgeFamily(List.of(arch, zzz));
+		System.setProperty("forbric.crossEcosystemPresence", "off");
+
+		KernelBoot.publishNestedPresence(List.of());
+
+		assertTrue(ModPresence.metadata("zzzlib") != null, "top-level metadata must survive publishNestedPresence with presence off");
+		var method = KernelModLoader.class.getDeclaredMethod("dependencyOrder");
+		method.setAccessible(true);
+		List<String> computed = (List<String>) method.invoke(null);
+		assertEquals(List.of("zzzlib", "architectury"), computed);
+		var edges = KernelModLoader.dependencyAfter();
+		assertTrue(edges != null && edges.getOrDefault("zzzlib", java.util.Set.of()).contains("architectury"),
+				"dependencyAfter must record architectury coming after zzzlib: " + edges);
+	}
+
+	/** When discovery published no mods at all, {@code dependencyAfter} must be null (serial), not an empty map. */
+	@Test
+	void emptyDiscoveryLeavesDependencyAfterNullForSerialDispatch() throws Exception {
+		ModPresence.publishForgeFamily(List.of());
+		ModPresence.publishFabric(List.of());
+
+		var method = KernelModLoader.class.getDeclaredMethod("dependencyOrder");
+		method.setAccessible(true);
+		assertEquals(List.of(), method.invoke(null));
+		assertEquals(null, KernelModLoader.dependencyAfter(),
+				"empty discovery must leave dependencyAfter null (serial), not an unconstrained empty map");
 	}
 
 	/** A pack with no {@code @Mod} class constructs nothing: there is no order to give a verdict on, on or off. */

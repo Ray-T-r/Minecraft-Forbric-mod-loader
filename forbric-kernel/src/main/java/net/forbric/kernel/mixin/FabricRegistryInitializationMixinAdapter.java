@@ -5,6 +5,7 @@ import java.util.*;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import net.forbric.api.Ecosystem;
+import net.forbric.kernel.transform.LifecycleHookInjector;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.*;
 import net.forbric.kernel.util.Caught;
@@ -32,6 +33,9 @@ public final class FabricRegistryInitializationMixinAdapter {
     public static final String PROPERTY="forbric.fabricRegistryInitialization";
     private static final String REGISTRIES="net/minecraft/core/registries/BuiltInRegistries";
     private static final String BOOTSTRAP="net/minecraft/server/Bootstrap";
+    private static final String SERVER_MAIN="net/minecraft/server/Main";
+    private static final String FABRIC_START_SERVER="L"+LifecycleHookInjector.FABRIC_HOOKS+";startServer"+LifecycleHookInjector.FABRIC_HOOK_DESC;
+    private static final String AT_SHIFT="Lorg/spongepowered/asm/mixin/injection/At$Shift;";
     private FabricRegistryInitializationMixinAdapter() { }
     public static boolean enabled(){return !"off".equalsIgnoreCase(System.getProperty(PROPERTY,"on"));}
     /**
@@ -80,6 +84,17 @@ public final class FabricRegistryInitializationMixinAdapter {
         for(var instruction:after.instructions)if(instruction instanceof MethodInsnNode call&&call.owner.equals(REGISTRIES)&&call.name.equals("bootStrap")&&call.desc.equals("()V"))bootstrap=call;
         after.instructions.remove(bootstrap);
         if(MixinCallbackShape.targets(mixin,"net/minecraft/client/Minecraft"))set(MixinFit.injectorOf(after),"at",List.of(at("RETURN")));
+        else if(MixinCallbackShape.targets(mixin,SERVER_MAIN)){
+            if(!LifecycleHookInjector.fabricHooksEnabled()){
+                ForbricLog.info("[Forbric/RegistrySync] keeping %s's original server injection point because -D%s=off omits Hooks.startServer",
+                        mixin.name,LifecycleHookInjector.FABRIC_HOOKS_SWITCH);
+            }else{
+                ClassNode main=targets==null?null:lookup(targets,SERVER_MAIN);
+                if(hasServerHook(main))set(MixinFit.injectorOf(after),"at",List.of(atInvokeAfter(FABRIC_START_SERVER)));
+                else ForbricLog.info("[Forbric/RegistrySync] keeping %s's original server injection point because %s has no Hooks.startServer marker",
+                        mixin.name,SERVER_MAIN);
+            }
+        }
         ForbricLog.info("[Forbric/RegistrySync] retained %s's post-freeze callback without repeating the registry bootstrap",mixin.name);
         return 1;
     }
@@ -126,6 +141,16 @@ public final class FabricRegistryInitializationMixinAdapter {
         try{return classes.apply(name);}catch(RuntimeException unavailable){
             Caught.warn(unavailable,"[Forbric/RegistrySync] could not read %s; taken as absent",name);return null;}
     }
+    private static boolean hasServerHook(ClassNode target){
+        if(target==null)return true;
+        boolean sawCode=false;
+        for(MethodNode method:target.methods){
+            if(method.instructions.size()>0)sawCode=true;
+            if(calls(method,LifecycleHookInjector.FABRIC_HOOKS,"startServer",LifecycleHookInjector.FABRIC_HOOK_DESC)>0)return true;
+        }
+        return !sawCode;
+    }
     private static AnnotationNode at(String value){AnnotationNode node=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");node.values=new ArrayList<>(List.of("value",value));return node;}
+    private static AnnotationNode atInvokeAfter(String target){AnnotationNode node=new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");node.values=new ArrayList<>(List.of("value","INVOKE","target",target,"shift",new String[]{AT_SHIFT,"AFTER"}));return node;}
     private static void set(AnnotationNode node,String key,Object value){for(int i=0;i<node.values.size();i+=2)if(node.values.get(i).equals(key)){node.values.set(i+1,value);return;}node.values.add(key);node.values.add(value);}
 }
