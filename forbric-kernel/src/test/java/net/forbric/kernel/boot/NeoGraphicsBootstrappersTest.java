@@ -801,6 +801,205 @@ class NeoGraphicsBootstrappersTest {
 						+ activeModJars);
 	}
 
+	/**
+	 * RED before the lock-ordering fix: {@code ForbricClassLoader.loadClassInternal} called
+	 * {@code early.loadForGame(name)} while holding {@code lock_F(name)}, whereas
+	 * {@code BootstrapStandIn.loadOwnOrClaimed(name)} held {@code lock_B(name)} and called
+	 * {@code gameLoader.findAlreadyLoadedClass(name)} (acquiring {@code lock_F(name)}), producing an AB-BA deadlock
+	 * when the game loader and bootstrap stand-in concurrently load unloaded classes in a B-claimed package.
+	 */
+	@Test
+	void concurrentLoadingInClaimedPackageDoesNotDeadlockAndSharesIdentity() throws Exception {
+		final int classCount = 500;
+		Map<String, String> srcs = new LinkedHashMap<>();
+		srcs.put("net.neoforged.neoforgespi.earlywindow.GraphicsBootstrapper",
+				SOURCES.get("net.neoforged.neoforgespi.earlywindow.GraphicsBootstrapper"));
+		srcs.put("org.emberforge.bulb.Anchor", """
+				package org.emberforge.bulb;
+				public final class Anchor { }
+				""");
+		srcs.put("org.emberforge.bulbprobe.BulbProbe", """
+				package org.emberforge.bulbprobe;
+				import java.io.InputStream;
+				import java.lang.invoke.MethodHandle;
+				import java.lang.invoke.MethodHandles;
+				import java.lang.reflect.Field;
+				import java.lang.reflect.Method;
+				import sun.misc.Unsafe;
+				public final class BulbProbe implements net.neoforged.neoforgespi.earlywindow.GraphicsBootstrapper {
+					public String name() { return "bulb"; }
+					public void bootstrap(String[] arguments) {
+						try {
+							ClassLoader parent = BulbProbe.class.getClassLoader().getParent();
+							byte[] bytes;
+							try (InputStream in = parent.getResourceAsStream("org/emberforge/bulb/Anchor.class")) {
+								bytes = in.readAllBytes();
+							}
+							Field uf = Unsafe.class.getDeclaredField("theUnsafe");
+							uf.setAccessible(true);
+							Unsafe unsafe = (Unsafe) uf.get(null);
+							Field lf = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
+							MethodHandles.Lookup lookup = (MethodHandles.Lookup) unsafe.getObject(
+									unsafe.staticFieldBase(lf), unsafe.staticFieldOffset(lf));
+							Method def = ClassLoader.class.getDeclaredMethod("defineClass",
+									String.class, byte[].class, int.class, int.class);
+							MethodHandle mh = lookup.unreflect(def);
+							mh.invoke(parent, "org.emberforge.bulb.Anchor", bytes, 0, bytes.length);
+						} catch (Throwable t) {
+							throw new RuntimeException(t);
+						}
+					}
+				}
+				""");
+		Map<String, byte[]> compiled = InjectorExecution.compile(work.resolve("concurrent-src"), srcs);
+		Map<String, byte[]> bulbEntries = new LinkedHashMap<>();
+		bulbEntries.put("org/emberforge/bulb/Anchor.class", compiled.get("org/emberforge/bulb/Anchor"));
+		for (int i = 0; i < classCount; i++) {
+			String internal = "org/emberforge/bulb/Bulb" + i;
+			bulbEntries.put(internal + ".class", emptyClass(internal));
+		}
+		Path spiJar = writeJar(work.resolve("concurrent/spi.jar"),
+				Map.of("net/neoforged/neoforgespi/earlywindow/GraphicsBootstrapper.class",
+						compiled.get("net/neoforged/neoforgespi/earlywindow/GraphicsBootstrapper")));
+		Path bulbJar = writeJar(work.resolve("concurrent/bulb.jar"), bulbEntries);
+		Path probeJar = jar("bulb-probe-1.0.jar",
+				Map.of("org/emberforge/bulbprobe/BulbProbe", compiled.get("org/emberforge/bulbprobe/BulbProbe")),
+				"org.emberforge.bulbprobe.BulbProbe\n");
+
+		List<URL> owned = KernelOwnedClasspath.compose(List.of(spiJar.toUri().toURL()), List.of(bulbJar),
+				List.of(probeJar), List.of(), List.of(), Set.of(probeJar));
+		try (ForbricClassLoader gameLoader = new ForbricClassLoader(owned.toArray(URL[]::new),
+				ClassLoader.getSystemClassLoader())) {
+			EarlyServiceLayer layer = EarlyServiceLayer.attach(gameLoader, List.of(probeJar));
+			List<NeoGraphicsBootstrappers.Outcome> outcomes = NeoGraphicsBootstrappers.run(
+					gameLoader, List.of(probeJar), jar -> true, new String[0]);
+			assertEquals(1, outcomes.size());
+			assertTrue(outcomes.getFirst().ran(), () -> "unexpected failure: " + outcomes.getFirst().failure());
+			assertTrue(layer.claimsPackage("org.emberforge.bulb"));
+
+			Class<?>[] fromGame = new Class<?>[classCount];
+			Class<?>[] fromBootstrap = new Class<?>[classCount];
+			java.util.concurrent.CyclicBarrier barrier = new java.util.concurrent.CyclicBarrier(2);
+			java.util.concurrent.atomic.AtomicReference<Throwable> error = new java.util.concurrent.atomic.AtomicReference<>();
+			java.util.concurrent.CountDownLatch finished = new java.util.concurrent.CountDownLatch(2);
+
+			Thread gameThread = new Thread(() -> {
+				try {
+					for (int i = 0; i < classCount; i++) {
+						barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+						fromGame[i] = gameLoader.loadClass("org.emberforge.bulb.Bulb" + i);
+					}
+				} catch (Throwable t) {
+					error.compareAndSet(null, t);
+				} finally {
+					finished.countDown();
+				}
+			}, "forbric-game-loader-race");
+			gameThread.setDaemon(true);
+
+			Thread bootstrapThread = new Thread(() -> {
+				try {
+					for (int i = 0; i < classCount; i++) {
+						barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+						fromBootstrap[i] = layer.bootstrapLoader().loadClass("org.emberforge.bulb.Bulb" + i);
+					}
+				} catch (Throwable t) {
+					error.compareAndSet(null, t);
+				} finally {
+					finished.countDown();
+				}
+			}, "forbric-bootstrap-loader-race");
+			bootstrapThread.setDaemon(true);
+
+			gameThread.start();
+			bootstrapThread.start();
+
+			java.lang.management.ThreadMXBean mxBean = java.lang.management.ManagementFactory.getThreadMXBean();
+			long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
+			while (!finished.await(50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+				long[] deadlocked = mxBean.findDeadlockedThreads();
+				if (deadlocked != null) {
+					for (long tid : deadlocked) {
+						if (tid == gameThread.threadId() || tid == bootstrapThread.threadId()) {
+							java.lang.management.ThreadInfo[] infos = mxBean.getThreadInfo(deadlocked, true, true);
+							StringBuilder dump = new StringBuilder("Deadlock detected between concurrent classloaders:\n");
+							for (java.lang.management.ThreadInfo info : infos) dump.append(info);
+							fail(dump.toString());
+						}
+					}
+				}
+				if (System.nanoTime() >= deadline) {
+					fail("Timed out waiting for concurrent classloading of " + classCount + " classes in claimed package");
+				}
+			}
+
+			assertNull(error.get(), () -> "worker threw: " + error.get());
+			for (int i = 0; i < classCount; i++) {
+				assertNotNull(fromGame[i], "gameLoader returned null for Bulb" + i);
+				assertSame(fromBootstrap[i], fromGame[i], "Bulb" + i + " must share identical Class identity");
+				assertSame(layer.bootstrapLoader(), fromGame[i].getClassLoader(),
+						"Bulb" + i + " must be defined by bootstrap stand-in");
+			}
+		}
+	}
+
+	/**
+	 * Loading classes in packages not claimed by the bootstrap stand-in must short-circuit before synchronizing on
+	 * {@code BootstrapStandIn.getClassLoadingLock(name)}, avoiding permanent lock-object allocation for ordinary game
+	 * classes in {@code parallelLockMap}.
+	 */
+	@Test
+	void unclaimedPackageClassesDoNotAllocateBootstrapLocks() throws Exception {
+		Map<String, byte[]> gameEntries = new LinkedHashMap<>();
+		for (int i = 0; i < 64; i++) {
+			String internal = "org/emberforge/plain/Plain" + i;
+			gameEntries.put(internal + ".class", emptyClass(internal));
+		}
+		Path gameJar = writeJar(work.resolve("unclaimed/game.jar"), gameEntries);
+		Path earlyJar = writeJar(work.resolve("unclaimed/early.jar"),
+				Map.of("org/emberforge/earlyonly/Marker.class", emptyClass("org/emberforge/earlyonly/Marker")));
+
+		List<URL> owned = KernelOwnedClasspath.compose(List.of(), List.of(gameJar),
+				List.of(earlyJar), List.of(), List.of(), Set.of(earlyJar));
+		try (ForbricClassLoader gameLoader = new ForbricClassLoader(owned.toArray(URL[]::new),
+				ClassLoader.getSystemClassLoader())) {
+			EarlyServiceLayer layer = EarlyServiceLayer.attach(gameLoader, List.of(earlyJar));
+			for (int i = 0; i < 64; i++) {
+				String name = "org.emberforge.plain.Plain" + i;
+				Class<?> c = gameLoader.loadClass(name);
+				assertSame(gameLoader, c.getClassLoader());
+				assertTrue(gameLoader.isClassLoadedByName(name));
+			}
+			// Query isClassLoadedByName on an unloaded unclaimed class too.
+			assertFalse(gameLoader.isClassLoadedByName("org.emberforge.plain.NeverDefined"));
+
+			Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+			java.lang.reflect.Field uf = unsafeClass.getDeclaredField("theUnsafe");
+			uf.setAccessible(true);
+			Object unsafe = uf.get(null);
+			java.lang.reflect.Field lf = java.lang.invoke.MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
+			Object base = unsafeClass.getMethod("staticFieldBase", java.lang.reflect.Field.class).invoke(unsafe, lf);
+			long offset = (long) unsafeClass.getMethod("staticFieldOffset", java.lang.reflect.Field.class).invoke(unsafe, lf);
+			java.lang.invoke.MethodHandles.Lookup lookup = (java.lang.invoke.MethodHandles.Lookup)
+					unsafeClass.getMethod("getObject", Object.class, long.class).invoke(unsafe, base, offset);
+			java.lang.invoke.VarHandle lockMapHandle = lookup.findVarHandle(
+					ClassLoader.class, "parallelLockMap", java.util.concurrent.ConcurrentHashMap.class);
+			Map<?, ?> bootstrapLocks = (Map<?, ?>) lockMapHandle.get(layer.bootstrapLoader());
+			Map<?, ?> servicesLocks = (Map<?, ?>) lockMapHandle.get(layer.serviceLoader());
+			assertTrue(bootstrapLocks.isEmpty(),
+					"BootstrapStandIn.parallelLockMap must stay empty for unclaimed packages: " + bootstrapLocks.keySet());
+			assertTrue(servicesLocks.isEmpty(),
+					"EarlyServicesLoader.parallelLockMap must stay empty for non-early classes: " + servicesLocks.keySet());
+		}
+	}
+
+	private static byte[] emptyClass(String internalName) {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, internalName, null, "java/lang/Object", null);
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
 	private static Path writeJar(Path path, Map<String, byte[]> entries) throws IOException {
 		Files.createDirectories(path.getParent());
 		Files.write(path, zipBytes(entries));

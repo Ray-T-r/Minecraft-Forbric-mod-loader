@@ -557,8 +557,10 @@ public final class ForbricClassLoader extends URLClassLoader {
 
 	private Class<?> loadClassInternal(String name, boolean resolve, boolean consultEarlyServices)
 			throws ClassNotFoundException {
+		net.forbric.kernel.boot.EarlyServiceLayer early = consultEarlyServices ? earlyServices : null;
+		Class<?> c;
 		synchronized (getClassLoadingLock(name)) {
-			Class<?> c = findLoadedClass(name);
+			c = findLoadedClass(name);
 			if (c == null) {
 				// -Dforbric.fabricImpl=off: the shipped Fabric Loader internals are not there, as before they were.
 				if (FabricLoaderInternals.withheld(name)) {
@@ -568,20 +570,31 @@ public final class ForbricClassLoader extends URLClassLoader {
 					c = parent.loadClass(name);
 				} else if (DelegationPolicy.alwaysGame(name)) {
 					c = defineGameClass(name); // must be here; if bytes missing this throws (a real error)
-				} else {
-					if (consultEarlyServices) {
-						net.forbric.kernel.boot.EarlyServiceLayer early = earlyServices;
-						if (early != null) c = early.loadForGame(name);
-					}
+				} else if (early == null) {
 					// Child-first for owned jars, else parent. Catches game/mod classes without a package list,
 					// while MC libraries (DataFixerUpper, Brigadier, netty, guava, joptsimple) fall to the parent.
-					if (c == null) c = tryDefineGameClass(name);
+					c = tryDefineGameClass(name);
 					if (c == null) c = parent.loadClass(name);
 				}
 			}
-			if (resolve) resolveClass(c);
-			return c;
 		}
+		if (c == null) {
+			// Consult the early-service layer OUTSIDE lock_F(name) so lock ordering stays strictly one-way
+			// (lock_E -> lock_B -> lock_F): B.loadOwnOrClaimed may acquire lock_F(name) via findAlreadyLoadedClass,
+			// and B/E defineClass may resolve supertypes in this loader.
+			c = early.loadForGame(name);
+			if (c == null) {
+				synchronized (getClassLoadingLock(name)) {
+					c = findLoadedClass(name);
+					if (c == null) {
+						c = tryDefineGameClass(name);
+						if (c == null) c = parent.loadClass(name);
+					}
+				}
+			}
+		}
+		if (resolve) resolveClass(c);
+		return c;
 	}
 
 	private Class<?> defineGameClass(String name) throws ClassNotFoundException {

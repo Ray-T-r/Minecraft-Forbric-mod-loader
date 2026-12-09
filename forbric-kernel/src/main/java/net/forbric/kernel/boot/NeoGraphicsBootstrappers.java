@@ -36,15 +36,25 @@ import net.forbric.kernel.util.ForbricLog;
  * anything, and every later {@code isWorkaroundEnabled} the mod asks — from its window mixin, its context-creation
  * checks — answered from a list nobody filled.
  *
- * <p>Here they run from the kernel's pre-launch point: after Mixin is installed and the FML identities are seeded,
- * before any game class (the window is built inside {@code Minecraft.<init>}, much later), on the boot thread with the
- * game loader as context loader. Which ones is the SPI's own rule, never a mod's name: a provider listed by a top-level
- * jar the kernel loaded as NeoForge (a jar arbitration superseded contributes nothing, as it contributes no classes); in
- * {@code mods/} order, then file order; a class listed twice runs once, as one {@code ServiceLoader} lists it once.
+ * <p>Here they run from the kernel's pre-Mixin boot point: right after {@link EarlyServiceLayer} is attached and the
+ * minimal FML identities ({@link PassiveSeeder#seedNeoForgeLoader} and {@link PassiveSeeder#seedNeoForgeNoEarlyWindow})
+ * are seeded, and strictly <em>before</em> {@link net.forbric.kernel.mixin.KernelMixinBootstrap#init} and any mod class
+ * or Mixin config plugin loads — matching genuine {@code FMLLoader.create}. Each provider runs on the boot thread inside
+ * the {@link EarlyServiceLayer} ({@value EarlyServiceLayer#LOADER_NAME} {@link java.net.URLClassLoader} over its
+ * bootstrap stand-in parent) with that early-service loader as the thread context class loader (restored in
+ * {@code finally}), and {@link EarlyServiceLayer#auditDuplicateDefinitions} audits any class the provider defined into
+ * the bootstrap stand-in that {@code forbric} had already defined. Which providers run follows the SPI's own rule, never
+ * a mod's name: a provider listed by a top-level jar the kernel loaded as NeoForge (a jar arbitration superseded
+ * contributes nothing, as it contributes no classes); in {@code mods/} order, then file order; a class listed twice runs
+ * once, as one {@code ServiceLoader} lists it once.
  *
- * <p>Genuine FML lets a provider's exception end the launch. Here it costs that provider's jar: reported at ERROR with
- * the jar named, and every mod of that jar marked FAILED on the Mods screen, the same weight a Fabric {@code preLaunch}
- * that throws gets. {@code -Dforbric.graphicsBootstrappers=off} leaves them unrun, as before.
+ * <p>Genuine FML lets a provider's exception end the launch. Here it costs that provider's wrapper jar and every JarJar
+ * child mod jar it carries: reported at ERROR with the jar named, every mod of the wrapper and its carried JarJar jars
+ * ({@link KernelModCatalog#rowJarsOf}) marked FAILED on the Mods screen, and {@link #failedJars} collects the wrapper
+ * plus its carried jars ({@link NestedCandidatePlan#carriedFor}) so {@link #filterFailedMixins} withholds their mixin
+ * configs before {@link KernelForgeFamilyMixins#select} and {@link #filterFailedModJars} withholds them from
+ * {@link KernelLifecycle} ({@code @Mod} construction and {@code @EventBusSubscriber} registration).
+ * {@code -Dforbric.graphicsBootstrappers=off} leaves them unrun, as before.
  *
  * <p>MinecraftForge has no counterpart: its FML for this game version defines no graphics bootstrap SPI, its
  * {@code ImmediateWindowProvider} is chosen by name from {@code fml.toml}, and its {@code BootstrapClasspathModifier} /

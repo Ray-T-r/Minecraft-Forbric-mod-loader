@@ -91,9 +91,10 @@ import net.forbric.kernel.util.ForbricLog;
  *       {@code E}.</li>
  * </ol>
  *
- * <p>Lock ordering is strictly one-way: {@code B} and {@code E} never hold their own per-class loading lock when
- * delegating to {@code forbric}, and {@code forbric} delegates to {@code B}/{@code E} through own-only entry points that
- * never recurse back into {@code forbric.loadClass}.
+ * <p>Lock ordering is strictly one-way ({@code lock_E -> lock_B -> lock_F}): {@link ForbricClassLoader#loadClass} and
+ * {@link ForbricClassLoader#isClassLoadedByName} release {@code lock_F(name)} before consulting this layer, {@code B}
+ * never delegates to {@code E}, and {@code B}/{@code E} delegate to {@code forbric} through own-only entry points that
+ * never recurse back into this layer.
  */
 public final class EarlyServiceLayer implements Closeable {
 	/** The class loader name genuine FML 11 gives its early-service {@link URLClassLoader}. */
@@ -180,10 +181,7 @@ public final class EarlyServiceLayer implements Closeable {
 	public Class<?> loadForGame(String name) throws ClassNotFoundException {
 		Class<?> fromBootstrap = bootstrap.loadOwnOrClaimed(name);
 		if (fromBootstrap != null) return fromBootstrap;
-		if (!gameLoader.hasOwnedClass(name) && services.hasOwnClass(name)) {
-			return services.loadOwn(name);
-		}
-		return null;
+		return services.loadOwnIfPresent(name);
 	}
 
 	/** Whether either loader in this layer has already defined {@code name}. */
@@ -331,6 +329,9 @@ public final class EarlyServiceLayer implements Closeable {
 		}
 
 		boolean hasDefinedClass(String name) {
+			Class<?> fast = findLoadedClass(name);
+			if (fast != null) return fast.getClassLoader() == this;
+			if (!claimsPackage(packageOf(name))) return false;
 			synchronized (getClassLoadingLock(name)) {
 				Class<?> c = findLoadedClass(name);
 				return c != null && c.getClassLoader() == this;
@@ -357,11 +358,13 @@ public final class EarlyServiceLayer implements Closeable {
 		 */
 		Class<?> loadOwnOrClaimed(String name) {
 			if (DelegationPolicy.alwaysParent(name)) return null;
+			Class<?> fastLoaded = findLoadedClass(name);
+			if (fastLoaded != null) return fastLoaded;
+			String pkg = packageOf(name);
+			if (!claimsPackage(pkg)) return null;
 			synchronized (getClassLoadingLock(name)) {
 				Class<?> loaded = findLoadedClass(name);
 				if (loaded != null) return loaded;
-				String pkg = packageOf(name);
-				if (!claimsPackage(pkg)) return null;
 				// Never split one class name across two loaders if forbric already defined it before pkg was claimed
 				// (e.g. a provider probing an interface like GLFWErrorCallbackI before transforming GLFW).
 				Class<?> alreadyInGame = gameLoader.findAlreadyLoadedClass(name);
@@ -478,10 +481,24 @@ public final class EarlyServiceLayer implements Closeable {
 		}
 
 		boolean hasDefinedClass(String binaryName) {
+			Class<?> fast = findLoadedClass(binaryName);
+			if (fast != null) return fast.getClassLoader() == this;
+			if (!hasOwnClass(binaryName)) return false;
 			synchronized (getClassLoadingLock(binaryName)) {
 				Class<?> c = findLoadedClass(binaryName);
 				return c != null && c.getClassLoader() == this;
 			}
+		}
+
+		/**
+		 * Returns {@code name} from this loader's own jars when {@code gameLoader} has no owned copy, short-circuiting
+		 * without acquiring {@code lock_E(name)} for the common case where {@code name} does not live in an early-service jar.
+		 */
+		Class<?> loadOwnIfPresent(String name) throws ClassNotFoundException {
+			Class<?> fast = findLoadedClass(name);
+			if (fast != null && fast.getClassLoader() == this) return fast;
+			if (!hasOwnClass(name) || gameLoader.hasOwnedClass(name)) return null;
+			return loadOwn(name);
 		}
 
 		/** Defines or returns a class directly from this loader's own jars without delegating back to {@code gameLoader}. */
