@@ -634,6 +634,224 @@ public final class KernelLifecycle {
 		return buses;
 	}
 
+	/** {@code -Dforbric.neoPerModTasks=off} returns NeoForge construction to the three global passes. */
+	static final String PER_MOD_TASKS_SWITCH = "forbric.neoPerModTasks";
+
+	static boolean perModTasksEnabled() {
+		return !"off".equalsIgnoreCase(System.getProperty(PER_MOD_TASKS_SWITCH, "on"));
+	}
+
+	/** Reflective bridge to {@code KernelNeoSetup}'s per-mod {@code FMLConstructModEvent} entry points. */
+	private record ConstructEventBridge(Method newConstructQueue, Method postConstructEvent, Method drainConstructQueue) {
+		static ConstructEventBridge resolve(ClassLoader cl) {
+			try {
+				Class<?> setup = Class.forName("net.forbric.kernel.runtime.KernelNeoSetup", true, cl);
+				return new ConstructEventBridge(
+						setup.getMethod("newConstructQueue"),
+						setup.getMethod("postConstructEvent", Object.class, Object.class),
+						setup.getMethod("drainConstructQueue", Object.class));
+			} catch (ClassNotFoundException | NoClassDefFoundError absent) {
+				Caught.expected(absent);
+				ForbricLog.debug("[Forbric/Lifecycle] KernelNeoSetup absent — skipping FML construct event");
+				return null;
+			} catch (Throwable t) {
+				Caught.warn(t, "[Forbric/Lifecycle] could not resolve KernelNeoSetup for FML construct");
+				return null;
+			}
+		}
+
+		Object newQueue() {
+			try {
+				return newConstructQueue.invoke(null);
+			} catch (Throwable t) {
+				Caught.warn(t, "[Forbric/Lifecycle] could not create FML construct deferred queue");
+				return null;
+			}
+		}
+
+		void post(Object container, Object queue) throws Throwable {
+			try {
+				postConstructEvent.invoke(null, container, queue);
+			} catch (java.lang.reflect.InvocationTargetException thrown) {
+				throw thrown.getCause() != null ? thrown.getCause() : thrown;
+			}
+		}
+
+		void drain(Object queue) {
+			try {
+				drainConstructQueue.invoke(null, queue);
+			} catch (java.lang.reflect.InvocationTargetException thrown) {
+				if (RegistrationStop.isStop(thrown.getCause())) throw RegistrationStop.propagate(thrown.getCause());
+				Caught.warn(thrown.getCause() != null ? thrown.getCause() : thrown,
+						"[Forbric/Lifecycle] could not drain FML construct deferred queue");
+			} catch (Throwable t) {
+				Caught.warn(t, "[Forbric/Lifecycle] could not drain FML construct deferred queue");
+			}
+		}
+	}
+
+	/**
+	 * Drives NeoForge mod construction for {@code jars}: per-mod tasks by default, or the legacy three global passes
+	 * under {@code -Dforbric.neoPerModTasks=off}. Package-private so staged tests can drive the same pipeline without
+	 * booting a full game.
+	 */
+	static List<KernelModLoader.ConstructedMod> constructNeoForgeMods(ClassLoader cl, List<Path> jars, Side side) {
+		if (perModTasksEnabled()) return constructNeoForgeModsPerMod(cl, jars, side);
+		List<KernelModLoader.ConstructedMod> mods = KernelModLoader.constructMods(cl, jars, side);
+		try {
+			KernelEventSubscribers.registerAll(cl, jars, side);
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/Lifecycle] could not wire guest @EventBusSubscriber classes — mods that "
+					+ "declare their registry or attribute handlers there will not be reached");
+		}
+		reportGuestCensuses();
+		fireSetupPhase(cl, KernelModLoader.publishedNeoMods(), ForeignType.FML_CONSTRUCT_MOD_EVENT, "construct");
+		RegistrationStop.stopPending(cl, RegistrationStop.CONSTRUCTION);
+		return mods;
+	}
+
+	/**
+	 * Constructs every NeoForge mod in {@code jars} at native {@code ModLoader.constructMods} granularity: one task
+	 * per mod on NeoForge's {@code modloading-worker} pool (its {@code @Mod} constructors, then its
+	 * {@code @EventBusSubscriber} classes, then its {@code FMLConstructModEvent}, all with its own container active in
+	 * {@code ModLoadingContext}), dispatched along dependency edges so a dependent's constructor runs only after its
+	 * dependencies' entire construction task has finished. Classless mods take their own task in the same order.
+	 */
+	private static List<KernelModLoader.ConstructedMod> constructNeoForgeModsPerMod(ClassLoader cl, List<Path> jars, Side side) {
+		KernelModLoader.Prepared prep = KernelModLoader.prepareMods(cl, jars);
+
+		// Pre-scan guest @EventBusSubscriber classes once across jars, grouped by owning mod id. Isolated so a scan
+		// failure never aborts the registration window silently.
+		KernelEventSubscribers.Plan subscriberPlan = null;
+		try {
+			subscriberPlan = KernelEventSubscribers.prepare(cl, jars, side, prep.publishedNeo().keySet());
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/Lifecycle] could not wire guest @EventBusSubscriber classes — mods that "
+					+ "declare their registry or attribute handlers there will not be reached");
+		}
+
+		List<KernelModLoader.ModTask> tasks = prep.modTasks();
+		ConstructEventBridge constructEvents = tasks.isEmpty() ? null : ConstructEventBridge.resolve(cl);
+		Object queue = constructEvents == null ? null : constructEvents.newQueue();
+
+		java.util.concurrent.atomic.AtomicReferenceArray<KernelModLoader.ModConstructionOutcome> outcomes =
+				new java.util.concurrent.atomic.AtomicReferenceArray<>(tasks.size());
+		java.util.concurrent.atomic.AtomicReferenceArray<KernelEventSubscribers.SubscriberFailure> subscriberFailures =
+				new java.util.concurrent.atomic.AtomicReferenceArray<>(tasks.size());
+		java.util.concurrent.atomic.AtomicReferenceArray<Throwable> constructEventFailures =
+				new java.util.concurrent.atomic.AtomicReferenceArray<>(tasks.size());
+		java.util.concurrent.atomic.AtomicInteger constructEventsFired = new java.util.concurrent.atomic.AtomicInteger();
+		java.util.Set<Path> failedJars = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+		List<Integer> indices = new ArrayList<>(tasks.size());
+		for (int i = 0; i < tasks.size(); i++) indices.add(i);
+
+		final KernelEventSubscribers.Plan plan = subscriberPlan;
+		final ConstructEventBridge events = constructEvents;
+		final Object constructQueue = queue;
+		java.util.concurrent.Executor workers = NeoParallelDispatch.parallelExecutor(cl);
+		List<Throwable> unexpected = NeoParallelDispatch.run(workers, indices, i -> tasks.get(i).modId(),
+				KernelModLoader.dependencyAfter(), i -> {
+					KernelModLoader.ModTask task = tasks.get(i);
+					KernelModLoader.NeoIdentity identity = task.identity();
+					Object container = identity == null ? null : identity.container();
+					if (container != null) KernelModLoader.setNeoActiveContainer(cl, container);
+					try {
+						// (a) @Mod constructors for this mod (in nativeClassOrder; empty for classless mods).
+						KernelModLoader.ModConstructionOutcome outcome =
+								KernelModLoader.constructSingleMod(cl, task, side);
+						outcomes.set(i, outcome);
+						if (outcome.failed()) {
+							if (task.jar() != null && outcome.built().isEmpty()) failedJars.add(task.jar());
+							if (plan != null) plan.recordSkippedFailed(task.modId());
+							return;
+						}
+
+						// (b) @EventBusSubscriber classes owned by this mod, directly on this modloading-worker.
+						if (plan != null) {
+							boolean jarFailed = task.jar() != null && failedJars.contains(task.jar());
+							if (jarFailed || KernelEventSubscribers.didNotFinishLoading(task.modId())) {
+								plan.skipForFailedJar(task.modId());
+							} else {
+								KernelEventSubscribers.SubscriberFailure subFailed =
+										plan.wireModHere(task.modId(), identity == null ? null : identity.bus());
+								if (subFailed != null) {
+									subscriberFailures.set(i, subFailed);
+									return;
+								}
+							}
+						}
+
+						// (c) FMLConstructModEvent for this mod into the shared "Mod Construction" DeferredWorkQueue.
+						if (events != null && constructQueue != null && container != null) {
+							try {
+								events.post(container, constructQueue);
+								constructEventsFired.incrementAndGet();
+							} catch (Throwable perMod) {
+								Caught.expected(perMod);
+								constructEventFailures.set(i, perMod);
+							}
+						}
+					} finally {
+						if (container != null) KernelModLoader.setNeoActiveContainer(cl, null);
+					}
+				});
+
+		// Settle construction results on the caller thread in deterministic mod order.
+		List<KernelModLoader.ModConstructionOutcome> orderedOutcomes = new ArrayList<>(tasks.size());
+		for (int i = 0; i < tasks.size(); i++) orderedOutcomes.add(outcomes.get(i));
+		List<KernelModLoader.ConstructedMod> built =
+				KernelModLoader.settleConstructedMods(cl, prep, orderedOutcomes);
+
+		for (int i = 0; i < tasks.size(); i++) {
+			KernelEventSubscribers.SubscriberFailure subFailed = subscriberFailures.get(i);
+			if (subFailed != null) {
+				KernelModLoader.NeoIdentity identity = tasks.get(i).identity();
+				KernelEventSubscribers.recordFailure(cl, subFailed.modId(), subFailed.className(),
+						identity == null ? null : identity.container(), subFailed.cause());
+			}
+		}
+
+		// Wire any unowned subscribers and emit the [Forbric/EBS] summary lines.
+		if (subscriberPlan != null) {
+			try {
+				subscriberPlan.finish(workers);
+			} catch (Throwable t) {
+				Caught.warn(t, "[Forbric/Lifecycle] could not wire guest @EventBusSubscriber classes — mods that "
+						+ "declare their registry or attribute handlers there will not be reached");
+			}
+		}
+
+		// Guest censuses, right where the subscriber pass used to end.
+		reportGuestCensuses();
+
+		// Combine pending constructor/subscriber failures with FMLConstructModEvent failures in mod order.
+		List<Throwable> allFailures = RegistrationStop.takePending(RegistrationStop.CONSTRUCTION);
+		for (int i = 0; i < tasks.size(); i++) {
+			Throwable perMod = constructEventFailures.get(i);
+			if (perMod != null) {
+				ModCatalog.mark(tasks.get(i).modId(), ModCatalog.Status.FAILED, "it threw during construct");
+				allFailures.add(perMod);
+			}
+			Throwable taskError = unexpected.get(i);
+			if (taskError != null) {
+				Caught.warn(taskError, "[Forbric/Lifecycle] unexpected failure in NeoForge construction task for %s",
+						tasks.get(i).modId());
+				allFailures.add(taskError);
+			}
+		}
+		if (!allFailures.isEmpty()) {
+			throw RegistrationStop.propagate(RegistrationStop.stopAll(cl, RegistrationStop.CONSTRUCTION, allFailures));
+		}
+
+		// Drain "Mod Construction: Deferred Queue" on modloading-sync-worker, matching ModLoader.constructMods.
+		if (constructEvents != null && queue != null) {
+			constructEvents.drain(queue);
+			ForbricLog.info("[Forbric/Lifecycle] posted FML construct to %d NeoForge mod(s)", constructEventsFired.get());
+		}
+		return built;
+	}
+
 	/**
 	 * Constructs NeoForge's baseline mod ({@code NeoForgeMod}) on a fresh mod-event bus — which registers its
 	 * {@code DeferredRegister}s — then fires {@code RegisterEvent} per registry so those DeferredRegisters flush
@@ -680,53 +898,60 @@ public final class KernelLifecycle {
 					side.distName());
 			Object baselineBus = bus;
 
-			// Real NeoForge @Mods, each on its own bus.
-			List<KernelModLoader.ConstructedMod> mods =
-					KernelModLoader.constructMods(cl, modJars, side);
+			// Real NeoForge @Mods, each on its own bus. By default each mod runs as one task (constructors ->
+			// @EventBusSubscriber wiring -> FMLConstructModEvent) dispatched along dependency edges on
+			// modloading-worker, matching native ModLoader.constructMods; -Dforbric.neoPerModTasks=off returns to the
+			// legacy three global passes.
+			List<KernelModLoader.ConstructedMod> mods;
+			if (perModTasksEnabled()) {
+				mods = constructNeoForgeModsPerMod(cl, modJars, side);
+			} else {
+				mods = KernelModLoader.constructMods(cl, modJars, side);
 
-			// No config is loaded in this window. COMMON (and, on a client, CLIENT) configs load at step 2c,
-			// loadEarlyConfigs, after registerNeoForgeContent has returned — where native NeoForge loads them too:
-			// CommonModLoader.begin runs "Registry initialization" (NewRegistryEvent, RegisterEvent, freeze) and only
-			// then "Config loading" (javap of 26.2.0.93). STARTUP configs load when they are registered. So a
-			// registry-phase listener that reads a COMMON value throws "Cannot get config value before config is
-			// loaded" here as it does natively. This comment used to say the opposite; the logs say otherwise
-			// ("loaded NeoForge configs" follows "fired RegisterEvent" on a server and a client, Stage 4 C5 K3b).
-			// Wire every mod's @EventBusSubscriber classes NOW, while the registration window is still ahead of
-			// them. Genuine FML does this inside ModContainer.constructMod(), i.e. before registry init, so a
-			// subscriber-declared handler is attached by the time any registration event is posted. The kernel used
-			// to do it much later, after registerNeoForgeContent had already returned, and the cost was silent:
-			// earthmobsmod and bagus_lib declare their EntityAttributeCreationEvent handlers on a class-level
-			// @EventBusSubscriber, so CommonHooks.modifyAttributes below posted to an empty bus and every one of
-			// their entities came out attribute-less — 2250 "Entity <id> has no attributes" errors per freeze, and
-			// mobs that cannot spawn. The same was true of any RegisterEvent handler declared that way.
-			//
-			// This class-loads every subscriber before the COMMON/CLIENT configs load (step 2c), as native NeoForge
-			// does: it loads these classes during construction, before its "Config loading" task, so a <clinit> that
-			// reads such a value fails there too. Still later than genuine NeoForge, so nothing that survives real
-			// NeoForge can fail for being early here. Both game buses stay unstarted until startGameBuses, so early
-			// registration is buffered, not lost.
-			//
-			// Isolated: this now sits inside registerNeoForgeContent's try, and an escape would abort the whole
-			// registration window and be reported as "could not register ecosystem content", blaming the wrong
-			// thing entirely.
-			try {
-				KernelEventSubscribers.registerAll(cl, modJars, side);
-			} catch (Throwable t) {
-				Caught.warn(t, "[Forbric/Lifecycle] could not wire guest @EventBusSubscriber classes — mods that "
-						+ "declare their registry or attribute handlers there will not be reached");
+				// No config is loaded in this window. COMMON (and, on a client, CLIENT) configs load at step 2c,
+				// loadEarlyConfigs, after registerNeoForgeContent has returned — where native NeoForge loads them too:
+				// CommonModLoader.begin runs "Registry initialization" (NewRegistryEvent, RegisterEvent, freeze) and only
+				// then "Config loading" (javap of 26.2.0.93). STARTUP configs load when they are registered. So a
+				// registry-phase listener that reads a COMMON value throws "Cannot get config value before config is
+				// loaded" here as it does natively. This comment used to say the opposite; the logs say otherwise
+				// ("loaded NeoForge configs" follows "fired RegisterEvent" on a server and a client, Stage 4 C5 K3b).
+				// Wire every mod's @EventBusSubscriber classes NOW, while the registration window is still ahead of
+				// them. Genuine FML does this inside ModContainer.constructMod(), i.e. before registry init, so a
+				// subscriber-declared handler is attached by the time any registration event is posted. The kernel used
+				// to do it much later, after registerNeoForgeContent had already returned, and the cost was silent:
+				// earthmobsmod and bagus_lib declare their EntityAttributeCreationEvent handlers on a class-level
+				// @EventBusSubscriber, so CommonHooks.modifyAttributes below posted to an empty bus and every one of
+				// their entities came out attribute-less — 2250 "Entity <id> has no attributes" errors per freeze, and
+				// mobs that cannot spawn. The same was true of any RegisterEvent handler declared that way.
+				//
+				// This class-loads every subscriber before the COMMON/CLIENT configs load (step 2c), as native NeoForge
+				// does: it loads these classes during construction, before its "Config loading" task, so a <clinit> that
+				// reads such a value fails there too. Still later than genuine NeoForge, so nothing that survives real
+				// NeoForge can fail for being early here. Both game buses stay unstarted until startGameBuses, so early
+				// registration is buffered, not lost.
+				//
+				// Isolated: this now sits inside registerNeoForgeContent's try, and an escape would abort the whole
+				// registration window and be reported as "could not register ecosystem content", blaming the wrong
+				// thing entirely.
+				try {
+					KernelEventSubscribers.registerAll(cl, modJars, side);
+				} catch (Throwable t) {
+					Caught.warn(t, "[Forbric/Lifecycle] could not wire guest @EventBusSubscriber classes — mods that "
+							+ "declare their registry or attribute handlers there will not be reached");
+				}
+				// Where the subscriber pass used to end, and whether or not it got that far.
+				reportGuestCensuses();
+
+				// FMLConstructModEvent, the phase genuine FML posts to each container the moment it is built. The
+				// kernel constructed the mods and went straight on, so anything a mod does there — and it is the
+				// earliest mod-bus phase there is — never happened. Posted after the subscribers are wired, so a
+				// handler declared on an @EventBusSubscriber receives it too.
+				fireSetupPhase(cl, KernelModLoader.publishedNeoMods(), ForeignType.FML_CONSTRUCT_MOD_EVENT, "construct");
+				// A constructor or subscriber class that threw stops the boot once construction is over, as native NeoForge's
+				// "Mod Construction" task does; the construction event stops on it together with its own failures, and this
+				// covers a boot in which no mod was left to post it to.
+				RegistrationStop.stopPending(cl, RegistrationStop.CONSTRUCTION);
 			}
-			// Where the subscriber pass used to end, and whether or not it got that far.
-			reportGuestCensuses();
-
-			// FMLConstructModEvent, the phase genuine FML posts to each container the moment it is built. The
-			// kernel constructed the mods and went straight on, so anything a mod does there — and it is the
-			// earliest mod-bus phase there is — never happened. Posted after the subscribers are wired, so a
-			// handler declared on an @EventBusSubscriber receives it too.
-			fireSetupPhase(cl, KernelModLoader.publishedNeoMods(), ForeignType.FML_CONSTRUCT_MOD_EVENT, "construct");
-			// A constructor or subscriber class that threw stops the boot once construction is over, as native NeoForge's
-			// "Mod Construction" task does; the construction event stops on it together with its own failures, and this
-			// covers a boot in which no mod was left to post it to.
-			RegistrationStop.stopPending(cl, RegistrationStop.CONSTRUCTION);
 
 			// The baseline's bus, then every mod's: NewRegistryEvent goes to the mods' buses below, all inside the one
 			// unfreeze/freeze window. RegisterEvent goes to the same containers, through NeoForge's own method.

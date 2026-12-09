@@ -140,6 +140,42 @@ public final class KernelNeoSetup {
 	}
 
 	/**
+	 * A fresh {@code DeferredWorkQueue} for NeoForge's "Mod Construction" phase, shared across every per-mod
+	 * construction task and drained once all of them finish ({@link #drainConstructQueue}).
+	 */
+	public static Object newConstructQueue() {
+		return new DeferredWorkQueue(RegistrationStop.CONSTRUCTION);
+	}
+
+	/**
+	 * Posts {@code FMLConstructModEvent} to one mod's container on the current {@code modloading-worker} thread
+	 * (whose active container the caller already set) with the shared construction {@code queue}. Matches native
+	 * {@code ModLoader.constructMods}'s per-container task right after {@code container.constructMod()}.
+	 */
+	public static void postConstructEvent(Object container, Object queue) {
+		ModContainer mc = (ModContainer) container;
+		mc.acceptEvent(new FMLConstructModEvent(mc, (DeferredWorkQueue) queue));
+	}
+
+	/**
+	 * Drains the construction phase's {@code DeferredWorkQueue} on NeoForge's {@code modloading-sync-worker},
+	 * matching the tail of {@code ModLoader.constructMods} ("Mod Construction: Deferred Queue").
+	 */
+	public static void drainConstructQueue(Object queue) throws Throwable {
+		ClassLoader cl = KernelNeoSetup.class.getClassLoader();
+		DeferredWorkQueue deferred = (DeferredWorkQueue) queue;
+		try {
+			NeoDeferredWork.runBlocking(NeoDeferredWork.syncExecutor(cl), deferred::runTasks);
+		} catch (Throwable drained) {
+			for (String id : DeferredWorkFailures.owners(deferred)) {
+				ModCatalog.mark(id, ModCatalog.Status.FAILED, "one of its deferred setup tasks threw during construct");
+			}
+			throw RegistrationStop.propagate(RegistrationStop.stop(cl,
+					RegistrationStop.deferredQueue(RegistrationStop.CONSTRUCTION), Reflect.unwrap(drained)));
+		}
+	}
+
+	/**
 	 * The init task native NeoForge runs {@code kind} as: {@code ModLoader.constructMods}' "Mod Construction", and
 	 * {@code CommonModLoader.load}'s "Common setup", "Sided setup", "Enqueue IMC", "Process IMC" and
 	 * "Complete loading of %d mods" (javap of 26.2.0.93).

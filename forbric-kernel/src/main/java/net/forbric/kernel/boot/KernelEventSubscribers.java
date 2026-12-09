@@ -77,6 +77,175 @@ public final class KernelEventSubscribers {
 		return dists.isEmpty() || dists.contains(side.distName());
 	}
 
+	/** One subscriber class that failed to load or register during a per-mod construction task. */
+	record SubscriberFailure(String modId, String className, Throwable cause) {}
+
+	/** One subscriber whose owner is not among the NeoForge mods with a per-mod construction task. */
+	private record Unowned(String modId, Subscriber sub) {}
+
+	/**
+	 * Pre-scanned guest {@code @EventBusSubscriber} classes grouped by owning mod id so each mod's construction task
+	 * can wire its own subscribers right after its {@code @Mod} constructors, on the same {@code modloading-worker}
+	 * thread with its own container active.
+	 */
+	static final class Plan {
+		private final ClassLoader cl;
+		private final NeoBusApi api;
+		private final java.util.Map<String, List<Subscriber>> byMod;
+		private final List<Unowned> unowned;
+		private final java.util.concurrent.atomic.AtomicInteger neoMethods = new java.util.concurrent.atomic.AtomicInteger();
+		private final int skippedSide;
+		private final java.util.concurrent.atomic.AtomicInteger skippedOwner = new java.util.concurrent.atomic.AtomicInteger();
+		private final int skippedFamily;
+		private final java.util.concurrent.atomic.AtomicInteger skippedFailed = new java.util.concurrent.atomic.AtomicInteger();
+
+		private Plan(ClassLoader cl, NeoBusApi api, java.util.Map<String, List<Subscriber>> byMod,
+				List<Unowned> unowned, int skippedSide, int skippedFamily) {
+			this.cl = cl;
+			this.api = api;
+			this.byMod = byMod;
+			this.unowned = unowned;
+			this.skippedSide = skippedSide;
+			this.skippedFamily = skippedFamily;
+		}
+
+		/**
+		 * Wires every {@code @EventBusSubscriber} belonging to {@code modId} on the current thread (already on a
+		 * {@code modloading-worker} with that mod's container active in {@code ModLoadingContext}). Stops on the first
+		 * failure for this mod, as native {@code FMLModContainer.constructMod} stops before {@code FMLConstructModEvent}.
+		 */
+		SubscriberFailure wireModHere(String modId, Object modBus) {
+			if (api == null) return null;
+			List<Subscriber> subs = byMod.get(modId);
+			if (subs == null || subs.isEmpty()) return null;
+			for (Subscriber sub : subs) {
+				try {
+					if (modBus == null) skippedOwner.incrementAndGet();
+					neoMethods.addAndGet(wireNeoSubscriberHere(cl, sub.className(), modBus, api));
+				} catch (Throwable t) {
+					Throwable real = Reflect.unwrap(t);
+					Caught.expected(real);
+					return new SubscriberFailure(modId, sub.className(), real);
+				}
+			}
+			return null;
+		}
+
+		/** Counts a failed mod's subscribers as skipped without overwriting its FAILED constructor row. */
+		void recordSkippedFailed(String modId) {
+			List<Subscriber> subs = byMod.get(modId);
+			if (subs != null && !subs.isEmpty()) skippedFailed.addAndGet(subs.size());
+		}
+
+		/** Skips a sibling mod's subscribers when another mod in the same jar failed construction (wthit shape). */
+		void skipForFailedJar(String modId) {
+			List<Subscriber> subs = byMod.get(modId);
+			if (subs == null || subs.isEmpty()) return;
+			for (Subscriber sub : subs) {
+				skippedFailed.incrementAndGet();
+				ModCatalog.mark(modId, ModCatalog.Status.DEGRADED, "its @EventBusSubscriber " + simpleName(sub.className())
+						+ " was not registered — a mod in its jar did not finish loading, so its classes may be half-initialised");
+			}
+		}
+
+		/**
+		 * Wires any subscribers whose owner has no per-mod task (e.g. an unnamed subscriber in a multi-mod jar) and
+		 * logs the {@code [Forbric/EBS]} summary lines expected by the gates.
+		 */
+		void finish(java.util.concurrent.Executor workers) {
+			if (api == null) return;
+			for (Unowned entry : unowned) {
+				String modId = entry.modId();
+				Subscriber sub = entry.sub();
+				if (didNotFinishLoading(modId)) {
+					skippedFailed.incrementAndGet();
+					ModCatalog.mark(modId, ModCatalog.Status.DEGRADED, "its @EventBusSubscriber " + simpleName(sub.className())
+							+ " was not registered — a mod in its jar did not finish loading, so its classes may be half-initialised");
+					continue;
+				}
+				try {
+					Object modBus = neoModBus(modId);
+					if (modBus == null) skippedOwner.incrementAndGet();
+					neoMethods.addAndGet(wireNeoSubscriber(cl, sub.className(), modBus, neoModContainer(modId), workers, api));
+				} catch (Throwable t) {
+					Throwable real = Reflect.unwrap(t);
+					Caught.expected(real);
+					KernelModLoader.NeoIdentity owner = modId == null ? null : KernelModLoader.publishedNeoMods().get(modId);
+					recordFailure(cl, modId, sub.className(), owner == null ? null : owner.container(), real);
+				}
+			}
+			logSummary(neoMethods.get(), skippedSide, skippedOwner.get(), skippedFamily, skippedFailed.get());
+		}
+	}
+
+	/**
+	 * Scans every jar in {@code modJars} once for guest {@code @EventBusSubscriber} classes and groups them by owning
+	 * mod id for per-mod construction tasks.
+	 */
+	static Plan prepare(ClassLoader cl, List<Path> modJars, Side side, java.util.Set<String> knownMods) {
+		NeoBusApi neo = NeoBusApi.resolve(cl);
+		if (neo == null) {
+			ForbricLog.debug("[Forbric/EBS] NeoForge's bus API is not present — skipping @EventBusSubscriber");
+			return new Plan(cl, null, java.util.Map.of(), List.of(), 0, 0);
+		}
+		java.util.Map<String, List<Subscriber>> byMod = new java.util.LinkedHashMap<>();
+		List<Unowned> unowned = new ArrayList<>();
+		int skippedSide = 0;
+		int skippedFamily = 0;
+		for (Path jar : modJars) {
+			List<Subscriber> subscribers = scan(jar);
+			if (subscribers.isEmpty()) continue;
+			List<ModAnnotationScanner.ModClassInfo> modsInJar = null;
+			for (Subscriber sub : subscribers) {
+				if (MultiLoaderArbiter.suppressedFor(jar, sub.family())) {
+					skippedFamily++;
+					ForbricLog.debug("[Forbric/EBS] skipping %s — %s does not own %s", sub.className(),
+							sub.family(), jar.getFileName());
+					continue;
+				}
+				if (!matchesSide(sub.dists(), side)) {
+					skippedSide++;
+					ForbricLog.debug("[Forbric/EBS] skipping %s — declares %s, running %s", sub.className(),
+							sub.dists(), side.distName());
+					continue;
+				}
+				if (sub.modId() == null || sub.modId().isBlank()) {
+					if (modsInJar == null) modsInJar = scanModClasses(jar);
+				}
+				String modId = ownerModId(sub, modsInJar, () -> KernelModLoader.soleClasslessNeoModIn(jar));
+				if (modId != null && knownMods.contains(modId)) {
+					byMod.computeIfAbsent(modId, k -> new ArrayList<>()).add(sub);
+				} else {
+					unowned.add(new Unowned(modId, sub));
+				}
+			}
+		}
+		return new Plan(cl, neo, byMod, unowned, skippedSide, skippedFamily);
+	}
+
+	/** Records one subscriber failure on the caller thread: log, ModCatalog, and pending CONSTRUCTION stop. */
+	static void recordFailure(ClassLoader cl, String modId, String className, Object container, Throwable real) {
+		ForbricLog.error("[Forbric/EBS] could not register %s%s — \"%s\" stops the boot on it", className,
+				causeChain(real), RegistrationStop.CONSTRUCTION);
+		registrationFailed(modId, className, real);
+		RegistrationStop.pending(RegistrationStop.CONSTRUCTION, modId,
+				RegistrationStop.failedToLoadMod(cl, container, real));
+	}
+
+	private static void logSummary(int neoMethods, int skippedSide, int skippedOwner, int skippedFamily, int skippedFailed) {
+		// gate-m4-canary greps "registered [0-9]+ @EventBusSubscriber" — keep this wording verbatim.
+		// KernelEventSubscribersGenuineBaseTest prints it on the genuine NeoForge base.
+		if (neoMethods > 0) {
+			ForbricLog.info("[Forbric/EBS] registered %d @EventBusSubscriber class(es) on the game bus", neoMethods);
+		}
+		if (neoMethods > 0 || skippedSide > 0 || skippedOwner > 0 || skippedFamily > 0) {
+			ForbricLog.info("[Forbric/EBS] %d NeoForge listener method(s); "
+					+ "%d skipped as wrong-side, %d skipped (owning mod has no bus), %d skipped as the other "
+					+ "family's half of a universal jar, %d skipped because the owning mod did not finish loading",
+					neoMethods, skippedSide, skippedOwner, skippedFamily, skippedFailed);
+		}
+	}
+
 	/** Scans + registers every guest mod's NeoForge {@code @EventBusSubscriber} class on NeoForge's buses. */
 	public static void registerAll(ClassLoader cl, List<Path> modJars, Side side) {
 		if (!(cl instanceof ForbricClassLoader)) {
