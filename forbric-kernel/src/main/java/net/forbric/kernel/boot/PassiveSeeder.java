@@ -1343,6 +1343,8 @@ public final class PassiveSeeder {
 	/** NeoForge's FML config, whose {@code earlyWindowControl} says whether FML shows (and so controls) a window early. */
 	static final String NEO_FML_CONFIG = ForeignType.FML_CONFIG.binary(Ecosystem.NEOFORGE);
 	static final String NEO_EARLY_WINDOW_CONTROL = "EARLY_WINDOW_CONTROL";
+	private static final Set<ClassLoader> SEEDED_NO_EARLY_WINDOW = java.util.Collections.synchronizedSet(
+			java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
 
 	/**
 	 * Makes NeoForge's {@code FMLConfig} answer {@code earlyWindowControl = false} on a client, because under the kernel
@@ -1366,6 +1368,10 @@ public final class PassiveSeeder {
 	 * the file and goes headless regardless, so the value a reader sees there is the file's, as here.
 	 */
 	static void seedNeoForgeNoEarlyWindow(ClassLoader gameLoader) {
+		if (SEEDED_NO_EARLY_WINDOW.contains(gameLoader)) {
+			ForbricLog.debug("[Forbric/Seed] NeoForge's FMLConfig already seeded with earlyWindowControl=false — skipping");
+			return;
+		}
 		try {
 			Class<?> config = Class.forName(NEO_FML_CONFIG, true, gameLoader);
 			Class<?> valueType = Class.forName(NEO_FML_CONFIG + "$ConfigValue", true, gameLoader);
@@ -1419,6 +1425,7 @@ public final class PassiveSeeder {
 						+ "back to %s", changed, loaded == null ? "no config" : "the config read from fml.toml");
 				return;
 			}
+			SEEDED_NO_EARLY_WINDOW.add(gameLoader);
 			ForbricLog.info("[Forbric/Seed] NeoForge's FMLConfig answers earlyWindowControl=false: the kernel never opens "
 					+ "NeoForge's early window (the game creates its own), so whatever plans around that window — a "
 					+ "GraphicsBootstrapper's driver workarounds — is told so; the other %d entries answer as before",
