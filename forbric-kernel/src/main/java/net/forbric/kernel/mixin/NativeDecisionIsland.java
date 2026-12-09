@@ -20,7 +20,6 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -53,6 +52,7 @@ import org.objectweb.asm.tree.analysis.SourceValue;
 
 import net.forbric.api.Ecosystem;
 import net.forbric.kernel.classloading.ForbricClassLoader;
+import net.forbric.kernel.transform.EditedMethodFrames;
 import net.forbric.kernel.transform.MergedBaseFrameRecomputer;
 import net.forbric.kernel.util.ForbricLog;
 import net.forbric.kernel.util.Caught;
@@ -697,14 +697,7 @@ public final class NativeDecisionIsland {
 		}
 		if (!changed) return bytes;
 		try {
-			MergedBaseFrameRecomputer hierarchy = new MergedBaseFrameRecomputer(path -> resource(loader, path));
-			ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS) {
-				@Override protected String getCommonSuperClass(String a, String b) {
-					return hierarchy.commonSuperClass(a, b);
-				}
-			};
-			node.accept(writer);
-			return writer.toByteArray();
+			return EditedMethodFrames.write(node, bytes, new MergedBaseFrameRecomputer(path -> resource(loader, path)));
 		} catch (RuntimeException unwritable) {
 			Caught.warn(unwritable, "[Forbric/Mixin] could not write %s with its native decisions put back; it stays as the base has it", binary);
 			return bytes;
