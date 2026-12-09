@@ -135,6 +135,13 @@ class NativeDropXpInjectorExecutionTest {
 		 public class ForwardXpBlock extends net.minecraft.world.level.block.DropExperienceBlock{public ForwardXpBlock(){super(4);}
 		  @Override protected void spawnAfterBreak(BlockState state,ServerLevel level,BlockPos pos,ItemStack tool,boolean dropXp){super.spawnAfterBreak(state,level,pos,tool,dropXp);}}
 		 """),
+		// Conditionally forwards dropXp && tool != null to the ore: must keep the ore's experience, not drop it to 0.
+		Map.entry("modfabric.CondToOreBlock", """
+		 package modfabric;
+		 import net.minecraft.core.BlockPos;import net.minecraft.server.level.ServerLevel;import net.minecraft.world.item.ItemStack;import net.minecraft.world.level.block.state.BlockState;
+		 public class CondToOreBlock extends net.minecraft.world.level.block.DropExperienceBlock{public static Boolean handed;public CondToOreBlock(){super(9);}
+		  @Override protected void spawnAfterBreak(BlockState state,ServerLevel level,BlockPos pos,ItemStack tool,boolean dropXp){handed=dropXp;super.spawnAfterBreak(state,level,pos,tool,dropXp&&tool!=null);}}
+		 """),
 		// A NeoForge mod's block of the same shape: its own game hands it false, so its branch stays dead.
 		Map.entry("modneo.NeoOwnXpBlock", ownXp("modneo", "NeoOwnXpBlock", "net.minecraft.world.level.block.Block", "")));
 
@@ -164,6 +171,8 @@ class NativeDropXpInjectorExecutionTest {
 		assertEquals(new Drop(true, 0, 7), game.breakBlock("modfabric.OwnXpBlock"), "handed true, the event starts from 0, its own 7 drop");
 		assertEquals(new Drop(true, 9, 16), game.breakBlock("modfabric.OreXpBlock"),
 				"handed true and handing the break on to the ore: the ore's 9 from the event and its own 7, as vanilla drops both");
+		assertEquals(new Drop(true, 9, 9), game.breakBlock("modfabric.CondToOreBlock"),
+				"conditionally forwarding dropXp && tool != null to the ore: the event keeps the ore's 9 instead of zeroing it");
 	}
 
 	/** An override over an ore that does not hand the break on to it: the ore's getExpDrop never drops natively, its own 7 do. */

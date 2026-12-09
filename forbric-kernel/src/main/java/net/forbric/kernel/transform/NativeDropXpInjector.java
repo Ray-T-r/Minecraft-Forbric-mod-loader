@@ -57,9 +57,11 @@ import net.forbric.kernel.util.ForbricSwitches;
  * class's {@code getExpDrop} stands for that class's own {@code spawnAfterBreak} experience, so it is kept where the mod's
  * override hands the break on to it (calls its parent's with {@code dropXp}, or {@code true}) and dropped where the override
  * does not — natively that experience never drops, and here it would drop on top of the mod's own. A {@code getExpDrop} the mod's
- * own class declares (multi-loader code compiled into a Fabric jar) is never called natively and is dropped too; where it
- * overrides a game class's, which the override does hand the break on to, the two cannot be told apart and the block keeps
- * NeoForge's contract. The relay of {@code tryDropExperience} ({@code KernelServerDuties}) is skipped for a block whose starting
+ * own class declares (multi-loader code compiled into a Fabric jar) is never called natively, so where the override reads
+ * {@code dropXp} it is dropped to avoid double-dropping (or, if it overrides a game class's that the break is handed on to, the
+ * two cannot be told apart and the block keeps NeoForge's contract); where the override does not read {@code dropXp} the block
+ * keeps NeoForge's contract, consistent with a block declaring {@code getExpDrop} without overriding {@code spawnAfterBreak}.
+ * The relay of {@code tryDropExperience} ({@code KernelServerDuties}) is skipped for a block whose starting
  * experience is dropped: natively its game's {@code tryDropExperience} is never reached.
  *
  * <p>Everything else stays NeoForge's: a block of the game, of NeoForge's ecosystem, or whose override does not read
@@ -161,6 +163,9 @@ public final class NativeDropXpInjector implements ClassTransformer {
 		if (receiver == null || receiver.insns.isEmpty() || !receiver.insns.stream()
 				.allMatch(insn -> insn instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD && load.var == state))
 			return declined("its spawnAfterBreak call is not made on the block state it is handed");
+		SourceValue dropXpArg = atSpawn.getStack(atSpawn.getStackSize() - 1);
+		if (dropXpArg == null || dropXpArg.insns.size() != 1 || !dropXpArg.insns.contains(constant))
+			return declined("its spawnAfterBreak false argument does not come solely from that constant");
 		// The one drops event, kept in a local right where it is constructed: its experience is what the hook pops.
 		List<MethodInsnNode> events = new ArrayList<>();
 		for (AbstractInsnNode insn : hook.instructions)
@@ -258,7 +263,7 @@ public final class NativeDropXpInjector implements ClassTransformer {
 	}
 
 	/**
-	 * The verdict for {@code type}, read off its classes' own bytes (served by their loaders).
+	 * The verdict for {@code type}, read off its classes' own bytes (served by their loaders, before mixin weaving).
 	 *
 	 * <p>A class of the game or of a library has only such classes above it: the game's own {@code spawnAfterBreak} runs,
 	 * which is NeoForge's contract. Otherwise the body a break runs is the first class from {@code type} up declaring it; when
@@ -311,7 +316,7 @@ public final class NativeDropXpInjector implements ClassTransformer {
 		}
 		boolean keepsStart;
 		if (own == null) keepsStart = game == null || reachesGame;
-		else if (game != null && reachesGame) return CARRIER;
+		else if (!reads || (game != null && reachesGame)) return CARRIER;
 		else keepsStart = false;
 		return new Verdict(reads, keepsStart);
 	}
@@ -326,17 +331,36 @@ public final class NativeDropXpInjector implements ClassTransformer {
 		Type[] parameters = Type.getArgumentTypes(method.desc);
 		for (int i = 0; i < parameters.length - 1; i++) slot += parameters[i].getSize();
 		boolean reads = false, handsOn = false;
-		for (AbstractInsnNode insn : method.instructions) {
+		Frame<SourceValue>[] frames = null;
+		int index = 0;
+		for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext(), index++) {
 			if (insn instanceof VarInsnNode local && local.var == slot) {
 				if (local.getOpcode() != Opcodes.ILOAD || !parentCall(next(insn), self)) reads = true;
 			} else if (insn instanceof IincInsnNode increment && increment.var == slot) {
 				reads = true;
 			} else if (parentCall(insn, self)) {
-				AbstractInsnNode argument = previous(insn);
-				if (argument == null || argument.getOpcode() != Opcodes.ICONST_0) handsOn = true;
+				if (frames == null) frames = analyze(self, method);
+				Frame<SourceValue> frame = frames[index];
+				if (frame != null && !constantTop(frame, Opcodes.ICONST_0)) handsOn = true;
 			}
 		}
 		return new Shape(reads, handsOn);
+	}
+
+	private static Frame<SourceValue>[] analyze(String owner, MethodNode method) {
+		try {
+			return new Analyzer<>(new SourceInterpreter()).analyze(owner, method);
+		} catch (AnalyzerException unreadable) {
+			throw new IllegalStateException("could not follow " + owner + "." + method.name + method.desc, unreadable);
+		}
+	}
+
+	/** Whether the top-of-stack value at {@code frame} comes solely from instructions with {@code opcode}. */
+	private static boolean constantTop(Frame<SourceValue> frame, int opcode) {
+		if (frame == null || frame.getStackSize() < 1) return false;
+		SourceValue argument = frame.getStack(frame.getStackSize() - 1);
+		return argument != null && !argument.insns.isEmpty()
+				&& argument.insns.stream().allMatch(src -> src.getOpcode() == opcode);
 	}
 
 	private static boolean parentCall(AbstractInsnNode insn, String self) {
@@ -411,10 +435,22 @@ public final class NativeDropXpInjector implements ClassTransformer {
 		int calls = 0;
 		for (MethodNode method : nativeBlock.methods) {
 			if (!method.name.equals("dropResources") || (method.access & Opcodes.ACC_STATIC) == 0 || method.instructions == null) continue;
-			for (AbstractInsnNode insn : method.instructions) {
+			Frame<SourceValue>[] frames = null;
+			int index = 0;
+			for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext(), index++) {
 				if (!(insn instanceof MethodInsnNode call) || !call.name.equals(SPAWN) || !call.desc.equals(STATE_SPAWN_DESC)) continue;
-				AbstractInsnNode argument = previous(call);
-				if (argument == null || argument.getOpcode() != Opcodes.ICONST_1) return false;
+				if (frames == null) {
+					try {
+						frames = new Analyzer<>(new SourceInterpreter()).analyze(nativeBlock.name, method);
+					} catch (AnalyzerException unreadable) {
+						Caught.warn(unreadable, "[Forbric/Experience] could not follow %s.%s%s; its blocks keep NeoForge's dropXp=false",
+								nativeBlock.name, method.name, method.desc);
+						return false;
+					}
+				}
+				Frame<SourceValue> frame = frames[index];
+				if (frame == null) continue;
+				if (!constantTop(frame, Opcodes.ICONST_1)) return false;
 				calls++;
 			}
 		}

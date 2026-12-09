@@ -44,6 +44,11 @@ class NativeDropXpInjectorTest {
 		block("modfabric.Child", "modfabric.OwnXpBlock", SPAWN + "super.spawnAfterBreak(state,level,pos,tool,dropXp);}"),
 		block("modfabric.FalseToOre", "net.minecraft.world.level.block.DropExperienceBlock",
 				SPAWN + "super.spawnAfterBreak(state,level,pos,tool,false);if(dropXp)popExperience(level,pos,7);}"),
+		// Conditional forwarding: javac puts ICONST_0 right before the parent invokespecial (after the false branch's label).
+		block("modfabric.CondToOre", "net.minecraft.world.level.block.DropExperienceBlock",
+				SPAWN + "super.spawnAfterBreak(state,level,pos,tool,dropXp&&tool!=null);}"),
+		block("modfabric.TernaryToOre", "net.minecraft.world.level.block.DropExperienceBlock",
+				SPAWN + "super.spawnAfterBreak(state,level,pos,tool,tool!=null?dropXp:false);}"),
 		block("modfabric.TrueToOre", "net.minecraft.world.level.block.DropExperienceBlock",
 				SPAWN + "super.spawnAfterBreak(state,level,pos,tool,true);}"),
 		block("modfabric.AlwaysOverOre", "net.minecraft.world.level.block.DropExperienceBlock", SPAWN + "popExperience(level,pos,5);}"),
@@ -56,6 +61,9 @@ class NativeDropXpInjectorTest {
 				SPAWN + "super.spawnAfterBreak(state,level,pos,tool,dropXp);if(dropXp)popExperience(level,pos,7);}\n" + EXP + "return 7;}"),
 		block("modfabric.OwnExpDropOverOre", "net.minecraft.world.level.block.DropExperienceBlock",
 				SPAWN + "super.spawnAfterBreak(state,level,pos,tool,dropXp);if(dropXp)popExperience(level,pos,7);}\n" + EXP + "return 16;}"),
+		block("modfabric.ForwardWithOwnExpDrop", "net.minecraft.world.level.block.Block",
+				SPAWN + "super.spawnAfterBreak(state,level,pos,tool,dropXp);}\n" + EXP + "return 7;}"),
+		block("modfabric.OwnExpDropOnly", "net.minecraft.world.level.block.Block", EXP + "return 7;}"),
 		block("modfabric.OverReadingGame", "net.minecraft.world.level.block.ReadingGameBlock",
 				SPAWN + "super.spawnAfterBreak(state,level,pos,tool,dropXp);if(dropXp)popExperience(level,pos,7);}"),
 		// A game class that itself reads dropXp: handing it true would change the game, so nothing is handed true over it.
@@ -90,6 +98,12 @@ class NativeDropXpInjectorTest {
 		 public class Mixed{
 		  public static void dropResources(BlockState state,ServerLevel level,BlockPos pos){state.spawnAfterBreak(level,pos,new ItemStack(),true);}
 		  public static void dropResources(BlockState state,ServerLevel level,BlockPos pos,ItemStack tool){state.spawnAfterBreak(level,pos,tool,false);}}
+		 """),
+		Map.entry("nativeref.Conditional", """
+		 package nativeref;import net.minecraft.core.BlockPos;import net.minecraft.server.level.ServerLevel;import net.minecraft.world.item.ItemStack;
+		 import net.minecraft.world.level.block.state.BlockState;
+		 public class Conditional{
+		  public static void dropResources(BlockState state,ServerLevel level,BlockPos pos,ItemStack tool){state.spawnAfterBreak(level,pos,tool,tool==null?false:true);}}
 		 """));
 
 	private Map<String, byte[]> compiled;
@@ -130,6 +144,10 @@ class NativeDropXpInjectorTest {
 		assertEquals(OWN, judge(loader, "modfabric.OwnXpBlock"), "its own branch, over Block: the event's 0 stands");
 		assertEquals(OWN, judge(loader, "modfabric.OreXpBlock"), "its own branch, handing the break on to the ore: the ore's experience stands");
 		assertEquals(OWN, judge(loader, "modfabric.Child"), "a Fabric override that forwards to a Fabric parent that reads it");
+		assertEquals(OWN, judge(loader, "modfabric.CondToOre"),
+				"conditionally forwards dropXp&&cond to the ore: ICONST_0 sits before invokespecial, but dropXp can reach the ore so its experience stands");
+		assertEquals(OWN, judge(loader, "modfabric.TernaryToOre"),
+				"ternary tool!=null?dropXp:false over the ore: dropXp can reach the ore so its experience stands");
 		assertEquals(OWN_ONLY, judge(loader, "modfabric.BypassXpBlock"), "skips the ore: the ore's experience is dropped from the event");
 		assertEquals(OWN_ONLY, judge(loader, "modfabric.FalseToOre"), "hands the ore false: natively the ore drops nothing");
 		assertEquals(OWN_ONLY, judge(loader, "modfabric.KeepsInLocal"), "reads dropXp through a local and hands the ore false");
@@ -152,6 +170,10 @@ class NativeDropXpInjectorTest {
 		assertEquals(carrier, judge(loader, "modfabric.OverReadingGame"), "over a game class that reads dropXp itself");
 		assertEquals(carrier, judge(loader, "modfabric.OwnExpDropOverOre"),
 				"its own getExpDrop over the ore's, and it hands the break on to the ore: which experience is the ore's cannot be told");
+		assertEquals(carrier, judge(loader, "modfabric.ForwardWithOwnExpDrop"),
+				"its own getExpDrop with an unrelated forwarding spawnAfterBreak that does not read dropXp: keeps NeoForge's contract, consistent with no override");
+		assertEquals(carrier, judge(loader, "modfabric.OwnExpDropOnly"),
+				"its own getExpDrop with no spawnAfterBreak override: keeps NeoForge's contract");
 	}
 
 	/** Which game hands true is read off its native Block, not assumed for an ecosystem. */
@@ -160,6 +182,8 @@ class NativeDropXpInjectorTest {
 		assertTrue(NativeDropXpInjector.handsTrue(node("nativeref/Vanilla")));
 		assertFalse(NativeDropXpInjector.handsTrue(node("nativeref/Hooked")), "no spawnAfterBreak call at all");
 		assertFalse(NativeDropXpInjector.handsTrue(node("nativeref/Mixed")), "one dropResources hands false");
+		assertFalse(NativeDropXpInjector.handsTrue(node("nativeref/Conditional")),
+				"conditional dropResources whose last branch pushes true does not hand a constant true");
 		natives("nativeref/Mixed");
 		assertEquals(NativeDropXpInjector.CARRIER, judge(loader, "modfabric.OwnXpBlock"));
 		NativeDropXpInjector.sourcesForTest(NativeDropXpInjectorExecutionTest::ecosystem, e -> null, true);
