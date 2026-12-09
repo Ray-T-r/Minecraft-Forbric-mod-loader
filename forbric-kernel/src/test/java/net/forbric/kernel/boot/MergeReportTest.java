@@ -134,6 +134,66 @@ class MergeReportTest {
 		}
 	}
 
+	@Test
+	void independentImplementationsAreNotDescribedAsTwoBuildsOfOneMod(@TempDir Path dir) throws Exception {
+		Path mods = Files.createDirectories(dir.resolve("mods"));
+		Path fab = fabricJarWithClass(mods, "portx-fabric.jar", "portx", "1.0.0", "com/flyport/portx/AllBlocks");
+		Path neo = neoJarWithClass(mods, "portx-neoforge.jar", "portx", "1.0.0", "com/adaptedport/portx/AllBlocks");
+		DuplicateModArbiter.reset();
+		MultiLoaderArbiter.reset();
+		net.forbric.api.CompatibilityFindings.reset();
+		ArbitratedAwayClasses.reset();
+		try {
+			Locale.setDefault(Locale.ENGLISH);
+			DuplicateModArbiter.Decision d = DuplicateModArbiter.arbitrate(mods, net.fabricmc.api.EnvType.SERVER);
+			assertFalse(d.independent().isEmpty(), "precondition: pair is detected as independent");
+			String en = report(dir);
+			assertTrue(en.contains("portx-neoforge.jar") && en.contains("portx-fabric.jar"), en);
+			assertFalse(en.contains("Two builds of one mod share nearly all their classes"),
+					"must not claim independent implementations share nearly all their classes:\n" + en);
+			assertTrue(en.contains("independent implementation"), en);
+
+			Locale.setDefault(Locale.SIMPLIFIED_CHINESE);
+			MergeReport.write(dir, mods, d);
+			String zh = report(dir);
+			assertFalse(zh.contains("同一个 mod 的两份构建,绝大部分类是一样的"),
+					"must not claim independent implementations are two builds of one mod:\n" + zh);
+			assertTrue(zh.contains("两个独立实现"), zh);
+		} finally {
+			DuplicateModArbiter.reset();
+			MultiLoaderArbiter.reset();
+			net.forbric.api.CompatibilityFindings.reset();
+			ArbitratedAwayClasses.reset();
+		}
+		assertTrue(Files.exists(fab) && Files.exists(neo));
+	}
+
+	@Test
+	void mixedDoubleBuildAndIndependentPairDescribesEachAccurately(@TempDir Path dir) throws Exception {
+		Path mods = Files.createDirectories(dir.resolve("mods"));
+		fabricJarWithClass(mods, "portx-fabric.jar", "portx", "1.0.0", "com/flyport/portx/AllBlocks");
+		neoJarWithClass(mods, "portx-neoforge.jar", "portx", "1.0.0", "com/adaptedport/portx/AllBlocks");
+		fabricJarWithClass(mods, "same-fabric.jar", "samemod", "1.0.0", "com/same/Common");
+		neoJarWithClass(mods, "same-neoforge.jar", "samemod", "1.0.0", "com/same/Common");
+		DuplicateModArbiter.reset();
+		MultiLoaderArbiter.reset();
+		net.forbric.api.CompatibilityFindings.reset();
+		ArbitratedAwayClasses.reset();
+		try {
+			Locale.setDefault(Locale.ENGLISH);
+			DuplicateModArbiter.arbitrate(mods, net.fabricmc.api.EnvType.SERVER);
+			String en = report(dir);
+			assertTrue(en.contains("* portx") && en.contains("* samemod"), en);
+			assertTrue(en.contains("Two builds of one mod share nearly all their classes"), en);
+			assertTrue(en.contains("independent implementation"), en);
+		} finally {
+			DuplicateModArbiter.reset();
+			MultiLoaderArbiter.reset();
+			net.forbric.api.CompatibilityFindings.reset();
+			ArbitratedAwayClasses.reset();
+		}
+	}
+
 	// --- helpers -----------------------------------------------------------------------------------------------
 
 	private static DuplicateModArbiter.Decision decision(Path winner, Map<String, Path> owners) {
@@ -185,6 +245,38 @@ class MergeReportTest {
 					.append("\"\nmandatory=true\nversionRange=\"[1,)\"\n");
 		}
 		return jar(mods, name, "META-INF/neoforge.mods.toml", toml.toString());
+	}
+
+	private static Path fabricJarWithClass(Path mods, String name, String id, String version, String internalClass)
+			throws IOException {
+		return jarWithClass(mods, name, "fabric.mod.json",
+				"{\"schemaVersion\":1,\"id\":\"" + id + "\",\"version\":\"" + version + "\"}", internalClass);
+	}
+
+	private static Path neoJarWithClass(Path mods, String name, String id, String version, String internalClass)
+			throws IOException {
+		return jarWithClass(mods, name, "META-INF/neoforge.mods.toml",
+				"modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"" + id
+						+ "\"\nversion=\"" + version + "\"\n",
+				internalClass);
+	}
+
+	private static Path jarWithClass(Path mods, String name, String entry, String content, String internalClass)
+			throws IOException {
+		Path jar = mods.resolve(name);
+		org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
+		cw.visit(org.objectweb.asm.Opcodes.V21, org.objectweb.asm.Opcodes.ACC_PUBLIC, internalClass, null,
+				"java/lang/Object", null);
+		cw.visitEnd();
+		try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(jar))) {
+			zip.putNextEntry(new ZipEntry(entry));
+			zip.write(content.getBytes(StandardCharsets.UTF_8));
+			zip.closeEntry();
+			zip.putNextEntry(new ZipEntry(internalClass + ".class"));
+			zip.write(cw.toByteArray());
+			zip.closeEntry();
+		}
+		return jar;
 	}
 
 	private static Path jar(Path mods, String name, String entry, String content) throws IOException {

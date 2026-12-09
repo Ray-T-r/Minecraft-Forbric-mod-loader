@@ -28,6 +28,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.jar.JarFile;
 import java.util.zip.ZipEntry;
 
@@ -115,9 +116,14 @@ public final class DuplicateModArbiter {
 	 * <p>{@code independent} maps each unselected jar that claims a loaded mod's id but shares none of its classes to
 	 * the selected jar it shares nothing with: two different mods under one id (two independent ports), not two builds
 	 * of one mod. Never a rescue jar; see {@link #independentImplementations}.
+	 *
+	 * <p>{@code crossEcosystemIds} is the subset of {@code ownerByModId}'s keys whose claimants span more than one
+	 * ecosystem — the ids a player can actually switch between loaders in {@code forbric-mods.txt} and that
+	 * {@link MergeReport} reports. Same-ecosystem duplicates (such as a Fabric library bundled by two Fabric mods)
+	 * stay in {@code ownerByModId} for internal callers without pretending to be a cross-ecosystem merge.
 	 */
 	public record Decision(Set<Path> suppressedJars, Map<String, Path> ownerByModId, List<Alias> aliases, Set<Path> rescueJars,
-			Map<Path, Path> independent) {
+			Map<Path, Path> independent, Set<String> crossEcosystemIds) {
 		/** The top-level-only passes, where every suppressed jar is exactly such another-ecosystem build. */
 		public Decision(Set<Path> suppressedJars, Map<String, Path> ownerByModId, List<Alias> aliases) {
 			this(suppressedJars, ownerByModId, aliases, suppressedJars);
@@ -125,6 +131,11 @@ public final class DuplicateModArbiter {
 
 		public Decision(Set<Path> suppressedJars, Map<String, Path> ownerByModId, List<Alias> aliases, Set<Path> rescueJars) {
 			this(suppressedJars, ownerByModId, aliases, rescueJars, Map.of());
+		}
+
+		public Decision(Set<Path> suppressedJars, Map<String, Path> ownerByModId, List<Alias> aliases, Set<Path> rescueJars,
+				Map<Path, Path> independent) {
+			this(suppressedJars, ownerByModId, aliases, rescueJars, independent, Set.copyOf(ownerByModId.keySet()));
 		}
 
 		public boolean suppressed(Path jar) {
@@ -309,14 +320,14 @@ public final class DuplicateModArbiter {
 						"Some libraries bundled in this mod were not examined and will not be loaded", List.of(issue.source() + ": " + issue.detail())));
 			}
 			List<Alias> aliases = new ArrayList<>(universalAliases); aliases.addAll(inventory.universalAliases());
-			decision = decisionFromSelection(all, aliases, "whole-instance", result);
+			decision = decisionFromSelection(all, aliases, "whole-instance", result, inventory::payloadRelated);
 			Set<Path> suppressed = new LinkedHashSet<>(decision.suppressedJars());
 			for (var node : inventory.nodes().values()) if (!result.selected().contains(node.path())) suppressed.add(node.path());
 			// One listing per jar for both class comparisons below.
 			Map<Path, Set<String>> read = new HashMap<>();
 			Map<Path, Path> independent = independentImplementations(inventory, result, read);
 			decision = new Decision(Set.copyOf(suppressed), decision.ownerByModId(), decision.aliases(),
-					rescuable(inventory, result, independent.keySet()), Map.copyOf(independent));
+					rescuable(inventory, result, independent.keySet()), Map.copyOf(independent), decision.crossEcosystemIds());
 			reportIndependent(inventory, independent);
 			// Each physical candidate owns only its own classes. Do not count losing nested classes as a root's.
 			for (String line : divergenceReport(all, decision, read)) ForbricLog.info("%s", line);
@@ -342,7 +353,7 @@ public final class DuplicateModArbiter {
 		Set<Path> suppressed = new LinkedHashSet<>(decision.suppressedJars());
 		suppressed.addAll(disabled);
 		return new Decision(Set.copyOf(suppressed), decision.ownerByModId(), decision.aliases(), decision.rescueJars(),
-				decision.independent());
+				decision.independent(), decision.crossEcosystemIds());
 	}
 
 	/**
@@ -763,6 +774,7 @@ public final class DuplicateModArbiter {
 
 		Set<Path> suppressed = new LinkedHashSet<>(phase1.suppressedJars());
 		Map<String, Path> owners = new LinkedHashMap<>(phase1.ownerByModId());
+		Set<String> crossEcosystemIds = new LinkedHashSet<>(phase1.crossEcosystemIds());
 		List<Alias> aliases = new ArrayList<>(phase1.aliases());
 		int contested = 0;
 		for (Map.Entry<String, List<Claim>> e : byId.entrySet()) {
@@ -802,6 +814,7 @@ public final class DuplicateModArbiter {
 
 			contested++;
 			owners.put(e.getKey(), winner.jar().toAbsolutePath());
+			crossEcosystemIds.add(e.getKey());
 			Set<Ecosystem> lost = new LinkedHashSet<>();
 			for (Claim claim : claimants) {
 				if (claim == winner) continue;
@@ -851,7 +864,8 @@ public final class DuplicateModArbiter {
 		// because a nested contest happened to rebuild the decision.
 		Set<Path> rescue = new LinkedHashSet<>(suppressed);
 		for (Path jar : phase1.suppressedJars()) if (!phase1.rescueJars().contains(jar)) rescue.remove(jar);
-		return new Decision(Set.copyOf(suppressed), Map.copyOf(owners), List.copyOf(aliases), Set.copyOf(rescue), phase1.independent());
+		return new Decision(Set.copyOf(suppressed), Map.copyOf(owners), List.copyOf(aliases), Set.copyOf(rescue),
+				phase1.independent(), Set.copyOf(crossEcosystemIds));
 	}
 
 	/** The pure half: decide from claims alone. Package-visible so tests can drive it without a filesystem. */
@@ -903,7 +917,7 @@ public final class DuplicateModArbiter {
 		int limit = Math.max(1, Math.min(1_000_000, Integer.getInteger("forbric.arbitrationMaxNodes", 100_000)));
 		JointCandidateSelector.Result result = JointCandidateSelector.solve(claims, rules, preference(), overrides, limit);
 		reportSelection(claims, result, overrides);
-		return decisionFromSelection(claims, universalAliases, pass, result);
+		return decisionFromSelection(claims, universalAliases, pass, result, (a, b) -> false);
 	}
 
 	/**
@@ -923,25 +937,43 @@ public final class DuplicateModArbiter {
 				selection.impossibleOverrides());
 	}
 
+	/** True when at least two distinct claimants are not related as a wrapper and its own same-identity payload. */
+	private static boolean hasCompetingClaimants(List<Claim> claimants, BiPredicate<Path, Path> sameMod) {
+		for (int i = 0; i < claimants.size(); i++) {
+			Path a = JointCandidateSelector.path(claimants.get(i));
+			for (int j = i + 1; j < claimants.size(); j++) {
+				Path b = JointCandidateSelector.path(claimants.get(j));
+				if (!a.equals(b) && !sameMod.test(a, b)) return true;
+			}
+		}
+		return false;
+	}
+
 	private static Decision decisionFromSelection(List<Claim> claims, List<Alias> universalAliases, String pass,
-			JointCandidateSelector.Result result) {
+			JointCandidateSelector.Result result, BiPredicate<Path, Path> sameMod) {
 		Map<String, List<Claim>> byId = new java.util.TreeMap<>();
 		for (Claim claim : claims) for (String id : claim.modIds()) byId.computeIfAbsent(JointCandidateSelector.key(id), ignored -> new ArrayList<>()).add(claim);
-		long contested = byId.values().stream().filter(list -> list.size() > 1).count();
 		Set<Path> suppressed = new LinkedHashSet<>(); Map<String, Path> owners = new LinkedHashMap<>();
+		Set<String> crossEcosystemIds = new LinkedHashSet<>();
 		for (Claim claim : claims) if (!result.selected().contains(JointCandidateSelector.path(claim))) suppressed.add(claim.jar().toAbsolutePath());
 		List<Alias> aliases = new ArrayList<>(universalAliases);
+		long contested = 0;
+		long sameEcosystemDuplicates = 0;
 		for (var entry : byId.entrySet()) {
-			if (entry.getValue().size() < 2) continue;
-			Claim winner = entry.getValue().stream().filter(c -> result.selected().contains(JointCandidateSelector.path(c))).findFirst().orElse(null);
+			List<Claim> claimants = entry.getValue();
+			if (claimants.size() < 2 || !hasCompetingClaimants(claimants, sameMod)) continue;
+			Claim winner = claimants.stream().filter(c -> result.selected().contains(JointCandidateSelector.path(c))).findFirst().orElse(null);
 			if (winner == null) continue;
+			contested++;
+			Set<Ecosystem> families = new LinkedHashSet<>();
 			Set<Ecosystem> lost = new LinkedHashSet<>();
-			for (Claim claim : entry.getValue()) {
+			for (Claim claim : claimants) {
+				if (claim.ecosystem() != null) families.add(claim.ecosystem());
 				for (String id : claim.modIds()) if (JointCandidateSelector.key(id).equals(entry.getKey())) owners.put(id, winner.jar().toAbsolutePath());
 				if (suppressed.contains(claim.jar().toAbsolutePath()) && claim.ecosystem() != winner.ecosystem()) lost.add(claim.ecosystem());
 			}
 			String winningId = winner.modIds().stream().filter(id -> JointCandidateSelector.key(id).equals(entry.getKey())).findFirst().orElse(entry.getKey());
-			for (Claim claim : entry.getValue()) {
+			for (Claim claim : claimants) {
 				if (!suppressed.contains(claim.jar().toAbsolutePath()) || claim.ecosystem() == winner.ecosystem()) continue;
 				for (String id : claim.modIds()) {
 					if (!JointCandidateSelector.key(id).equals(entry.getKey())) continue;
@@ -949,13 +981,25 @@ public final class DuplicateModArbiter {
 					if (!aliases.contains(alias)) aliases.add(alias);
 				}
 			}
-			ForbricLog.info("[Forbric/DupeId] mod id '%s' claimed by %d jars — loading %s (%s)%s", winningId,
-					entry.getValue().size(), winner.jar().getFileName(), winner.ecosystem(), lost.isEmpty() ? "" : ", aliased into " + lost);
+			if (families.size() >= 2) {
+				crossEcosystemIds.add(winningId);
+				ForbricLog.info("[Forbric/DupeId] mod id '%s' claimed by %d jars — loading %s (%s)%s", winningId,
+						claimants.size(), winner.jar().getFileName(), winner.ecosystem(), lost.isEmpty() ? "" : ", aliased into " + lost);
+			} else {
+				sameEcosystemDuplicates++;
+				ForbricLog.debug("[Forbric/DupeId] mod id '%s' claimed by %d jars within %s — loading %s", winningId,
+						claimants.size(), winner.ecosystem(), winner.jar().getFileName());
+			}
+		}
+		if (sameEcosystemDuplicates > 0) {
+			ForbricLog.info("[Forbric/DupeId] %d same-ecosystem duplicate mod id(s) deduplicated to one copy each",
+					sameEcosystemDuplicates);
 		}
 		logUniversalAliases(universalAliases);
 		ForbricLog.info("[Forbric/DupeId] cross-jar arbitration (%s): %d duplicate mod id(s), %d jar(s) suppressed, %d presence alias(es)",
 				pass, contested, suppressed.size(), aliases.size());
-		return new Decision(Set.copyOf(suppressed), Map.copyOf(owners), List.copyOf(aliases));
+		return new Decision(Set.copyOf(suppressed), Map.copyOf(owners), List.copyOf(aliases),
+				Set.copyOf(suppressed), Map.of(), Set.copyOf(crossEcosystemIds));
 	}
 
 	private static void reportSelection(List<Claim> claims, JointCandidateSelector.Result result, Map<String, Ecosystem> overrides) {
@@ -1318,17 +1362,19 @@ public final class DuplicateModArbiter {
 	 * <p>Best-effort. A read-only rundir must cost a debug line, not the boot.
 	 */
 	private static void writeOverrideTemplate(Path rundir, Decision decision) {
-		if (rundir == null || decision.ownerByModId().isEmpty()) return;
+		if (rundir == null || decision.crossEcosystemIds().isEmpty()) return;
 		Path file = rundir.resolve(OVERRIDE_FILE);
 		if (Files.exists(file)) return;
 
 		try {
 			StringBuilder out = new StringBuilder();
 			for (String line : MergeReport.overrideTemplateHeader()) out.append(line).append('\n');
-			for (Map.Entry<String, Path> e : decision.ownerByModId().entrySet()) {
+			for (String id : decision.crossEcosystemIds().stream().sorted().toList()) {
+				Path winner = decision.ownerByModId().get(id);
+				if (winner == null) continue;
 				// A winner is never a refused jar: a refused jar claims no id.
-				JarClaim claim = MultiLoaderArbiter.claimOf(e.getValue());
-				out.append("# ").append(e.getKey()).append(" = ")
+				JarClaim claim = MultiLoaderArbiter.claimOf(winner);
+				out.append("# ").append(id).append(" = ")
 						.append(claim instanceof JarClaim.Owned owned ? owned.ecosystem().configId() : "fabric")
 						.append('\n');
 			}

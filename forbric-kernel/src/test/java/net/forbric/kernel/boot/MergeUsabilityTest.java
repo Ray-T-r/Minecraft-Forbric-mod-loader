@@ -198,4 +198,67 @@ class MergeUsabilityTest {
 		assertFalse(Files.exists(rundir.resolve(DuplicateModArbiter.OVERRIDE_FILE)));
 		assertFalse(Files.exists(rundir.resolve(".forbric-kernel").resolve("merge-report.txt")));
 	}
+
+	@Test
+	void sameEcosystemNestedDuplicatesProduceNeitherOverrideFileNorMergeReport(@TempDir Path rundir) throws Exception {
+		Locale.setDefault(Locale.ENGLISH);
+		Path mods = Files.createDirectories(rundir.resolve("mods"));
+		jarWithNested(mods.resolve("a.jar"), "a", "1.0.0", "META-INF/jars/lib-1.0.jar", "lib", "1.0.0");
+		jarWithNested(mods.resolve("b.jar"), "b", "1.0.0", "META-INF/jars/lib-1.1.jar", "lib", "1.1.0");
+
+		Decision d = DuplicateModArbiter.arbitrate(mods, null);
+
+		assertEquals(1, d.suppressedJars().size(), "the older bundled copy is still deduplicated");
+		assertTrue(d.ownerByModId().containsKey("lib"), "ownerByModId keeps its mapping for internal callers");
+		assertTrue(d.crossEcosystemIds().isEmpty(), "same-ecosystem duplicates must not enter crossEcosystemIds");
+		assertFalse(Files.exists(rundir.resolve(DuplicateModArbiter.OVERRIDE_FILE)),
+				"same-ecosystem bundled libraries cannot be switched via forbric-mods.txt");
+		assertFalse(Files.exists(rundir.resolve(".forbric-kernel").resolve("merge-report.txt")),
+				"same-ecosystem bundled libraries are not a cross-ecosystem merge");
+	}
+
+	@Test
+	void onlyCrossEcosystemDuplicatesAppearInOverrideFileAndMergeReport(@TempDir Path rundir) throws Exception {
+		Locale.setDefault(Locale.ENGLISH);
+		Path mods = instanceWithADuplicate(rundir);
+		jarWithNested(mods.resolve("a.jar"), "a", "1.0.0", "META-INF/jars/lib-1.0.jar", "lib", "1.0.0");
+		jarWithNested(mods.resolve("b.jar"), "b", "1.0.0", "META-INF/jars/lib-1.1.jar", "lib", "1.1.0");
+
+		Decision d = DuplicateModArbiter.arbitrate(mods, null);
+
+		assertEquals(java.util.Set.of("duplicated"), d.crossEcosystemIds());
+
+		Path overrideFile = rundir.resolve(DuplicateModArbiter.OVERRIDE_FILE);
+		Path reportFile = rundir.resolve(".forbric-kernel").resolve("merge-report.txt");
+		assertTrue(Files.exists(overrideFile), "the real cross-ecosystem duplicate still generates forbric-mods.txt");
+		assertTrue(Files.exists(reportFile), "the real cross-ecosystem duplicate still generates merge-report.txt");
+		String overrideText = Files.readString(overrideFile);
+		assertTrue(overrideText.contains("# duplicated = "), overrideText);
+		assertFalse(overrideText.contains("lib"), "same-ecosystem nested lib must not appear in forbric-mods.txt:\n" + overrideText);
+		String report = Files.readString(reportFile);
+		assertTrue(report.contains("1 mod(s) installed twice"), report);
+		assertTrue(report.contains("* duplicated"), report);
+		assertFalse(report.contains("* lib"), "same-ecosystem nested lib must not appear in merge-report.txt:\n" + report);
+	}
+
+	private static void jarWithNested(Path jar, String id, String version, String nestedPath,
+			String nestedId, String nestedVersion) throws Exception {
+		java.io.ByteArrayOutputStream inner = new java.io.ByteArrayOutputStream();
+		try (ZipOutputStream iz = new ZipOutputStream(inner)) {
+			iz.putNextEntry(new ZipEntry("fabric.mod.json"));
+			iz.write(("{\"schemaVersion\":1,\"id\":\"" + nestedId + "\",\"version\":\"" + nestedVersion + "\"}")
+					.getBytes(StandardCharsets.UTF_8));
+			iz.closeEntry();
+		}
+		String json = "{\"schemaVersion\":1,\"id\":\"" + id + "\",\"version\":\"" + version
+				+ "\",\"jars\":[{\"file\":\"" + nestedPath + "\"}]}";
+		try (OutputStream out = Files.newOutputStream(jar); ZipOutputStream zip = new ZipOutputStream(out)) {
+			zip.putNextEntry(new ZipEntry("fabric.mod.json"));
+			zip.write(json.getBytes(StandardCharsets.UTF_8));
+			zip.closeEntry();
+			zip.putNextEntry(new ZipEntry(nestedPath));
+			zip.write(inner.toByteArray());
+			zip.closeEntry();
+		}
+	}
 }

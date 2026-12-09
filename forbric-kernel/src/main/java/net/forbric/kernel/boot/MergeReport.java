@@ -102,20 +102,41 @@ public final class MergeReport {
 	 *                re-reading ~100 manifests costs milliseconds while keeping it decoupled from the decision path
 	 */
 	public static void write(Path rundir, Path modsDir, DuplicateModArbiter.Decision decision) {
-		if (rundir == null || decision.ownerByModId().isEmpty()) return;
+		if (rundir == null || decision.crossEcosystemIds().isEmpty()) return;
 		try {
 			Map<String, List<Entry>> byId = scan(modsDir);
-			String text = render(decision, byId);
+			List<String> ids = decision.crossEcosystemIds().stream()
+					.filter(id -> decision.ownerByModId().containsKey(id))
+					.sorted().toList();
+			if (ids.isEmpty()) return;
+			int independentCount = countIndependent(ids, decision, byId);
+			String text = render(decision, byId, ids, independentCount);
 
 			Path dir = rundir.resolve(".forbric-kernel");
 			Files.createDirectories(dir);
 			Files.writeString(dir.resolve(FILE), text, StandardCharsets.UTF_8);
 
-			ForbricLog.info(chinese()
-					? "[Forbric/DupeId] %d 个 mod 装了两份,已各选一份;说明见 %s,改用另一份见 %s"
-					: "[Forbric/DupeId] %d mod(s) were installed twice and one copy of each is running; see %s, "
-							+ "and %s to switch",
-					decision.ownerByModId().size(), dir.resolve(FILE), rundir.resolve(DuplicateModArbiter.OVERRIDE_FILE));
+			Path reportPath = dir.resolve(FILE);
+			Path overridePath = rundir.resolve(DuplicateModArbiter.OVERRIDE_FILE);
+			if (independentCount == 0) {
+				ForbricLog.info(chinese()
+						? "[Forbric/DupeId] %d 个 mod 装了两份,已各选一份;说明见 %s,改用另一份见 %s"
+						: "[Forbric/DupeId] %d mod(s) were installed twice and one copy of each is running; see %s, "
+								+ "and %s to switch",
+						ids.size(), reportPath, overridePath);
+			} else if (independentCount == ids.size()) {
+				ForbricLog.info(chinese()
+						? "[Forbric/DupeId] %d 个 mod id 被两个独立实现共用,已各选一个;说明见 %s,改用另一个见 %s"
+						: "[Forbric/DupeId] %d mod id(s) are shared by two independent implementations and one of each "
+								+ "is running; see %s, and %s to switch",
+						ids.size(), reportPath, overridePath);
+			} else {
+				ForbricLog.info(chinese()
+						? "[Forbric/DupeId] %d 个 mod id 同时存在 Fabric 和 NeoForge 版本(含 %d 对共用 id 的独立实现),已各选一份;说明见 %s,改用另一份见 %s"
+						: "[Forbric/DupeId] %d mod id(s) exist in both Fabric and NeoForge builds (including %d shared "
+								+ "by two independent implementations) and one of each is running; see %s, and %s to switch",
+						ids.size(), independentCount, reportPath, overridePath);
+			}
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/DupeId] could not write the merge report");
 		}
@@ -125,22 +146,81 @@ public final class MergeReport {
 	private record Entry(Path jar, Ecosystem ecosystem, Set<String> dependsOn) {
 	}
 
-	private static String render(DuplicateModArbiter.Decision decision, Map<String, List<Entry>> byId) {
+	private static Set<Path> independentLosers(DuplicateModArbiter.Decision decision) {
+		Set<Path> losers = new LinkedHashSet<>();
+		for (Path loser : decision.independent().keySet()) losers.add(loser.toAbsolutePath().normalize());
+		return losers;
+	}
+
+	private static boolean isIndependentId(Path winner, List<Entry> claimants,
+			DuplicateModArbiter.Decision decision, Set<Path> independentLosers) {
+		if (independentLosers.isEmpty()) return false;
+		Path winnerNorm = winner.toAbsolutePath().normalize();
+		boolean sawOtherClaimant = false;
+		for (Entry claimant : claimants) {
+			Path p = claimant.jar().toAbsolutePath().normalize();
+			if (p.equals(winnerNorm)) continue;
+			sawOtherClaimant = true;
+			if (independentLosers.contains(p)) return true;
+		}
+		if (!sawOtherClaimant) {
+			for (Path win : decision.independent().values()) {
+				if (win.toAbsolutePath().normalize().equals(winnerNorm)) return true;
+			}
+		}
+		return false;
+	}
+
+	private static int countIndependent(List<String> ids, DuplicateModArbiter.Decision decision,
+			Map<String, List<Entry>> byId) {
+		Set<Path> independentLosers = independentLosers(decision);
+		if (independentLosers.isEmpty()) return 0;
+		int count = 0;
+		for (String id : ids) {
+			Path winner = decision.ownerByModId().get(id);
+			if (winner != null && isIndependentId(winner, byId.getOrDefault(id, List.of()), decision, independentLosers)) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	private static String render(DuplicateModArbiter.Decision decision, Map<String, List<Entry>> byId,
+			List<String> ids, int independentCount) {
 		boolean zh = chinese();
+		Set<Path> independentLosers = independentLosers(decision);
 		StringBuilder b = new StringBuilder();
 		b.append(zh ? "Forbric 合并报告\n" : "Forbric merge report\n");
 		b.append("=".repeat(60)).append("\n\n");
-		b.append(zh
-				? "这个实例里有 " + decision.ownerByModId().size() + " 个 mod 装了两份。每个只会跑一份。\n"
-						+ "两份同时跑会互相覆盖类、重复施加 mixin、重复注册内容,所以内核必须选一份。\n\n"
-				: "This instance has " + decision.ownerByModId().size() + " mod(s) installed twice. "
-						+ "Only one copy of each runs.\nTwo copies would shadow each other's classes, apply their "
-						+ "mixins twice and register their content twice, so the kernel has to pick one.\n\n");
+		if (independentCount == 0) {
+			b.append(zh
+					? "这个实例里有 " + ids.size() + " 个 mod 装了两份。每个只会跑一份。\n"
+							+ "两份同时跑会互相覆盖类、重复施加 mixin、重复注册内容,所以内核必须选一份。\n\n"
+					: "This instance has " + ids.size() + " mod(s) installed twice. "
+							+ "Only one copy of each runs.\nTwo copies would shadow each other's classes, apply their "
+							+ "mixins twice and register their content twice, so the kernel has to pick one.\n\n");
+		} else if (independentCount == ids.size()) {
+			b.append(zh
+					? "这个实例里有 " + ids.size() + " 个 mod id 被两个独立实现共用(没有任何共享类)。每个 id 只会启用其中一个。\n"
+							+ "两个声明相同 id 的 mod 不能同时注册,所以内核必须选一个。\n\n"
+					: "This instance has " + ids.size() + " mod id(s) shared by two independent implementations "
+							+ "(no shared classes). Only one of each runs.\nTwo mods claiming the same id cannot both "
+							+ "be registered, so the kernel has to pick one.\n\n");
+		} else {
+			b.append(zh
+					? "这个实例里有 " + ids.size() + " 个 mod id 同时存在 Fabric 和 NeoForge 版本(其中 " + independentCount
+							+ " 个是共用 id 的两个独立实现)。每个只会跑一份。\n"
+							+ "两份声明相同 id 的 mod 不能同时运行,所以内核必须选一份。\n\n"
+					: "This instance has " + ids.size() + " mod id(s) claimed by both Fabric and NeoForge (including "
+							+ independentCount + " shared by two independent implementations). Only one copy of each "
+							+ "runs.\nTwo copies claiming the same id cannot both run, so the kernel has to pick one.\n\n");
+		}
 
-		for (Map.Entry<String, Path> e : decision.ownerByModId().entrySet()) {
-			String id = e.getKey();
-			Path winner = e.getValue();
+		for (String id : ids) {
+			Path winner = decision.ownerByModId().get(id);
+			if (winner == null) continue;
 			List<Entry> claimants = byId.getOrDefault(id, List.of());
+			boolean independent = isIndependentId(winner, claimants, decision, independentLosers);
 
 			b.append(zh ? "■ " : "* ").append(id).append('\n');
 			b.append(zh ? "    使用:  " : "    using:    ").append(winner.getFileName()).append('\n');
@@ -148,6 +228,12 @@ public final class MergeReport {
 				if (claimant.jar().toAbsolutePath().equals(winner.toAbsolutePath())) continue;
 				b.append(zh ? "    未使用:" : "    not used: ").append(claimant.jar().getFileName())
 						.append(" (").append(claimant.ecosystem().name().toLowerCase(Locale.ROOT)).append(")\n");
+			}
+			if (independent) {
+				b.append(zh
+						? "    说明:  共用 id「" + id + "」的两个独立实现(没有任何共享类),并非同一个 mod 的两份构建;为未启用实现编写的 mod 将找不到它的类\n"
+						: "    note:     two independent implementations sharing the id \"" + id
+								+ "\" (no shared classes), not two builds of one mod; mods made for the unused one will not find its classes\n");
 			}
 
 			List<String> dependents = dependentsOf(id, byId);
@@ -171,15 +257,28 @@ public final class MergeReport {
 
 		b.append(zh ? "内核帮不上忙的一种情况\n" : "The one case the kernel cannot fix\n");
 		b.append("-".repeat(60)).append("\n");
-		b.append(zh
-				? "同一个 mod 的两份构建,绝大部分类是一样的,所以没被选中那一侧的依赖方通常照常工作。\n"
-						+ "但如果两侧各有 mod 直接用到了对方专有的类,一次只能满足一边 —— 这时只能用上面的\n"
-						+ "方式钉住其中一个,另一边的那个功能会失效。日志里出现 \"served ... from a superseded\n"
-						+ "jar\" 时,就是碰到了这种边界。\n"
-				: "Two builds of one mod share nearly all their classes, so a dependent on the losing side normally\n"
-						+ "keeps working. If mods on BOTH sides use their own side's platform-only classes, only one\n"
-						+ "can be satisfied — pin whichever matters more, and expect the other's feature to be off.\n"
-						+ "A \"served ... from a superseded jar\" line in the log means you have reached that edge.\n");
+		if (independentCount < ids.size()) {
+			b.append(zh
+					? "同一个 mod 的两份构建,绝大部分类是一样的,所以没被选中那一侧的依赖方通常照常工作。\n"
+							+ "但如果两侧各有 mod 直接用到了对方专有的类,一次只能满足一边 —— 这时只能用上面的\n"
+							+ "方式钉住其中一个,另一边的那个功能会失效。日志里出现 \"served ... from a superseded\n"
+							+ "jar\" 时,就是碰到了这种边界。\n"
+					: "Two builds of one mod share nearly all their classes, so a dependent on the losing side normally\n"
+							+ "keeps working. If mods on BOTH sides use their own side's platform-only classes, only one\n"
+							+ "can be satisfied — pin whichever matters more, and expect the other's feature to be off.\n"
+							+ "A \"served ... from a superseded jar\" line in the log means you have reached that edge.\n");
+		}
+		if (independentCount > 0) {
+			if (independentCount < ids.size()) b.append('\n');
+			b.append(zh
+					? "对于上面标为「共用 id 的两个独立实现」的配对:两者没有任何共享类,不能互相替代,\n"
+							+ "内核也不会按需借用未启用那一侧的类。为未启用实现编写的附属 mod 将找不到它的类;\n"
+							+ "请用上面的 " + DuplicateModArbiter.OVERRIDE_FILE + " 选择要运行哪一个。\n"
+					: "For any pair noted above as two independent implementations sharing one mod id: they share no\n"
+							+ "classes, so neither can stand in for the other and its classes are never served on demand.\n"
+							+ "Mods made for the unused implementation will not find its classes; pick which one to run\n"
+							+ "in " + DuplicateModArbiter.OVERRIDE_FILE + " above.\n");
+		}
 		return b.toString();
 	}
 
