@@ -150,7 +150,8 @@ class WeaveCoverageCensusTest {
 			Map.entry("FabricClientMixinAnchors", Switch.own("forbric.fabricClientAnchors")),
 			Map.entry("CarrierHelperResults", Switch.own("forbric.carrierHelperResults")), // CarrierHelperResultsWeaveTest
 			Map.entry("CarrierMethodReferences", Switch.own("forbric.carrierMethodReferences")), // CarrierMethodReferencesWeaveTest
-			Map.entry("MixinStructurePlacementAdapter", Switch.own("forbric.structurePlacementCallbacks")),
+			// The method's own callbacks: StructureSingleWrapWeaveTest; those inside the lambda it created: StructureLambdaWeaveTest.
+			Map.entry("MixinStructurePlacementAdapter", Switch.own("forbric.structurePlacementCallbacks", "forbric.structurePlacementCallbacks.lambdas")),
 			// KeyActionExitsWeaveTest and CreateKeyboardMixinAdapterWeaveTest switch it off alone too: it alone is the whole
 			// repair, and MixinReturnOrdinals alone is not (the release still reaches the final hooks).
 			Map.entry("MixinKeyActionAdapter", Switch.own("forbric.keyActionCallbacks")),

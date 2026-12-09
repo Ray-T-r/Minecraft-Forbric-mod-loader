@@ -35,9 +35,16 @@ import net.forbric.kernel.util.Caught;
  * asks for moves only to the slot proved to hold what the native slot held ({@link MixinCallbackProofs#correspondLocals});
  * without the native class only an {@code argsOnly} parameter of a type each method has once is read the same way.
  * Two handlers of one kind at the same point are left as they are.
+ *
+ * <p>The lambda {@code placeEntities} creates for each placed entity went with it: the base declares
+ * {@code lambda$addEntitiesToWorld$0(settings, pos, level, entity)} and no {@code lambda$placeEntities$0(rotation, mirror,
+ * pos, finalize, level, entity)}. A callback written for vanilla's lambda moves onto the live one where both bodies prove
+ * it, and is handed vanilla's arguments as the live lambda reads them ({@link ReplacedMethodLambdas}).
  */
 public final class MixinStructurePlacementAdapter {
 	public static final String PROPERTY = "forbric.structurePlacementCallbacks";
+	/** {@code -Dforbric.structurePlacementCallbacks.lambdas=off}: a callback inside a lambda vanilla's placeEntities created stays as compiled. */
+	public static final String LAMBDAS_PROPERTY = PROPERTY + ".lambdas";
 	static final String TARGET = "net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate";
 	static final String OLD = "placeEntities(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Mirror;Lnet/minecraft/world/level/block/Rotation;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/levelgen/structure/BoundingBox;ZLnet/minecraft/util/ProblemReporter;)V";
 	static final String LIVE = "addEntitiesToWorld(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;Lnet/minecraft/util/ProblemReporter;)V";
@@ -48,7 +55,7 @@ public final class MixinStructurePlacementAdapter {
 	private MixinStructurePlacementAdapter() { }
 
 	public static int adapt(ClassNode mixin, Function<String, ClassNode> targets) {
-		return adapt(mixin, targets, NativeGameReferences::reference);
+		return adapt(mixin, targets, NativeGameReferences::reference, true);
 	}
 
 	/**
@@ -57,6 +64,11 @@ public final class MixinStructurePlacementAdapter {
 	 * ({@link MixinTargetSelectors#nativeMember}); without it only a selector spelling that descriptor names it.
 	 */
 	static int adapt(ClassNode mixin, Function<String, ClassNode> targets, BiFunction<Ecosystem, String, ClassNode> references) {
+		return adapt(mixin, targets, references, true);
+	}
+
+	/** {@code report}: a line for each lambda callback moved (not for the judgment {@link #asLoaded} makes before Mixin loads the mixin). */
+	private static int adapt(ClassNode mixin, Function<String, ClassNode> targets, BiFunction<Ecosystem, String, ClassNode> references, boolean report) {
 		if (!MixinCallbackShape.targets(mixin, TARGET) || "off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(PROPERTY))) return 0;
 		ClassNode target = targets.apply(TARGET), source = references == null ? null : references.apply(MixinStubRebind.ecosystemOf(mixin.name), TARGET);
 		MethodNode place = target == null ? null : MixinPlayerWorldCallbackAdapter.selector(target, LIVE);
@@ -119,6 +131,11 @@ public final class MixinStructurePlacementAdapter {
 				landing.pin(handler, place);
 			});
 		}
+		// …and each written for a lambda vanilla's placeEntities creates, which went with it: onto the lambda
+		// addEntitiesToWorld creates in its place, proved by both bodies and both calls (ReplacedMethodLambdas).
+		if (nativeBody != null && nativeCall != null && !"off".equalsIgnoreCase(System.getProperty(LAMBDAS_PROPERTY, "on")))
+			changed += ReplacedMethodLambdas.plan(mixin, new ReplacedMethodLambdas.Replacement(source, nativeCaller, nativeCall, nativeBody,
+					target, caller, liveCall, place), MixinStructurePlacementAdapter::body, report, moves);
 		moves.forEach(Runnable::run);
 		return changed;
 	}
@@ -143,7 +160,7 @@ public final class MixinStructurePlacementAdapter {
 				new org.objectweb.asm.ClassReader(found).accept(node, 0);
 				return node;
 			};
-			if (adapt(mixin, targets) == 0) return bytes;
+			if (adapt(mixin, targets, NativeGameReferences::reference, false) == 0) return bytes;
 			org.objectweb.asm.ClassWriter out = new org.objectweb.asm.ClassWriter(0);
 			mixin.accept(out);
 			return out.toByteArray();
