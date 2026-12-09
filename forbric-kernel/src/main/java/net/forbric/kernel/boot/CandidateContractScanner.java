@@ -31,8 +31,9 @@ final class CandidateContractScanner {
 		Entry(String owner, String method, String unsupported) { this(owner, method, unsupported, null, true); }
 	}
 	/** {@code merged}: Mixin code runs inside its target, where access wideners and subclass access apply. */
-	private record MemberUse(boolean field, int opcode, boolean interfaceOwner, String caller, boolean merged) {
-		MemberUse(boolean field, int opcode, boolean interfaceOwner, String caller) { this(field, opcode, interfaceOwner, caller, false); }
+	private record MemberUse(boolean field, int opcode, boolean interfaceOwner, String caller, boolean merged, String symbolicOwner) {
+		MemberUse(boolean field, int opcode, boolean interfaceOwner, String caller) { this(field, opcode, interfaceOwner, caller, false, null); }
+		MemberUse(boolean field, int opcode, boolean interfaceOwner, String caller, boolean merged) { this(field, opcode, interfaceOwner, caller, merged, null); }
 		boolean staticUse() { return opcode == Opcodes.INVOKESTATIC || opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC; }
 		boolean writesField() { return opcode == Opcodes.PUTFIELD || opcode == Opcodes.PUTSTATIC; }
 	}
@@ -610,10 +611,17 @@ final class CandidateContractScanner {
 
 	/** Bounded same-jar closure, not a reflection/lambda or general virtual-dispatch analysis. */
 	private static final class EntrypointCalls {
+		private static final Set<String> PUBLIC_OBJECT_METHODS = Set.of(
+				"toString()Ljava/lang/String;", "equals(Ljava/lang/Object;)Z", "hashCode()I",
+				"getClass()Ljava/lang/Class;", "notify()V", "notifyAll()V",
+				"wait()V", "wait(J)V", "wait(JI)V");
+		private static final Set<String> PROTECTED_OBJECT_METHODS = Set.of(
+				"clone()Ljava/lang/Object;", "finalize()V");
 		private static final Set<String> OBJECT_METHODS = Set.of(
 				"toString()Ljava/lang/String;", "equals(Ljava/lang/Object;)Z", "hashCode()I",
 				"getClass()Ljava/lang/Class;", "clone()Ljava/lang/Object;", "notify()V", "notifyAll()V",
 				"wait()V", "wait(J)V", "wait(JI)V", "finalize()V");
+		private record ExternalCandidate(String owner, boolean interfaceOwner) { }
 		private record MethodRef(String owner, String name, String desc) {
 			String symbol() { return owner + "#" + name + desc; }
 		}
@@ -742,7 +750,7 @@ final class CandidateContractScanner {
 									path = false; complete = false;
 								}
 								if (ext.owner() != null) {
-									MemberUse extUse = new MemberUse(false, callOpcode, ext.interfaceOwner(), owner.name);
+									MemberUse extUse = new MemberUse(false, callOpcode, ext.interfaceOwner(), owner.name, false, target);
 									if (belongsToDependency(ext.owner(), dependencies, symbolOwners, inventories)) {
 										addSymbolRule(source, "entry:" + ref.symbol() + ":" + ext.owner() + "#" + name + descriptor + ":" + callOpcode,
 												ext.owner(), name, descriptor, extUse, path, "entrypoint-reachable " + ref.symbol() + " uses "
@@ -831,28 +839,31 @@ final class CandidateContractScanner {
 					&& !call.owner.equals(caller.name) && caller.superName != null
 					&& Inventory.isSubclass(caller.name, call.owner, targetJar, jar, inventories)) {
 				Inventory supJar = localJar(caller.superName);
-				if (supJar == null) return new LocalResolution.External(caller.superName, false, transformedTargets.contains(caller.name));
+				if (supJar == null) {
+					if (OBJECT_METHODS.contains(call.name + call.desc)) return new LocalResolution.ObjectMethod();
+					return new LocalResolution.External(caller.superName, false, transformedTargets.contains(caller.name));
+				}
 				ClassNode supNode = supJar.node(caller.superName);
 				if (supNode == null) return new LocalResolution.Unproved(symbol, "local helper class could not be read");
 				start = supNode; startJar = supJar;
 			}
 			List<String> interfaceRoots = new ArrayList<>();
 			if (!call.itf) {
-				LocalResolution inClasses = walkSuperclasses(symbolic, start, startJar, call.name, call.desc, symbol, interfaceRoots);
-				if (inClasses != null) return inClasses;
-				touchedTransformed = hasTransformedSuperclass(start);
-			} else {
-				MethodNode direct = findDeclared(symbolic, call.name, call.desc);
-				if (direct != null) return new LocalResolution.Resolved(symbolic, symbolic, direct, targetJar, false, false);
-				touchedTransformed = transformedTargets.contains(symbolic.name);
-				if (symbolic.interfaces != null) interfaceRoots.addAll(symbolic.interfaces);
+				return walkSuperclasses(symbolic, start, startJar, call.name, call.desc, symbol, interfaceRoots);
 			}
-			return resolveSuperinterfaces(symbolic, interfaceRoots, call.name, call.desc, symbol, touchedTransformed);
+			MethodNode direct = findDeclared(symbolic, call.name, call.desc);
+			if (direct != null) return new LocalResolution.Resolved(symbolic, symbolic, direct, targetJar, false, false);
+			if (PUBLIC_OBJECT_METHODS.contains(call.name + call.desc)) return new LocalResolution.ObjectMethod();
+			touchedTransformed = transformedTargets.contains(symbolic.name);
+			if (symbolic.interfaces != null) interfaceRoots.addAll(symbolic.interfaces);
+			return resolveSuperinterfaces(symbolic, interfaceRoots, null, call.name, call.desc, symbol, touchedTransformed);
 		}
 
 		/**
 		 * Walks the in-jar superclass chain for a matching method. When {@code interfaceRoots} is non-null (virtual /
-		 * special calls), reaching {@code java/lang/Object} returns {@code null} so the caller proceeds to superinterfaces.
+		 * special calls), reaching {@code java/lang/Object} or an external superclass checks {@code java/lang/Object}
+		 * methods and then falls through to {@link #resolveSuperinterfaces} so local superinterface declarations are
+		 * honoured before blaming an external superclass.
 		 */
 		private LocalResolution walkSuperclasses(ClassNode symbolic, ClassNode start, Inventory startJar,
 				String name, String desc, String symbol, List<String> interfaceRoots) {
@@ -868,11 +879,16 @@ final class CandidateContractScanner {
 				String sup = cur.superName;
 				if (sup == null || sup.equals("java/lang/Object")) {
 					if (interfaceRoots != null && OBJECT_METHODS.contains(name + desc)) return new LocalResolution.ObjectMethod();
-					return interfaceRoots != null ? null
+					return interfaceRoots != null
+							? resolveSuperinterfaces(symbolic, interfaceRoots, null, name, desc, symbol, touchedTransformed)
 							: new LocalResolution.Unproved(symbol, "local helper is declared nowhere in its owner's in-jar hierarchy");
 				}
 				Inventory supJar = localJar(sup);
-				if (supJar == null) return new LocalResolution.External(sup, false, touchedTransformed);
+				if (supJar == null) {
+					if (interfaceRoots == null) return new LocalResolution.External(sup, false, touchedTransformed);
+					if (OBJECT_METHODS.contains(name + desc)) return new LocalResolution.ObjectMethod();
+					return resolveSuperinterfaces(symbolic, interfaceRoots, sup, name, desc, symbol, touchedTransformed);
+				}
 				curJar = supJar;
 				cur = supJar.node(sup);
 				if (cur == null) return new LocalResolution.Unproved(symbol, "local helper class could not be read");
@@ -880,22 +896,8 @@ final class CandidateContractScanner {
 			return new LocalResolution.Unproved(symbol, "local helper is declared nowhere in its owner's in-jar hierarchy");
 		}
 
-		private boolean hasTransformedSuperclass(ClassNode start) {
-			ClassNode cur = start;
-			Set<String> seen = new HashSet<>();
-			while (cur != null && seen.add(cur.name)) {
-				if (transformedTargets.contains(cur.name)) return true;
-				String sup = cur.superName;
-				if (sup == null || sup.equals("java/lang/Object")) return false;
-				Inventory supJar = localJar(sup);
-				if (supJar == null) return false;
-				cur = supJar.node(sup);
-			}
-			return false;
-		}
-
-		private LocalResolution resolveSuperinterfaces(ClassNode symbolic, List<String> roots, String name, String desc,
-				String symbol, boolean touchedTransformed) {
+		private LocalResolution resolveSuperinterfaces(ClassNode symbolic, List<String> roots, String externalSuper,
+				String name, String desc, String symbol, boolean touchedTransformed) {
 			Map<String, ClassNode> ifaceNodes = new LinkedHashMap<>();
 			Map<String, Inventory> ifaceJars = new HashMap<>();
 			Map<String, List<String>> supers = new HashMap<>();
@@ -931,39 +933,55 @@ final class CandidateContractScanner {
 				maxAll.add(candidate);
 				if ((declared.get(candidate).access & Opcodes.ACC_ABSTRACT) == 0) maxConcrete.add(candidate);
 			}
+			boolean hasExternal = externalSuper != null || !external.isEmpty();
 			if (maxConcrete.size() > 1) {
 				return new LocalResolution.Unproved(symbol, "local helper resolution is ambiguous across superinterfaces");
 			}
 			if (maxConcrete.size() == 1) {
 				String winner = maxConcrete.getFirst();
 				return new LocalResolution.Resolved(symbolic, ifaceNodes.get(winner), declared.get(winner),
-						ifaceJars.get(winner), touchedTransformed, !external.isEmpty());
-			}
-			if (!external.isEmpty()) {
-				if (OBJECT_METHODS.contains(name + desc)) return new LocalResolution.ObjectMethod();
-				if (external.size() == 1) return new LocalResolution.External(external.getFirst(), true, touchedTransformed);
-				// Multiple external superinterfaces: attribute to a dependency interface only when it is the sole
-				// external interface known to carry the member in some installed build, avoiding false Match.NO on unrelated ones.
-				List<String> depMatches = new ArrayList<>();
-				MemberUse probe = new MemberUse(false, Opcodes.INVOKEINTERFACE, true, symbolic.name, true);
-				for (String ext : external) {
-					if (!belongsToDependency(ext, dependencies, symbolOwners, inventories)) continue;
-					boolean anyHas = false;
-					for (Inventory inv : inventories.values()) {
-						if (inv.has(ext) && inv.member(ext, name, desc, probe, Set.of(), jar, inventories) == Match.YES) { anyHas = true; break; }
-					}
-					if (anyHas) depMatches.add(ext);
-				}
-				if (depMatches.size() == 1) return new LocalResolution.External(depMatches.getFirst(), true, touchedTransformed);
-				return new LocalResolution.External(null, true, touchedTransformed);
+						ifaceJars.get(winner), touchedTransformed, hasExternal);
 			}
 			if (!maxAll.isEmpty()) {
 				String first = maxAll.getFirst();
 				return new LocalResolution.Resolved(symbolic, ifaceNodes.get(first), declared.get(first),
-						ifaceJars.get(first), touchedTransformed, false);
+						ifaceJars.get(first), touchedTransformed, hasExternal);
 			}
-			if (OBJECT_METHODS.contains(name + desc)) return new LocalResolution.ObjectMethod();
-			return new LocalResolution.Unproved(symbol, "local helper is declared nowhere in its owner's in-jar hierarchy");
+			if (PUBLIC_OBJECT_METHODS.contains(name + desc)) return new LocalResolution.ObjectMethod();
+			if (!hasExternal) {
+				return new LocalResolution.Unproved(symbol, "local helper is declared nowhere in its owner's in-jar hierarchy");
+			}
+			if (externalSuper != null && external.isEmpty()) {
+				return new LocalResolution.External(externalSuper, false, touchedTransformed);
+			}
+			if (externalSuper == null && external.size() == 1) {
+				return new LocalResolution.External(external.getFirst(), true, touchedTransformed);
+			}
+			// Multiple external supertypes: attribute to a dependency supertype only when it is the sole
+			// external supertype known to carry the member in some installed build, avoiding false Match.NO on unrelated ones.
+			List<ExternalCandidate> candidates = new ArrayList<>();
+			if (externalSuper != null) candidates.add(new ExternalCandidate(externalSuper, false));
+			for (String ext : external) candidates.add(new ExternalCandidate(ext, true));
+			List<ExternalCandidate> depMatches = new ArrayList<>();
+			for (ExternalCandidate cand : candidates) {
+				if (!belongsToDependency(cand.owner(), dependencies, symbolOwners, inventories)) continue;
+				MemberUse probe = new MemberUse(false, cand.interfaceOwner() ? Opcodes.INVOKEINTERFACE : Opcodes.INVOKEVIRTUAL,
+						cand.interfaceOwner(), symbolic.name, true);
+				boolean anyHas = false;
+				for (Inventory inv : inventories.values()) {
+					if (inv.has(cand.owner()) && inv.member(cand.owner(), name, desc, probe, Set.of(), jar, inventories) == Match.YES) {
+						anyHas = true; break;
+					}
+				}
+				if (anyHas) depMatches.add(cand);
+			}
+			if (depMatches.size() == 1) {
+				return new LocalResolution.External(depMatches.getFirst().owner(), depMatches.getFirst().interfaceOwner(), touchedTransformed);
+			}
+			if (depMatches.isEmpty() && externalSuper != null && !belongsToDependency(externalSuper, dependencies, symbolOwners, inventories)) {
+				return new LocalResolution.External(externalSuper, false, touchedTransformed);
+			}
+			return new LocalResolution.External(null, externalSuper == null, touchedTransformed);
 		}
 
 		private static boolean isSubinterface(String sub, String ancestor, Map<String, List<String>> supers) {
@@ -1278,8 +1296,14 @@ final class CandidateContractScanner {
 		ClassNode node(String owner) {
 			if (nodes.containsKey(owner)) return nodes.get(owner);
 			ClassNode node = null;
-			try { byte[] bytes = read(owner + ".class"); if (bytes != null) { node = new ClassNode(); new ClassReader(bytes).accept(node, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES); } }
-			catch (IOException | RuntimeException malformed) {
+			try {
+				byte[] bytes = read(owner + ".class");
+				if (bytes != null) {
+					ClassNode parsed = new ClassNode();
+					new ClassReader(bytes).accept(parsed, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+					node = parsed;
+				}
+			} catch (IOException | RuntimeException malformed) {
 				Caught.warn(malformed, "[Forbric/Arbitration] could not read class %s in %s; its members count as unknown",
 						owner, jar.getFileName());
 			}
@@ -1287,12 +1311,13 @@ final class CandidateContractScanner {
 		}
 		Match member(String owner, String name, String descriptor, MemberUse use, Set<String> transformedTargets,
 				Inventory callerInventory, Map<Path, Inventory> inventories) {
-			ClassNode symbolicOwner = node(owner); if (symbolicOwner == null) return Match.UNKNOWN;
-			if (!use.field() && ((symbolicOwner.access & Opcodes.ACC_INTERFACE) != 0) != use.interfaceOwner()) {
+			ClassNode lookupOwner = node(owner); if (lookupOwner == null) return Match.UNKNOWN;
+			if (!use.field() && ((lookupOwner.access & Opcodes.ACC_INTERFACE) != 0) != use.interfaceOwner()) {
 				return transformedTargets.contains(owner) ? Match.UNKNOWN : Match.NO;
 			}
-			Match resolved = memberInHierarchy(owner, owner, name, descriptor, use, transformedTargets, new HashSet<>(), callerInventory, inventories);
-			if (resolved == Match.YES && !use.merged() && !accessibleClass(symbolicOwner.access, owner, use.caller(), this, callerInventory, inventories)) return Match.UNKNOWN;
+			String symbolicOwner = use.symbolicOwner() != null ? use.symbolicOwner() : owner;
+			Match resolved = memberInHierarchy(symbolicOwner, owner, name, descriptor, use, transformedTargets, new HashSet<>(), callerInventory, inventories);
+			if (resolved == Match.YES && !use.merged() && !accessibleClass(lookupOwner.access, owner, use.caller(), this, callerInventory, inventories)) return Match.UNKNOWN;
 			return resolved;
 		}
 		/**
@@ -1319,12 +1344,13 @@ final class CandidateContractScanner {
 		}
 		private Match memberInHierarchy(String symbolicOwner, String owner, String name, String descriptor, MemberUse use,
 				Set<String> transformedTargets, Set<String> visited, Inventory callerInventory, Map<Path, Inventory> inventories) {
-			if (visited.contains(owner)) return Match.UNKNOWN;
-			ClassNode node = node(owner);
-			if (node == null) {
+			if (!has(owner)) {
+				if (visited.contains(owner)) return Match.UNKNOWN;
 				return memberInOtherInventories(symbolicOwner, owner, name, descriptor, use, transformedTargets, visited, callerInventory, inventories);
 			}
-			visited.add(owner);
+			if (!visited.add(owner)) return Match.UNKNOWN;
+			ClassNode node = node(owner);
+			if (node == null) return Match.UNKNOWN;
 			Integer access = use.field() ? node.fields.stream().filter(f -> f.name.equals(name) && f.desc.equals(descriptor)).map(f -> f.access).findFirst().orElse(null)
 					: node.methods.stream().filter(m -> m.name.equals(name) && m.desc.equals(descriptor)).map(m -> m.access).findFirst().orElse(null);
 			if (access != null) {
@@ -1345,6 +1371,15 @@ final class CandidateContractScanner {
 				Match inherited = memberInHierarchy(symbolicOwner, parent, name, descriptor, use, transformedTargets, visited, callerInventory, inventories);
 				if (inherited == Match.YES) return Match.YES;
 				unknown |= inherited == Match.UNKNOWN;
+			}
+			if (!use.field() && !use.staticUse()) {
+				if (EntrypointCalls.PUBLIC_OBJECT_METHODS.contains(name + descriptor)) return Match.YES;
+				if ((node.access & Opcodes.ACC_INTERFACE) == 0 && "java/lang/Object".equals(node.superName)
+						&& EntrypointCalls.PROTECTED_OBJECT_METHODS.contains(name + descriptor)) {
+					if (use.merged() || accessible(Opcodes.ACC_PROTECTED, "java/lang/Object", use.caller(), symbolicOwner,
+							false, use, this, callerInventory, inventories)) return Match.YES;
+					return Match.UNKNOWN;
+				}
 			}
 			return unknown ? Match.UNKNOWN : Match.NO;
 		}
@@ -1394,19 +1429,27 @@ final class CandidateContractScanner {
 			String hostA = nestHostOf(a, primary, secondary, inventories);
 			return hostA != null && hostA.equals(nestHostOf(b, primary, secondary, inventories));
 		}
-		private static String nestHostOf(String type, Inventory primary, Inventory secondary, Map<Path, Inventory> inventories) {
-			ClassNode node = primary != null && primary.has(type) ? primary.node(type)
-					: secondary != null && secondary.has(type) ? secondary.node(type) : null;
-			if (node == null && inventories != null) {
-				for (Inventory inv : inventories.values()) {
-					if (inv.has(type)) { node = inv.node(type); break; }
-				}
-			}
+		private static String nestHost(ClassNode node) {
 			if (node == null) return null;
 			if (node.nestHostClass != null) return node.nestHostClass;
 			return node.nestMembers != null && !node.nestMembers.isEmpty() ? node.name : null;
 		}
+		private static String nestHostOf(String type, Inventory primary, Inventory secondary, Map<Path, Inventory> inventories) {
+			if (primary != null && primary.has(type)) return nestHost(primary.node(type));
+			if (secondary != null && secondary.has(type)) return nestHost(secondary.node(type));
+			if (inventories == null) return null;
+			String agreed = null;
+			for (Inventory inv : inventories.values()) {
+				if (!inv.has(type)) continue;
+				String host = nestHost(inv.node(type));
+				if (host == null) return null;
+				if (agreed == null) agreed = host;
+				else if (!agreed.equals(host)) return null;
+			}
+			return agreed;
+		}
 		static boolean isSubclass(String sub, String ancestor, Inventory primary, Inventory secondary, Map<Path, Inventory> inventories) {
+			if ("java/lang/Object".equals(ancestor)) return sub != null && !"java/lang/Object".equals(sub);
 			String cur = sub;
 			Set<String> seen = new HashSet<>();
 			while (cur != null && !cur.equals("java/lang/Object") && seen.add(cur)) {
