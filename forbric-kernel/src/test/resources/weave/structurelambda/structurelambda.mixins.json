@@ -1,1 +1,1 @@
-{"required": true, "package": "org.example.camp.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["CampMixin"], "injectors": {"defaultRequire": 1}}
+{"required": true, "package": "org.example.camp.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["CampMixin", "CampHeadLocalMixin"], "injectors": {"defaultRequire": 1}}

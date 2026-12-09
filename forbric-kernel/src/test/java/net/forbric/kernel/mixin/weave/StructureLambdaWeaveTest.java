@@ -19,10 +19,12 @@ import net.forbric.kernel.mixin.MixinStructurePlacementAdapter;
  * {@code MixinStructurePlacementAdapter}'s lambda move through the real weave: a Fabric mod's {@code @WrapOperation} inside
  * the lambda vanilla's {@code placeEntities} creates for each entity, selected by its bare name (which only the class the
  * mod was compiled against resolves), taking the lambda's own arguments — the rotation, mirror and finalize flag vanilla
- * captured — after its operation. The merged class has no such lambda: {@code addEntitiesToWorld}'s takes the settings
- * and reads the three off them. Moved, the wrap runs once per entity in the live lambda and is handed what the settings
- * say ({@code CLOCKWISE_90}, {@code FRONT_BACK}, {@code true}); the mixin is judged as the adapter will hand it to Mixin,
- * so it is not left out before the adapter sees it. Switched off, it binds nothing and is the mod's one loss.
+ * captured — after its operation; plus a second mixin with a non-leading {@code @Inject(HEAD)} taking only
+ * {@code CallbackInfo} and {@code @Local(argsOnly = true) Rotation}. The merged class has no such lambda:
+ * {@code addEntitiesToWorld}'s takes the settings and reads the three off them. Moved, both run once per entity in the
+ * live lambda and receive what the settings say ({@code CLOCKWISE_90}, {@code FRONT_BACK}, {@code true}) without any
+ * apply error; the mixins are judged as the adapter will hand them to Mixin, so neither is left out before the adapter
+ * sees it. Switched off, both bind nothing and are reported as losses.
  */
 class StructureLambdaWeaveTest {
 	private static final Path SOURCES = Path.of("src/test/resources/weave/structurelambda");
@@ -32,8 +34,8 @@ class StructureLambdaWeaveTest {
 	private static final String MOD = "camp";
 
 	private static final String ADAPTED = WeaveHarnessMain.DONE + " placed pig@CLOCKWISE_90/FRONT_BACK+final[seen CLOCKWISE_90,FRONT_BACK,true,pig], "
-			+ "cow@CLOCKWISE_90/FRONT_BACK+final[seen CLOCKWISE_90,FRONT_BACK,true,cow]";
-	private static final String UNADAPTED = WeaveHarnessMain.DONE + " placed pig@CLOCKWISE_90/FRONT_BACK+final, cow@CLOCKWISE_90/FRONT_BACK+final";
+			+ "cow@CLOCKWISE_90/FRONT_BACK+final[seen CLOCKWISE_90,FRONT_BACK,true,cow] | head [CLOCKWISE_90, CLOCKWISE_90]";
+	private static final String UNADAPTED = WeaveHarnessMain.DONE + " placed pig@CLOCKWISE_90/FRONT_BACK+final, cow@CLOCKWISE_90/FRONT_BACK+final | head []";
 
 	@TempDir static Path work;
 	private static Path fixture;
@@ -58,6 +60,7 @@ class StructureLambdaWeaveTest {
 		List<Path> sources = new ArrayList<>(shared);
 		sources.add(target);
 		sources.add(SOURCES.resolve("org/example/camp/mixin/CampMixin.java"));
+		sources.add(SOURCES.resolve("org/example/camp/mixin/CampHeadLocalMixin.java"));
 		fixture = WeaveHarness.fixture(work, "structurelambda", sources, Map.of(CONFIG, SOURCES.resolve(CONFIG)));
 		// The class the mod was compiled against: vanilla's placeInWorld calls placeEntities, whose lambda captures the values.
 		List<Path> originals = new ArrayList<>(shared);
@@ -87,13 +90,15 @@ class StructureLambdaWeaveTest {
 	}
 
 	private static boolean adaptedHolds(WeaveHarness.Result run) {
-		return run.printedLine(ADAPTED) && losses(run).isEmpty();
+		return run.printedLine(ADAPTED) && !run.printed("failed to apply") && losses(run).isEmpty();
 	}
 
-	/** Switched off, the wrap binds nothing: the mixin is the mod's one reported loss, and the entities are placed unwrapped. */
+	/** Switched off, both mixins bind nothing and are reported as losses, and the entities are placed unwrapped. */
 	private static boolean offHolds(WeaveHarness.Result run) {
 		List<WeaveHarness.Finding> losses = losses(run);
-		return run.printedLine(UNADAPTED) && losses.size() == 1 && losses.getFirst().id().contains("CampMixin");
+		return run.printedLine(UNADAPTED) && losses.size() == 2
+				&& losses.stream().anyMatch(f -> f.id().contains("CampMixin"))
+				&& losses.stream().anyMatch(f -> f.id().contains("CampHeadLocalMixin"));
 	}
 
 	/** The mod's findings that are not resolved: a mixin left out, or an injector that did not attach. */

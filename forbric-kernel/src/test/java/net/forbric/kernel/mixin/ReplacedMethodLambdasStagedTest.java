@@ -47,6 +47,7 @@ class ReplacedMethodLambdasStagedTest {
 	private static final String SPAWN_OPERANDS = MOB + LEVEL + "Lnet/minecraft/world/DifficultyInstance;Lnet/minecraft/world/entity/EntitySpawnReason;" + DATA;
 	private static final String FINALIZE = "Lnet/minecraft/world/entity/Mob;finalizeSpawn(" + LEVEL
 			+ "Lnet/minecraft/world/DifficultyInstance;Lnet/minecraft/world/entity/EntitySpawnReason;" + DATA + ")" + DATA;
+	private static final String MODIFY_ARG = "Lorg/spongepowered/asm/mixin/injection/ModifyArg;";
 	private static final BiFunction<Ecosystem, String, ClassNode> VANILLA = (family, name) -> CreateInjectionAdaptersTest.nativeTarget(name);
 
 	/** The staged base first: without it every test here is a skip, never a pass or a resolver's failure. */
@@ -122,6 +123,61 @@ class ReplacedMethodLambdasStagedTest {
 		CarpetMixinAdapterTest.verify(mixin);
 	}
 
+	@Test void anInjectTakingCallbackAndDerivedLocalPutsTheLiveArgumentsBeforeItsCallback() throws Exception {
+		CallbackSourceFixture source = new CallbackSourceFixture("org/example/camp/mixin/CampLocalHeadMixin", ST);
+		source.handler("headLocal", "(" + CI + ROTATION + ")V", INJECT, "method", List.of(NATIVE_LAMBDA),
+				"at", List.of(at("HEAD", null))).statik().local(1, "argsOnly", Boolean.TRUE).code(code -> code.visitInsn(Opcodes.RETURN));
+		ClassNode mixin = source.build();
+		assertEquals(1, adapt(mixin));
+		MethodNode shim = MixinPlayerWorldCallbackAdapter.named(mixin, "headLocal");
+		assertEquals(List.of(LIVE_LAMBDA + LIVE_DESC), selectors(shim));
+		assertEquals("(" + LIVE_ARGUMENTS + CI + ")V", shim.desc, "live lambda arguments precede CallbackInfo");
+		assertEquals(List.of("getRotation"), getters(shim));
+		assertNull(shim.invisibleParameterAnnotations, "the derived @Local does not travel onto the shim");
+		MethodNode aside = mixin.methods.stream().filter(m -> m != shim && m.desc.equals("(" + CI + ROTATION + ")V")).findFirst().orElseThrow();
+		assertNull(MixinFit.injectorOf(aside));
+		assertTrue(calls(shim, mixin.name, aside.name, aside.desc));
+		CarpetMixinAdapterTest.verify(mixin);
+		assertEquals(MixinFit.Verdict.FIT, MixinFit.evaluate(CarpetMixinAdapterTest.bytes(mixin), CarpetMixinAdapterTest::staged).verdict());
+		assertEquals(0, adapt(mixin), "idempotence");
+	}
+
+	@Test void aModifyArgTakingADerivedLocalStaysAsCompiled() throws Exception {
+		CallbackSourceFixture source = new CallbackSourceFixture("org/example/camp/mixin/ArgSpawnMixin", ST);
+		source.handler("argLevel", "(" + LEVEL + ROTATION + ")" + LEVEL, MODIFY_ARG, "method", List.of(NATIVE_LAMBDA),
+				"at", List.of(at("INVOKE", FINALIZE)), "index", 0).statik().local(1, "argsOnly", Boolean.TRUE)
+				.code(code -> { code.visitVarInsn(Opcodes.ALOAD, 0); code.visitInsn(Opcodes.ARETURN); });
+		assertUntouched(source.build(), CarpetMixinAdapterTest::target, VANILLA);
+	}
+
+	@Test void selfCallsAndMethodHandlesToASetAsideHandlerFollowItsNewName() throws Exception {
+		ClassNode mixin = spawnWrap("org/example/camp/mixin/SelfRefSpawnMixin", "camp$spawned", NATIVE_LAMBDA, NATIVE_ARGUMENTS);
+		String origDesc = "(" + SPAWN_OPERANDS + OPERATION + NATIVE_ARGUMENTS + ")" + DATA;
+		MethodNode helper = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "callOwn", origDesc, null, null);
+		helper.visitCode();
+		int[] slots = MixinCallbackProofs.slots(helper);
+		Type[] params = Type.getArgumentTypes(origDesc);
+		for (int i = 0; i < params.length; i++) helper.visitVarInsn(params[i].getOpcode(Opcodes.ILOAD), slots[i]);
+		helper.visitMethodInsn(Opcodes.INVOKESTATIC, mixin.name, "camp$spawned", origDesc, false);
+		helper.visitLdcInsn(new org.objectweb.asm.Handle(Opcodes.H_INVOKESTATIC, mixin.name, "camp$spawned", origDesc, false));
+		helper.visitInsn(Opcodes.POP);
+		helper.visitInsn(Opcodes.ARETURN);
+		helper.visitMaxs(16, 16);
+		helper.visitEnd();
+		mixin.methods.add(helper);
+		assertEquals(1, adapt(mixin));
+		MethodNode shim = MixinPlayerWorldCallbackAdapter.named(mixin, "camp$spawned");
+		MethodNode aside = mixin.methods.stream().filter(m -> m != shim && m != helper && m.desc.equals(origDesc)).findFirst().orElseThrow();
+		assertTrue(calls(helper, mixin.name, aside.name, origDesc), "direct call inside the mixin follows the set-aside name");
+		assertFalse(calls(helper, mixin.name, "camp$spawned", origDesc));
+		boolean handleMoved = false;
+		for (AbstractInsnNode insn : helper.instructions)
+			if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof org.objectweb.asm.Handle h && h.getName().equals(aside.name) && h.getDesc().equals(origDesc))
+				handleMoved = true;
+		assertTrue(handleMoved, "method handle inside the mixin follows the set-aside name");
+		CarpetMixinAdapterTest.verify(mixin);
+	}
+
 	@Test void aWrapTakingNoneOfTheLambdasArgumentsOnlyMovesItsSelector() throws Exception {
 		ClassNode mixin = spawnWrap("org/example/camp/mixin/PlainSpawnMixin", "plain", NATIVE_LAMBDA, "");
 		byte[] body = bodyOf(MixinPlayerWorldCallbackAdapter.named(mixin, "plain"));
@@ -171,6 +227,24 @@ class ReplacedMethodLambdasStagedTest {
 			return node;
 		};
 		assertUntouched(spawnWrap("org/example/camp/mixin/PivotSpawnMixin", "pivot", NATIVE_LAMBDA, NATIVE_ARGUMENTS), CarpetMixinAdapterTest::target, renamed);
+	}
+
+	@Test void aDirectParameterCaptureThatTheCallsDoNotMatchIsRefused() throws Exception {
+		BiFunction<Ecosystem, String, ClassNode> nullLevel = (family, name) -> {
+			ClassNode node = CreateInjectionAdaptersTest.nativeTarget(name);
+			if (node != null && ST.equals(name)) for (MethodNode method : node.methods) if (method.name.equals("placeInWorld")) {
+				MethodInsnNode place = MixinPlayerWorldCallbackAdapter.first(method, "L" + ST + ";" + MixinStructurePlacementAdapter.OLD);
+				// Replace the ServerLevelAccessor argument (slot 1) loaded just before placeEntities with null.
+				for (AbstractInsnNode cur = place.getPrevious(); cur != null; cur = cur.getPrevious()) {
+					if (cur instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD && load.var == 1) {
+						method.instructions.set(cur, new InsnNode(Opcodes.ACONST_NULL));
+						break;
+					}
+				}
+			}
+			return node;
+		};
+		assertUntouched(spawnWrap("org/example/camp/mixin/NullLevelSpawnMixin", "nullLevel", NATIVE_LAMBDA, NATIVE_ARGUMENTS), CarpetMixinAdapterTest::target, nullLevel);
 	}
 
 	@Test void withoutTheClassTheModWasCompiledAgainstNothingIsProved() throws Exception {

@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.IntUnaryOperator;
 import java.util.function.Predicate;
 
@@ -55,6 +56,8 @@ import net.forbric.kernel.util.ForbricLog;
 final class ReplacedMethodLambdas {
 	private static final String METAFACTORY = "java/lang/invoke/LambdaMetafactory";
 	private static final String SUGAR = "Lcom/llamalad7/mixinextras/sugar/";
+	/** Non-{@code @Inject} injectors that accept the target method's own arguments appended after their operands. */
+	private static final Set<String> SHIM_APPEND = Set.of("WrapOperation", "Redirect", "ModifyExpressionValue", "WrapWithCondition");
 	/** The suffix a handler's own body is set aside under when a shim hands it the native lambda's arguments. */
 	static final String SUFFIX = "$forbriclambda";
 
@@ -212,27 +215,39 @@ final class ReplacedMethodLambdas {
 	}
 
 	/**
-	 * Whether every getter derivation is what the native method was handed: native argument {@code p} is captured from
-	 * the native method's own parameter {@code m}, live parameter {@code q} from the live method's own parameter
-	 * {@code m'}, and the native caller passes as {@code m} exactly the getter applied to what the live caller passes as
-	 * {@code m'}.
+	 * Whether every derived capture matches what the callers handed the two methods:
+	 * <ul>
+	 * <li>for a getter derivation, native argument {@code p} is captured from the native method's own parameter {@code m},
+	 * live parameter {@code q} from the live method's own parameter {@code n}, and the native caller passes as {@code m}
+	 * exactly the getter applied to what the live caller passes as {@code n};
+	 * <li>for a direct capture ({@code getter == null}), a capture may be a body local computed inside the enclosing method
+	 * (such as the loop's entity position), which the identical lambda body already ties together; wherever both sides
+	 * capture a parameter of the enclosing method, the callers must pass the same expression there as well.
+	 * </ul>
 	 */
 	private static boolean handedByTheCalls(Replacement r, Derivation[] derived, InvokeDynamicInsnNode a, InvokeDynamicInsnNode b) {
-		if (Arrays.stream(derived).noneMatch(d -> d != null && d.getter() != null)) return true;
+		int capturedNative = captured(a);
+		boolean anyCapture = false;
+		for (int p = 0; p < capturedNative && p < derived.length; p++) if (derived[p] != null) { anyCapture = true; break; }
+		if (!anyCapture) return true;
 		if (!r.nativeCaller().desc.equals(r.liveCaller().desc) || ((r.nativeCaller().access ^ r.liveCaller().access) & Opcodes.ACC_STATIC) != 0) return false;
 		int was = Type.getArgumentTypes(a.desc).length, now = Type.getArgumentTypes(b.desc).length;
-		int skipA = was - captured(a), skipB = now - captured(b);
+		int skipA = was - capturedNative, skipB = now - captured(b);
 		String[] nativeCaptures = MixinCallbackProofs.spelledOperands(r.nativeClass().name, r.nativeBody(), a, was);
 		String[] liveCaptures = MixinCallbackProofs.spelledOperands(r.liveClass().name, r.liveBody(), b, now);
 		int nativeArguments = Type.getArgumentTypes(r.nativeCall().desc).length, liveArguments = Type.getArgumentTypes(r.liveCall().desc).length;
 		String[] nativeHanded = MixinCallbackProofs.spelledOperands(r.nativeClass().name, r.nativeCaller(), r.nativeCall(), nativeArguments);
 		String[] liveHanded = MixinCallbackProofs.spelledOperands(r.liveClass().name, r.liveCaller(), r.liveCall(), liveArguments);
 		if (nativeCaptures == null || liveCaptures == null || nativeHanded == null || liveHanded == null) return false;
-		for (int p = 0; p < derived.length; p++) {
+		for (int p = 0; p < capturedNative && p < derived.length; p++) {
 			Derivation d = derived[p];
-			if (d == null || d.getter() == null) continue;
+			if (d == null) continue;
 			int m = parameterOf(nativeCaptures[skipA + p], nativeArguments), n = parameterOf(liveCaptures[skipB + d.parameter()], liveArguments);
-			if (m < 0 || n < 0 || nativeHanded[m] == null || !nativeHanded[m].equals(MixinCallbackProofs.spelledCall(d.getter(), liveHanded[n]))) return false;
+			if (d.getter() != null) {
+				if (m < 0 || n < 0 || nativeHanded[m] == null || !nativeHanded[m].equals(MixinCallbackProofs.spelledCall(d.getter(), liveHanded[n]))) return false;
+			} else if (m >= 0 && n >= 0) {
+				if (nativeHanded[m] == null || !nativeHanded[m].equals(liveHanded[n])) return false;
+			}
 		}
 		return true;
 	}
@@ -437,7 +452,7 @@ final class ReplacedMethodLambdas {
 				if (report) reported(mixin, handler, was, now, r, "");
 			};
 		}
-		Layout layout = layout(handler, shape, pair, leading, ats);
+		Layout layout = layout(handler, shape, pair, inject, ats);
 		if (layout == null) return null;
 		return () -> {
 			MethodNode shim = shim(mixin, handler, injector, pair, layout);
@@ -451,19 +466,23 @@ final class ReplacedMethodLambdas {
 	 * How each parameter of {@code handler} is produced in a shim taking the live lambda's arguments: an operand of the
 	 * injector, or a sugar the shim takes on ({@code @Share}, {@code @Cancellable}), passed on from the shim's own
 	 * parameter; a native argument — a leading argument of an {@code @Inject}, a target argument a wrap appends, a
-	 * {@code @Local} MixinExtras reads off an argument's slot at every point — derived. The shim takes the operands, the
-	 * live lambda's arguments (after a wrap's operation; before an {@code @Inject}'s callback), then the sugar passed on.
-	 * Null when a parameter is anything else, or reads a native argument the live lambda never reads.
+	 * {@code @Local} MixinExtras reads off an argument's slot at every point — derived. An {@code @Inject} shim always
+	 * places the live lambda's arguments before its callback ({@code (live..., CallbackInfo, sugar...)}), whether the
+	 * original handler took leading arguments or only a callback plus a derived {@code @Local}; the other injectors in
+	 * {@link #SHIM_APPEND} place them after their operands. Any injector kind that cannot take target arguments (such as
+	 * {@code @ModifyArg}) returns null here. Null too when a parameter is anything else, or reads a native argument the
+	 * live lambda never reads.
 	 */
-	private static Layout layout(MethodNode handler, MixinHandlerShape shape, Pair pair, boolean leading, List<AnnotationNode> ats) {
+	private static Layout layout(MethodNode handler, MixinHandlerShape shape, Pair pair, boolean inject, List<AnnotationNode> ats) {
+		if (!inject && !SHIM_APPEND.contains(shape.kind())) return null;
 		MethodNode was = pair.nativeLambda();
 		Type[] parameters = Type.getArgumentTypes(handler.desc), live = Type.getArgumentTypes(pair.liveLambda().desc);
 		Type[] nativeArguments = Type.getArgumentTypes(was.desc);
 		int[] nativeSlots = MixinCallbackProofs.slots(was);
-		int operands = shape.operands().size(), liveFrom = leading ? 0 : operands;
+		int operands = shape.operands().size(), liveFrom = inject ? 0 : operands;
 		Source[] sources = new Source[parameters.length];
 		int next;
-		if (leading) {
+		if (inject) {
 			for (int i = 0; i < operands - 1; i++) sources[i] = new Source(-1, i);
 			sources[operands - 1] = new Source(live.length, -1);
 			next = live.length + 1;
@@ -540,7 +559,8 @@ final class ReplacedMethodLambdas {
 			stack += parameters[i].getSize();
 			peak = Math.max(peak, stack);
 		}
-		String aside = MixinHandlerShim.asideName(mixin.name, handler.name, SUFFIX);
+		String oldName = handler.name;
+		String aside = MixinHandlerShim.asideName(mixin.name, oldName, SUFFIX);
 		shim.instructions.add(MixinHandlerShim.callOwn(mixin, isStatic, aside, handler.desc));
 		shim.instructions.add(new InsnNode(returns.getOpcode(Opcodes.IRETURN)));
 		shim.maxStack = Math.max(peak, returns.getSize());
@@ -553,8 +573,28 @@ final class ReplacedMethodLambdas {
 		shim.invisibleParameterAnnotations = moved(handler.invisibleParameterAnnotations, layout.sources(), shimParameters.length);
 		withoutSugar(handler.visibleParameterAnnotations);
 		withoutSugar(handler.invisibleParameterAnnotations);
+		retargetReferences(mixin, oldName, handler.desc, aside);
 		handler.name = aside;
 		return shim;
+	}
+
+	/** Points any call or method handle in {@code mixin} targeting {@code oldName + desc} at the set-aside {@code aside}. */
+	private static void retargetReferences(ClassNode mixin, String oldName, String desc, String aside) {
+		for (MethodNode method : mixin.methods) {
+			if (method.instructions == null) continue;
+			for (AbstractInsnNode instruction : method.instructions) {
+				if (instruction instanceof MethodInsnNode call && call.owner.equals(mixin.name) && call.name.equals(oldName) && call.desc.equals(desc)) {
+					call.name = aside;
+				} else if (instruction instanceof InvokeDynamicInsnNode indy) {
+					for (int i = 0; i < indy.bsmArgs.length; i++)
+						if (indy.bsmArgs[i] instanceof Handle h && h.getOwner().equals(mixin.name) && h.getName().equals(oldName) && h.getDesc().equals(desc))
+							indy.bsmArgs[i] = new Handle(h.getTag(), h.getOwner(), aside, h.getDesc(), h.isInterface());
+				} else if (instruction instanceof LdcInsnNode ldc && ldc.cst instanceof Handle h
+						&& h.getOwner().equals(mixin.name) && h.getName().equals(oldName) && h.getDesc().equals(desc)) {
+					ldc.cst = new Handle(h.getTag(), h.getOwner(), aside, h.getDesc(), h.isInterface());
+				}
+			}
+		}
 	}
 
 	/** The parameter annotations of each handler parameter the shim passes on, at the shim's position for it; null for none. */
