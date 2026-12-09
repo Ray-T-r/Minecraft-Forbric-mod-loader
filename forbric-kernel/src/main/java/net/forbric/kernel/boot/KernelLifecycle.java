@@ -142,8 +142,9 @@ public final class KernelLifecycle {
 
 	/**
 	 * Invoked first thing in NeoForge's {@code ClientModLoader.reportFatalError} (FatalErrorWindowInjector), the client's
-	 * report of an error that stops it: gives that report NeoForge's early window to draw its error screen on, as natively
-	 * (see {@link NeoFatalErrorWindow}). Never throws; NeoForge's own report follows.
+	 * report of an error that stops it: gives that report the window to draw its error screen on, as natively — NeoForge's
+	 * early window before the game has one, the game's own from inside it (see {@link NeoFatalErrorWindow}). Never throws;
+	 * NeoForge's own report follows.
 	 */
 	public static void onClientFatalError() {
 		NeoFatalErrorWindow.open(gameLoader());

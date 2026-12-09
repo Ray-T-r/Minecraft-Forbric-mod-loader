@@ -74,6 +74,11 @@ public enum ForeignType {
 	IMMEDIATE_WINDOW_HANDLER("net.neoforged.fml.loading.ImmediateWindowHandler"),
 	/** The SPI an early window implements; FML's own is {@code fmlearlywindow}. */
 	IMMEDIATE_WINDOW_PROVIDER("net.neoforged.neoforgespi.earlywindow.ImmediateWindowProvider"),
+	/**
+	 * NeoForge's fatal-error screen ("Error loading mods"), drawn on a GLFW window it is handed: FML's early window hands it
+	 * its own, and the kernel hands it the game's when the report is made from inside the game.
+	 */
+	ERROR_DISPLAY("net.neoforged.fml.earlydisplay.error.ErrorDisplay"),
 	/** FML's view of the game's arguments, which it hands an early-window provider. */
 	PROGRAM_ARGS("net.neoforged.fml.loading.ProgramArgs"),
 	/**
