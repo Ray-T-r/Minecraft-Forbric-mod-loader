@@ -199,6 +199,18 @@ class NativeOccurrencePointWeaveTest {
 		assertTrue(alongside.printed(WeaveHarnessMain.DONE + " " + NATIVE), alongside.describe());
 	}
 
+	/** Part D ledger must not falsely flag points that NativeOccurrencePoint aligned (including ordinal>=0 and exclusive branches). */
+	@Test void alignedNativeOccurrencesProduceNoPointSetDivergence() {
+		List<WeaveHarness.Finding> onPartD = on.findings().stream()
+				.filter(f -> f.detail() != null && f.detail().contains("sites natively"))
+				.toList();
+		assertTrue(onPartD.isEmpty(), "NativeOccurrencePoint-aligned points must not produce Part D divergence: " + onPartD);
+		List<WeaveHarness.Finding> offPartD = off.findings().stream()
+				.filter(f -> f.detail() != null && f.detail().contains("sites natively"))
+				.toList();
+		assertFalse(offPartD.isEmpty(), "with NativeOccurrences off, real site-count divergence must still be reported: " + off.findings());
+	}
+
 	/**
 	 * Narrows {@code heatLate}'s variable-table entry for {@code level} to begin after the first hook and its check — where a
 	 * spliced merged body has it — so at the native store the local is not yet in the table.

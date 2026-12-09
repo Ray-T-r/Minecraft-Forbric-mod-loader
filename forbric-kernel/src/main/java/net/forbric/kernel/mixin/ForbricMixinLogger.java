@@ -102,16 +102,25 @@ final class ForbricMixinLogger extends LoggerAdapterAbstract {
 		if (GENERIC_ERRORS.isEmpty() || mixin == null) return null;
 		String simple = mixin.substring(mixin.lastIndexOf('.') + 1);
 		for (GenericError err : GENERIC_ERRORS) {
-			if (err.rendered().contains(mixin) || err.detail().contains(mixin)
-					|| (config != null && err.rendered().contains(config) && err.rendered().contains(simple))) {
+			if (containsToken(err.rendered(), mixin) || containsToken(err.detail(), mixin)
+					|| (config != null && err.rendered().contains(config) && containsToken(err.rendered(), simple))) {
 				return err;
 			}
 		}
 		return null;
 	}
 
-	static GenericError anyGenericError() {
-		return GENERIC_ERRORS.isEmpty() ? null : GENERIC_ERRORS.getFirst();
+	private static boolean containsToken(String text, String token) {
+		if (text == null || token == null || token.isEmpty()) return false;
+		int idx = 0;
+		while ((idx = text.indexOf(token, idx)) >= 0) {
+			boolean leftOk = idx == 0 || !Character.isJavaIdentifierPart(text.charAt(idx - 1));
+			int end = idx + token.length();
+			boolean rightOk = end == text.length() || !Character.isJavaIdentifierPart(text.charAt(end));
+			if (leftOk && rightOk) return true;
+			idx = end;
+		}
+		return false;
 	}
 
 	@Override

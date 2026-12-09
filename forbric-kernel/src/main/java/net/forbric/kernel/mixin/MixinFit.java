@@ -1225,7 +1225,7 @@ public final class MixinFit {
 			case "HEAD" -> method.instructions.size() > 0 ? 1 : 0;
 			case "TAIL" -> returns(method) > 0 ? 1 : 0;
 			case "RETURN" -> returns(method);
-			case "INVOKE", "INVOKE_ASSIGN", "FIELD" -> target == null || parseMember(target) == null ? -1
+			case "INVOKE", "INVOKE_ASSIGN", "FIELD" -> target == null || !MixinTargetSelectors.readsAsMember(target) ? -1
 					: occurrences(method, kind, target, opcode);
 			case "NEW" -> target == null || target.isEmpty() ? -1 : constructions(method, target);
 			default -> -1;

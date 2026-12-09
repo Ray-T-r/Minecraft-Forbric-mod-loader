@@ -79,11 +79,40 @@ public final class NativeOccurrencePoint extends InjectionPoint {
 	static final String POINT = "forbric.point";
 
 	private static final Map<String, Boolean> LOGGED = new ConcurrentHashMap<>();
+	/** Mixin handlers whose occurrences this point aligned against the native body for a target class. */
+	private static final Set<String> ALIGNED = ConcurrentHashMap.newKeySet();
 	private static final Map<String, ClassNode> NATIVE_CLASSES = Collections.synchronizedMap(new LinkedHashMap<>(64, 0.75f, true) {
 		@Override protected boolean removeEldestEntry(Map.Entry<String, ClassNode> eldest) {
 			return size() > 48;
 		}
 	});
+
+	static void reset() {
+		LOGGED.clear();
+		ALIGNED.clear();
+	}
+
+	static boolean isAligned(String mixin, String handlerName, String handlerDesc, String targetInternal) {
+		if (mixin == null || handlerName == null || handlerDesc == null || targetInternal == null) return false;
+		return ALIGNED.contains(alignedKey(mixin, handlerName, handlerDesc, targetInternal));
+	}
+
+	private static void recordAligned(IInjectionPointContext context, String targetInternal) {
+		if (context == null || targetInternal == null) return;
+		try {
+			var mixin = context.getMixin();
+			MethodNode method = context.getMethod();
+			if (mixin != null && method != null && mixin.getClassRef() != null && method.name != null && method.desc != null) {
+				ALIGNED.add(alignedKey(mixin.getClassRef(), method.name, method.desc, targetInternal));
+			}
+		} catch (RuntimeException unnamed) {
+			Caught.expected(unnamed);
+		}
+	}
+
+	private static String alignedKey(String mixin, String handlerName, String handlerDesc, String targetInternal) {
+		return mixin.replace('/', '.') + "#" + handlerName + handlerDesc + "@" + targetInternal.replace('.', '/');
+	}
 
 	private final IInjectionPointContext context;
 	private final InjectionPoint all;
@@ -222,6 +251,7 @@ public final class NativeOccurrencePoint extends InjectionPoint {
 			}
 		}
 		chosen.sort((x, y) -> Integer.compare(target.method.instructions.indexOf(x), target.method.instructions.indexOf(y)));
+		recordAligned(context, target.classNode.name);
 		if (chosen.size() == written.size() && identitySet(written).containsAll(chosen)) return written;
 		String key = owner() + "|" + target.classNode.name + "." + target.method.name + target.method.desc + "|" + point + "|" + ordinal;
 		if (LOGGED.putIfAbsent(key, Boolean.TRUE) == null) {

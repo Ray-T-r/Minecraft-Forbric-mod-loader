@@ -109,9 +109,11 @@ public final class KernelMixinErrorHandler implements IMixinErrorHandler {
 		String cause = exceptionType == null || exceptionType.isEmpty() ? "" : " (" + exceptionType + ")";
 		String replacement = SupersededMixins.replacementFor(mixinName);
 		boolean originalRequired = MixinCompatibility.required(configName, false);
-		String detail = "its mixin " + mixinName + " failed to prepare" + cause;
+		String detail = confirmed
+				? "its mixin " + mixinName + " failed to prepare" + cause
+				: "its mixin " + mixinName + " did not enter the prepared mixin set";
 		java.util.List<String> evidence = new java.util.ArrayList<>();
-		evidence.add("failed to prepare");
+		evidence.add(confirmed ? "failed to prepare" : "not in prepared set");
 		if (errorDetail != null && !errorDetail.isEmpty()) evidence.add(errorDetail);
 		evidence.add("config required=" + originalRequired);
 		MixinCompatibility.record(configName, mixinName, detail,

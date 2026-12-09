@@ -283,6 +283,61 @@ class NativeHookOverridesTest {
 		assertFalse(fit.unresolved().getFirst().contains("asked natively"), fit.unresolved().toString());
 	}
 
+	/** Minor control: self-recursion in sibling is not a native caller, and distinct MultiANewArrayInsnNode operands are not equal. */
+	@Test void selfRecursionAndDifferentMultiANewArrayDoNotMatch() {
+		MixinStubRebind.noteEcosystem(MIXIN, Ecosystem.FABRIC);
+		Map<String, byte[]> classes = syntheticWorld(BLOCK_FERTILE_DESC, false, false, 3.0f);
+		// Replace CropBlock so randomTick does NOT call live getGrowthSpeed, while live getGrowthSpeed calls itself recursively.
+		ClassNode crop = MixinFit.parse(classes.get(CROP));
+		crop.methods.removeIf(m -> m.name.equals("randomTick"));
+		MethodNode rt = new MethodNode(Opcodes.ACC_PUBLIC, "randomTick", RANDOM_TICK_DESC, null, null);
+		rt.instructions.add(new InsnNode(Opcodes.RETURN));
+		crop.methods.add(rt);
+		MethodNode live = crop.methods.stream().filter(m -> m.name.equals("getGrowthSpeed") && m.desc.equals(LIVE_DESC)).findFirst().orElseThrow();
+		live.instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC, CROP, "getGrowthSpeed", LIVE_DESC, false));
+		live.instructions.insert(new VarInsnNode(Opcodes.ALOAD, 2));
+		live.instructions.insert(new VarInsnNode(Opcodes.ALOAD, 1));
+		live.instructions.insert(new VarInsnNode(Opcodes.ALOAD, 0));
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		crop.accept(cw);
+		classes.put(CROP, cw.toByteArray());
+		MixinFit.Result fit = MixinFit.evaluate(wrapMixin(BLOCK_FERTILE_DESC, true), resolver(classes), NativeHookOverridesTest::isGame);
+		assertEquals(MixinFit.Verdict.PARTIAL, fit.verdict());
+		assertFalse(fit.unresolved().getFirst().contains("asked natively"),
+				"self-recursion in sibling must not count as a native caller: " + fit.unresolved());
+
+		// Also verify sameBlock rejects differing MultiANewArrayInsnNode operands in decided blocks.
+		Map<String, byte[]> classes2 = syntheticWorld(BLOCK_FERTILE_DESC, false, false, 3.0f);
+		ClassNode crop2 = MixinFit.parse(classes2.get(CROP));
+		MethodNode twin2 = crop2.methods.stream().filter(m -> m.name.equals("getGrowthSpeed") && m.desc.equals(TWIN_DESC)).findFirst().orElseThrow();
+		MethodNode live2 = crop2.methods.stream().filter(m -> m.name.equals("getGrowthSpeed") && m.desc.equals(LIVE_DESC)).findFirst().orElseThrow();
+		for (var insn = twin2.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+			if (insn.getOpcode() == Opcodes.IFLE) {
+				twin2.instructions.insert(insn, new InsnNode(Opcodes.POP));
+				twin2.instructions.insert(insn, new org.objectweb.asm.tree.MultiANewArrayInsnNode("[[I", 2));
+				twin2.instructions.insert(insn, new InsnNode(Opcodes.ICONST_1));
+				twin2.instructions.insert(insn, new InsnNode(Opcodes.ICONST_1));
+				break;
+			}
+		}
+		for (var insn = live2.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+			if (insn.getOpcode() == Opcodes.IFEQ) {
+				live2.instructions.insert(insn, new InsnNode(Opcodes.POP));
+				live2.instructions.insert(insn, new org.objectweb.asm.tree.MultiANewArrayInsnNode("[[J", 2));
+				live2.instructions.insert(insn, new InsnNode(Opcodes.ICONST_1));
+				live2.instructions.insert(insn, new InsnNode(Opcodes.ICONST_1));
+				break;
+			}
+		}
+		ClassWriter cw2 = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		crop2.accept(cw2);
+		classes2.put(CROP, cw2.toByteArray());
+		MixinFit.Result fit2 = MixinFit.evaluate(wrapMixin(BLOCK_FERTILE_DESC, true), resolver(classes2), NativeHookOverridesTest::isGame);
+		assertEquals(MixinFit.Verdict.PARTIAL, fit2.verdict());
+		assertFalse(fit2.unresolved().getFirst().contains("asked natively"),
+				"different MultiANewArrayInsnNode descriptors must not match as identical branch: " + fit2.unresolved());
+	}
+
 	// ---------------------------------------------------------------------------------------------------------------
 	// Synthetic class builders
 

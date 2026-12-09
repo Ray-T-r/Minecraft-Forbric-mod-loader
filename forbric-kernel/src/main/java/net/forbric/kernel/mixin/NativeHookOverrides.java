@@ -24,12 +24,15 @@ import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.IincInsnNode;
+import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.MultiANewArrayInsnNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Frame;
@@ -176,12 +179,12 @@ final class NativeHookOverrides {
 			if (!Type.getReturnType(m.desc).equals(expectedRet)) continue;
 			if (m.instructions == null || m.instructions.size() == 0) continue;
 			if (MergedBaseUncalledMethods.neverRuns(target, m, ecosystem) != null) continue;
-			if (calledByNativeCallers(target, m, nativeCallers, resolver)) candidates.add(m);
+			if (calledByNativeCallers(target, deadHost, m, nativeCallers, resolver)) candidates.add(m);
 		}
 		return candidates;
 	}
 
-	private static boolean calledByNativeCallers(ClassNode target, MethodNode sibling, List<String> callers,
+	private static boolean calledByNativeCallers(ClassNode target, MethodNode deadHost, MethodNode sibling, List<String> callers,
 			Function<String, byte[]> resolver) {
 		boolean isStatic = (sibling.access & Opcodes.ACC_STATIC) != 0;
 		Set<String> checkedOwners = new HashSet<>();
@@ -193,13 +196,36 @@ final class NativeHookOverrides {
 			ClassNode ownerNode = callerOwner.equals(target.name) ? target : loadClass(callerOwner, resolver);
 			if (ownerNode == null || ownerNode.methods == null) continue;
 			for (MethodNode m : ownerNode.methods) {
-				if (m.instructions == null) continue;
+				if (m == sibling || m == deadHost || m.instructions == null) continue;
 				for (AbstractInsnNode insn : m.instructions) {
 					if (insn instanceof MethodInsnNode call
 							&& call.name.equals(sibling.name) && call.desc.equals(sibling.desc)
-							&& (call.getOpcode() == Opcodes.INVOKESTATIC) == isStatic) {
+							&& (call.getOpcode() == Opcodes.INVOKESTATIC) == isStatic
+							&& ownerMatchesTarget(call.owner, target.name, resolver)) {
 						return true;
 					}
+				}
+			}
+		}
+		return false;
+	}
+
+	private static boolean ownerMatchesTarget(String callOwner, String targetOwner, Function<String, byte[]> resolver) {
+		if (targetOwner.equals(callOwner)) return true;
+		Set<String> seen = new HashSet<>();
+		ArrayDeque<String> queue = new ArrayDeque<>();
+		queue.add(callOwner);
+		while (!queue.isEmpty()) {
+			String cur = queue.pop();
+			if (cur == null || !seen.add(cur)) continue;
+			ClassNode node = loadClass(cur, resolver);
+			if (node == null) continue;
+			if (targetOwner.equals(node.superName)) return true;
+			if (node.superName != null && !"java/lang/Object".equals(node.superName)) queue.add(node.superName);
+			if (node.interfaces != null) {
+				for (String itf : node.interfaces) {
+					if (targetOwner.equals(itf)) return true;
+					queue.add(itf);
 				}
 			}
 		}
@@ -562,6 +588,13 @@ final class NativeHookOverrides {
 				if (!p.owner.equals(q.owner) || !p.name.equals(q.name) || !p.desc.equals(q.desc)) return false;
 			} else if (x instanceof TypeInsnNode p && y instanceof TypeInsnNode q) {
 				if (!p.desc.equals(q.desc)) return false;
+			} else if (x instanceof InvokeDynamicInsnNode p && y instanceof InvokeDynamicInsnNode q) {
+				if (!p.name.equals(q.name) || !p.desc.equals(q.desc) || !Objects.equals(p.bsm, q.bsm)
+						|| !java.util.Arrays.equals(p.bsmArgs, q.bsmArgs)) return false;
+			} else if (x instanceof MultiANewArrayInsnNode p && y instanceof MultiANewArrayInsnNode q) {
+				if (!p.desc.equals(q.desc) || p.dims != q.dims) return false;
+			} else if (!(x instanceof InsnNode)) {
+				return false;
 			}
 		}
 		return true;

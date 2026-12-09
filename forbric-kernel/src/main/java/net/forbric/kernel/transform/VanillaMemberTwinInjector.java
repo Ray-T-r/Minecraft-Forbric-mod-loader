@@ -189,6 +189,17 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 		return !"off".equalsIgnoreCase(System.getProperty(PROPERTY, "on"));
 	}
 
+	/** Whether {@code owner#name+desc} is a {@code VANILLA_BODY} twin appended by this transformer to the base. */
+	public static boolean isVanillaBodyTwin(String owner, String name, String desc) {
+		if (!enabled() || owner == null || name == null || desc == null) return false;
+		for (Row row : ROWS) {
+			if (row.kind() == Kind.VANILLA_BODY && row.owner().equals(owner) && row.name().equals(name) && row.desc().equals(desc)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	@Override
 	public String name() {
 		return "forbric:vanilla-member-twins";

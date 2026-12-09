@@ -43,6 +43,7 @@ class MixinNativeTailTest {
 		assertEquals(1, ats.size());
 		assertEquals("RETURN", MixinFit.value(ats.get(0), "value"));
 		assertNull(MixinFit.value(ats.get(0), "ordinal"), "nothing returns before the block: all returns, no ordinal");
+		assertTrue(CurrentBodyOrdinals.counted(mixin.methods.get(0)), "rewritten TAIL must mark CurrentBodyOrdinals");
 	}
 
 	@Test

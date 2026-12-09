@@ -444,11 +444,8 @@ public final class KernelMixinBootstrap {
 						continue;
 					}
 					if (legitimatelySkipped(cfg.name(), fqName, cfg.pluginHandle(), resources)) continue;
-					ForbricMixinLogger.GenericError fallback = ForbricMixinLogger.anyGenericError();
-					KernelMixinErrorHandler.recordPrepareAudit(cfg.name(), fqName,
-							fallback == null ? null : fallback.exceptionType(),
-							fallback == null ? "mixin declared in config did not enter prepared set" : fallback.detail(),
-							fallback != null);
+					KernelMixinErrorHandler.recordPrepareAudit(cfg.name(), fqName, null,
+							"mixin declared in config did not enter prepared set", false);
 				}
 			}
 		} catch (Throwable t) {

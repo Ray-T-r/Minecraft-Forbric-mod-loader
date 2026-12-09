@@ -16,7 +16,7 @@ public final class MixinCompatibility {
 	private MixinCompatibility() { }
 
 	/** Every new loader session re-reads its own original declarations. */
-	public static void reset() { ORIGINAL_REQUIRED.clear(); WARNED_INJECTIONS.clear(); ForbricMixinLogger.reset(); FinalMixinApplications.reset(); SupersededMixins.reset(); }
+	public static void reset() { ORIGINAL_REQUIRED.clear(); WARNED_INJECTIONS.clear(); ForbricMixinLogger.reset(); FinalMixinApplications.reset(); SupersededMixins.reset(); PluginDeclinedMixins.reset(); }
 
 	/** Keep the mod's declaration before Forbric relaxes required=true in the bytes handed to Mixin. */
 	static void rememberOriginalConfig(String config, byte[] bytes) {
