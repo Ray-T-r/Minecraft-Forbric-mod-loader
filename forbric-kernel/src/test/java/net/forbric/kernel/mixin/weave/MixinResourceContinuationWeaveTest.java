@@ -4,7 +4,7 @@ import org.junit.jupiter.api.*;import org.junit.jupiter.api.io.TempDir;
 import net.fabricmc.api.EnvType;import net.forbric.api.Ecosystem;import net.forbric.kernel.mixin.MixinResourceContinuationAdapter;
 
 class MixinResourceContinuationWeaveTest {
-    @TempDir static Path work;private static Path fixture;private static WeaveHarness.Result on,off,changed,respelled,feeding;
+    @TempDir static Path work;private static Path fixture,open;private static WeaveHarness.Result on,off,changed,respelled,feeding,opened,openedOff;
     @BeforeAll static void weave()throws Exception {
         Path source=Files.createDirectories(work.resolve("source"));List<Path> common=new ArrayList<>();
         common.add(write(source,"Wood.java","package fixture.resource;public final class Wood {private final String name;public Wood(String name){this.name=name;}public String name(){return name;}}"));
@@ -83,6 +83,37 @@ class MixinResourceContinuationWeaveTest {
         feeding=WeaveHarness.run(work,"feeding",fixture,"qzxfeed.mixins.json","qzxfeed",Ecosystem.FABRIC,EnvType.SERVER,"fixture.resource.Probe","probe",Map.of());
         on=run("on",Map.of());off=run("off",Map.of(MixinResourceContinuationAdapter.PROPERTY,"off"));
         changed=WeaveHarness.run(work,"changed",fixture,List.of(new WeaveHarness.Config("resource.mixins.json","resource",Ecosystem.FABRIC),new WeaveHarness.Config("native.mixins.json","native",Ecosystem.NEOFORGE)),List.of(),EnvType.SERVER,"fixture.resource.Probe","probe",Map.of());
+        // The same game with the name owner and the identifier class opened for subclassing, as an access widener's
+        // "extendable class" line leaves them; the name owner has a subclass that inherits its getter and one with its own.
+        Path openSource=work.resolve("open");List<Path> openSources=new ArrayList<>(List.of(common.get(1),common.get(2),probe,guest));
+        openSources.add(write(openSource,"Wood.java","package fixture.resource;public class Wood {private final String name;public Wood(String name){this.name=name;}public String name(){return name;}}"));
+        openSources.add(write(openSource,"Key.java",Files.readString(common.get(3)).replace("public final class Key","public class Key")));
+        openSources.add(write(openSource,"Inherit.java","package fixture.resource;public class Inherit extends Wood {public Inherit(String name){super(name);}}"));
+        openSources.add(write(openSource,"OwnName.java","package fixture.resource;public class OwnName extends Wood {public OwnName(String name){super(name);}@Override public String name(){return \"other_mod:birch\";}}"));
+        openSources.add(write(openSource,"Widget.java","""
+            package fixture.resource;public class Widget extends Base {private final Key texture;
+              public Widget(Wood wood){super(wood);texture=Key.decode(woodType.name()+".png").prefix("textures/gui/sheet/");}
+              private static String texture(Wood wood){return new Widget(wood).texture.toString();}
+              private static long parses(String path){return Trace.names.stream().filter(p->p.equals(path)).count();}
+              public String probe(){Trace.names.clear();String own=texture(new Wood("my_mod:folder/oak")),inherited=texture(new Inherit("my_mod:folder/oak")),bare=texture(new Inherit("oak"));long guest=parses("folder/oak");
+                String other=texture(new OwnName("my_mod:folder/oak"));
+                return own+"|inherited="+inherited+"|bare="+bare+"|guestParses="+guest+"|ownName="+other+"|ownNameGuestParses="+parses("birch")+"|nativeChanges="+Trace.nativeChanges;}}
+            """));
+        open=WeaveHarness.fixture(work,"open",openSources,Map.of("resource.mixins.json",config,"META-INF/forbric/native-reference/FABRIC/index.tsv",index,"META-INF/forbric/native-reference/FABRIC/fixture/resource/Widget.class.bin",bytes));
+        opened=WeaveHarness.run(work,"opened",open,"resource.mixins.json","resource",Ecosystem.FABRIC,EnvType.SERVER,"fixture.resource.Probe","probe",Map.of());
+        openedOff=WeaveHarness.run(work,"opened-off",open,"resource.mixins.json","resource",Ecosystem.FABRIC,EnvType.SERVER,"fixture.resource.Probe","probe",Map.of(MixinResourceContinuationAdapter.PROPERTY,"off"));
+    }
+    /**
+     * Opened for subclassing, the name owner and the identifier class change no body the move reads: the wrap still
+     * follows the continuation for the class's own instances and a subclass inheriting the getter (two guest parses), while
+     * a subclass with its own getter keeps the native continuation (no guest parse of its name). Before, either class not
+     * being final left the wrap on the call the host no longer makes: no guest parse at all, as with the adapter off.
+     */
+    @Test void aNameOwnerOpenedForSubclassesStillFollowsTheContinuationPerInstance()throws Exception {
+        String textures="my_mod:textures/gui/sheet/folder/oak.png|inherited=my_mod:textures/gui/sheet/folder/oak.png|bare=minecraft:textures/gui/sheet/oak.png|guestParses=";
+        String own="|ownName=other_mod:textures/gui/sheet/birch.png|ownNameGuestParses=0|nativeChanges=0";
+        assertTrue(opened.printedLine(WeaveHarnessMain.DONE+" "+textures+"2"+own),opened.describe());WeaveHarness.assertWovenAndVerified(opened,"fixture/resource/Widget",open);
+        assertTrue(openedOff.printedLine(WeaveHarnessMain.DONE+" "+textures+"0"+own),openedOff.describe());WeaveHarness.assertWovenAndVerified(openedOff,"fixture/resource/Widget",open);
     }
     @Test void crossNamespaceTextureSourceCallbackAndNullFailureAreRestored()throws Exception {
         assertTrue(on.printedLine(WeaveHarnessMain.DONE+" my_mod:textures/gui/sheet/folder/oak.png|found=true|bare=minecraft:textures/gui/sheet/oak.png|null=source-npe|sourceParses=1|nativeChanges=0"),on.describe());WeaveHarness.assertWovenAndVerified(on,"fixture/resource/Widget",fixture);

@@ -14,7 +14,13 @@ import org.objectweb.asm.*;import org.objectweb.asm.tree.*;
  * the argument the native call would have been handed. Everything the move needs about the call is read from the native
  * host and the platform: the wrapped call is the platform's default-namespace factory, its argument a one-hole string recipe
  * over a final field's name, and the current host builds the same field's value as {@code parse(name + suffix)} followed by
- * the platform's prefix continuation into the same sink. */
+ * the platform's prefix continuation into the same sink.
+ *
+ * <p>Neither the class whose getter names the resource nor the identifier class has to be final where the move is read: an
+ * access widener may open either for subclassing without changing a body the move reads. What a subclass could change is
+ * which body an instance runs, so that is proved per instance when the host runs: the name getter, and every instance
+ * method of the identifier's closure, must dispatch to the body read here ({@link KernelResourceContinuations#sourceName}),
+ * or the native continuation is kept for that instance. */
 public final class MixinResourceContinuationAdapter {
     public static final String PROPERTY="forbric.mixinResourceContinuations";
     private static final String WRAP="Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;",OP="com/llamalad7/mixinextras/injector/wrapoperation/Operation";
@@ -95,14 +101,14 @@ public final class MixinResourceContinuationAdapter {
         List<MethodInsnNode> olds=MixinCallbackShape.calls(point,old);if(olds.size()!=1)return null;MethodInsnNode defaultFactory=olds.getFirst();
         String valueName=defaultFactory.owner;if(defaultFactory.getOpcode()!=Opcodes.INVOKESTATIC||!defaultFactory.desc.equals("(Ljava/lang/String;)L"+valueName+";"))return null;
         String named=member(defaultFactory);if(calls(host).stream().anyMatch(c->member(c).equals(named)))return null;
-        ClassNode value=classes.apply(valueName);if(value==null||(value.access&Opcodes.ACC_FINAL)==0)return null;
+        ClassNode value=classes.apply(valueName);if(value==null)return null;
         MethodNode defaultMethod=declared(value,defaultFactory.name,defaultFactory.desc);String defaultNamespace=defaultMethod==null?null:defaultNamespace(defaultMethod,value.name);if(defaultNamespace==null)return null;
         // Its argument natively: a one-hole string recipe over a final field's name, the result stored into a field.
         if(!(previous(defaultFactory)instanceof InvokeDynamicInsnNode originalRecipe))return null;String recipe=recipe(originalRecipe);
         if(recipe==null||recipe.indexOf('\u0001')<0||recipe.indexOf('\u0001')!=recipe.lastIndexOf('\u0001'))return null;
         if(!(previous(originalRecipe)instanceof MethodInsnNode name)||name.getOpcode()!=Opcodes.INVOKEVIRTUAL||!name.desc.equals("()Ljava/lang/String;")
                 ||!(previous(name)instanceof FieldInsnNode field)||field.getOpcode()!=Opcodes.GETFIELD||!field.owner.equals(reference.name)||!load(previous(field),0))return null;
-        ClassNode names=classes.apply(name.owner);if(names==null||(names.access&Opcodes.ACC_FINAL)==0)return null;
+        ClassNode names=classes.apply(name.owner);if(names==null)return null;
         MethodNode nameGetter=declared(names,name.name,name.desc);if(nameGetter==null||pureField(nameGetter,names)==null)return null;
         FieldOwner sourceField=field(target,field.name,field.desc,classes,new HashSet<>());if(sourceField==null||(sourceField.field().access&Opcodes.ACC_FINAL)==0)return null;
         AbstractInsnNode oldSink=next(defaultFactory);if(!(oldSink instanceof FieldInsnNode oldField)||oldField.getOpcode()!=Opcodes.PUTFIELD)return null;
@@ -120,7 +126,9 @@ public final class MixinResourceContinuationAdapter {
             MethodNode namespaceGetter=fieldGetter(value,properties.namespace()),pathGetter=fieldGetter(value,properties.path());if(namespaceGetter==null||pathGetter==null)continue;
             LinkedHashSet<MethodNode> closure=closure(value,List.of(parse,updater,defaultMethod,namespaceGetter,pathGetter));if(closure==null)continue;
             List<DefinedMethodContracts.MethodContract> bodies=new ArrayList<>();for(MethodNode method:closure)bodies.add(contract(value,method));bodies.add(contract(names,nameGetter));
-            var plan=new KernelResourceContinuations.Plan(new KernelResourceContinuations.FieldContract(sourceField.owner(),field.name,field.desc),contract(names,nameGetter),contract(value,namespaceGetter),contract(value,pathGetter),bodies,prefix,suffix,defaultNamespace,(char)delimiter.operand);
+            // The closure's instance methods a subclass of the identifier class could override: the partial must dispatch each to the body read here.
+            List<DefinedMethodContracts.MethodContract> dispatched=new ArrayList<>();for(MethodNode method:closure)if((method.access&(Opcodes.ACC_STATIC|Opcodes.ACC_PRIVATE))==0&&!method.name.startsWith("<"))dispatched.add(contract(value,method));
+            var plan=new KernelResourceContinuations.Plan(new KernelResourceContinuations.FieldContract(sourceField.owner(),field.name,field.desc),contract(names,nameGetter),contract(value,namespaceGetter),contract(value,pathGetter),bodies,dispatched,prefix,suffix,defaultNamespace,(char)delimiter.operand);
             matches.add(new Move(continuation,plan,KernelResourceContinuations.register(plan),value.name,recipe));
         }
         return matches.size()==1?matches.getFirst():null;

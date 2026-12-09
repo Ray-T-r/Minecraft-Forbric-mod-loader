@@ -50,6 +50,52 @@ class MixinResourceContinuationAdapterTest {
         for(String name:List.of("oak","my_mod:oak")){Runtime run=runtime(false,name,false,respelled);String expected=(name.contains(":")?"my_mod:":"minecraft:")+run.prefix+"oak.png";
             assertEquals(expected,run.invoke(run.partial,run.prefix).toString());assertEquals(name.contains(":")?0:1,run.nativeCalls.get());}
     }
+    /**
+     * An access widener that opens the name owner or the identifier class for subclassing (an {@code extendable class} line
+     * for either) changes no body the move reads: the wrap still follows the continuation, and runs for an instance of the
+     * class itself or of a subclass that inherits its getter. Before, either class had to be final where the move was read,
+     * and the wrap was left on a call the host no longer makes.
+     */
+    @Test void aNameOwnerOrIdentifierOpenedForSubclassesStillFollowsTheContinuation()throws Exception {
+        Map<String,Open> opened=new LinkedHashMap<>();opened.put("name owner opened",new Open(false,true,null,null));opened.put("identifier opened",new Open(true,false,null,null));
+        opened.put("both opened",new Open(false,false,null,null));opened.put("a name owner subclass inheriting the getter",new Open(false,true,woodSubclass(false),null));
+        opened.put("an identifier subclass inheriting the continuation",new Open(false,false,null,idSubclass(null)));
+        for(var open:opened.entrySet())for(boolean hanging:List.of(false,true))for(String name:List.of("oak","my_mod:oak")) {
+            Runtime run=runtime(hanging,name,false,guest->{},open.getValue());String expected=(name.contains(":")?"my_mod:":"minecraft:")+run.prefix+"oak.png",why=open.getKey()+", "+name;
+            assertEquals(expected,run.invoke(run.partial,run.prefix).toString(),why);assertEquals(name.contains(":")?0:1,run.nativeCalls.get(),why+": the guest runs; only the default namespace calls the native continuation");
+        }
+    }
+    /**
+     * Once neither class is final, the proof is per instance: a name owner subclass whose getter is its own, or an identifier
+     * subclass whose continuation (or the method it continues through) is its own, keeps the native continuation and the
+     * guest wrapper is not called for it.
+     */
+    @Test void aSubclassWithItsOwnGetterOrContinuationKeepsTheNativeContinuation()throws Exception {
+        Runtime run=runtime(false,"my_mod:oak",false,guest->{},new Open(false,true,woodSubclass(true),null));
+        assertEquals("other_mod:"+run.prefix+"birch.png",run.invoke(run.partial,run.prefix).toString());assertEquals(1,run.nativeCalls.get(),"its own name(): native continuation");
+        for(String own:List.of("withPrefix","withPath")) {
+            run=runtime(false,"my_mod:oak",false,guest->{},new Open(true,false,null,idSubclass(own)));
+            assertEquals("my_mod:oak.png",run.invoke(run.partial,run.prefix).toString(),own);assertEquals(1,run.nativeCalls.get(),"its own "+own+": native continuation");
+        }
+    }
+    /** Which native classes are final where the move is read, and the subclass (if any) the source or the partial is an instance of. */
+    private record Open(boolean finalWood,boolean finalId,ClassNode woodSubclass,ClassNode idSubclass) {
+        static final Open NONE=new Open(true,true,null,null);
+    }
+    /** {@code fixture/resource/WoodSub extends Wood}, with a {@code name()} of its own when asked. */
+    private static ClassNode woodSubclass(boolean ownName) {
+        ClassNode sub=node("fixture/resource/WoodSub",true);sub.superName="fixture/resource/Wood";
+        MethodNode ctor=new MethodNode(Opcodes.ACC_PUBLIC,"<init>","(Ljava/lang/String;)V",null,null);ctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));ctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,1));ctor.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,sub.superName,"<init>","(Ljava/lang/String;)V",false));ctor.instructions.add(new InsnNode(Opcodes.RETURN));sub.methods.add(ctor);
+        if(ownName){MethodNode name=new MethodNode(Opcodes.ACC_PUBLIC,"name","()Ljava/lang/String;",null,null);name.instructions.add(new LdcInsnNode("other_mod:birch"));name.instructions.add(new InsnNode(Opcodes.ARETURN));sub.methods.add(name);}
+        return sub;
+    }
+    /** {@code fixture/resource/IdSub extends Id}, whose {@code own} {@code (String)} method, when named, answers itself. */
+    private static ClassNode idSubclass(String own) {
+        ClassNode sub=node("fixture/resource/IdSub",true);sub.superName="fixture/resource/Id";
+        MethodNode ctor=new MethodNode(Opcodes.ACC_PUBLIC,"<init>","(Ljava/lang/String;Ljava/lang/String;)V",null,null);ctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));ctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,1));ctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,2));ctor.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,sub.superName,"<init>","(Ljava/lang/String;Ljava/lang/String;)V",false));ctor.instructions.add(new InsnNode(Opcodes.RETURN));sub.methods.add(ctor);
+        if(own!=null){MethodNode method=new MethodNode(Opcodes.ACC_PUBLIC,own,"(Ljava/lang/String;)Lfixture/resource/Id;",null,null);method.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));method.instructions.add(new InsnNode(Opcodes.ARETURN));sub.methods.add(method);}
+        return sub;
+    }
     private record Inputs(ClassNode source,Map<String,ClassNode> nodes,ClassNode original) { }
     private record Runtime(Object receiver,Class<?> id,java.lang.reflect.Method method,Class<?> operation,Object partial,String prefix,AtomicInteger nativeCalls) {
         Object invoke(Object partial,String prefix)throws Exception {
@@ -59,7 +105,8 @@ class MixinResourceContinuationAdapterTest {
         }
     }
     private static Runtime runtime(boolean hanging,String name,boolean mutateApi)throws Exception {return runtime(hanging,name,mutateApi,guest->{});}
-    private static Runtime runtime(boolean hanging,String name,boolean mutateApi,java.util.function.Consumer<ClassNode> mutateGuest)throws Exception {
+    private static Runtime runtime(boolean hanging,String name,boolean mutateApi,java.util.function.Consumer<ClassNode> mutateGuest)throws Exception {return runtime(hanging,name,mutateApi,mutateGuest,Open.NONE);}
+    private static Runtime runtime(boolean hanging,String name,boolean mutateApi,java.util.function.Consumer<ClassNode> mutateGuest,Open open)throws Exception {
         Inputs input=inputs(hanging);String sourceName=input.source.name;Map<String,String> names=new HashMap<>();
         names.put(sourceName,"fixture/resource/Guest");names.put("net/minecraft/resources/Identifier","fixture/resource/Id");names.put("net/minecraft/world/level/block/state/properties/WoodType","fixture/resource/Wood");
         names.put("net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen","fixture/resource/Base");names.put("net/minecraft/client/gui/screens/inventory/"+(hanging?"HangingSignEditScreen":"SignEditScreen"),"fixture/resource/Widget");names.put("net/minecraft/IdentifierException","fixture/resource/BadId");
@@ -68,17 +115,23 @@ class MixinResourceContinuationAdapterTest {
         for(int i=0;i+1<point.values.size();i+=2)if(point.values.get(i).equals("target"))point.values.set(i+1,point.values.get(i+1).toString().replace("net/minecraft/resources/Identifier","fixture/resource/Id"));
         ClassNode base=node("fixture/resource/Base",false);base.fields.add(new FieldNode(Opcodes.ACC_PROTECTED|Opcodes.ACC_FINAL,"woodType","Lfixture/resource/Wood;",null,null));
         MethodNode ctor=new MethodNode(Opcodes.ACC_PUBLIC,"<init>","(Lfixture/resource/Wood;)V",null,null);ctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));ctor.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,"java/lang/Object","<init>","()V",false));ctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));ctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,1));ctor.instructions.add(new FieldInsnNode(Opcodes.PUTFIELD,base.name,"woodType","Lfixture/resource/Wood;"));ctor.instructions.add(new InsnNode(Opcodes.RETURN));base.methods.add(ctor);mapped.put(base.name,base);
-        ClassNode wood=node("fixture/resource/Wood",true);wood.fields.add(new FieldNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_FINAL,"name","Ljava/lang/String;",null,null));
+        ClassNode wood=node("fixture/resource/Wood",open.finalWood());wood.fields.add(new FieldNode(Opcodes.ACC_PRIVATE|Opcodes.ACC_FINAL,"name","Ljava/lang/String;",null,null));
         MethodNode getter=method(mapped.get(wood.name),"name");wood.methods.add(getter);
         MethodNode wctor=new MethodNode(Opcodes.ACC_PUBLIC,"<init>","(Ljava/lang/String;)V",null,null);wctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));wctor.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,"java/lang/Object","<init>","()V",false));wctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));wctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,1));wctor.instructions.add(new FieldInsnNode(Opcodes.PUTFIELD,wood.name,"name","Ljava/lang/String;"));wctor.instructions.add(new InsnNode(Opcodes.RETURN));wood.methods.add(wctor);mapped.put(wood.name,wood);
+        ClassNode opened=mapped.get("fixture/resource/Id");if(!open.finalId())opened.access&=~Opcodes.ACC_FINAL;if(open.idSubclass()!=null)method(opened,"<init>").access=Opcodes.ACC_PROTECTED;
         MethodNode source=method(guest,"init");String fingerprint=MixinInstructionFingerprint.hash(source);assertEquals(1,MixinResourceContinuationAdapter.adapt(guest,mapped::get,n->original));assertEquals(fingerprint,MixinInstructionFingerprint.hash(source));
         guest.methods.removeIf(m->m.name.equals("<init>"));guest.access&=~Opcodes.ACC_ABSTRACT;MethodNode gctor=new MethodNode(Opcodes.ACC_PUBLIC,"<init>","(Lfixture/resource/Wood;)V",null,null);gctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,0));gctor.instructions.add(new VarInsnNode(Opcodes.ALOAD,1));gctor.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,base.name,"<init>",gctor.desc,false));gctor.instructions.add(new InsnNode(Opcodes.RETURN));guest.methods.add(gctor);
         ClassNode id=mapped.get("fixture/resource/Id");Set<String> roots=new HashSet<>(List.of("parse","withDefaultNamespace","getNamespace","getPath","withPrefix","withPath","toString"));Set<MethodNode> keep=new HashSet<>();ArrayDeque<MethodNode> queue=new ArrayDeque<>();id.methods.stream().filter(m->roots.contains(m.name)).forEach(queue::add);while(!queue.isEmpty()){MethodNode method=queue.remove();if(!keep.add(method))continue;for(AbstractInsnNode instruction:method.instructions)if(instruction instanceof MethodInsnNode call&&call.owner.equals(id.name))id.methods.stream().filter(m->m.name.equals(call.name)&&m.desc.equals(call.desc)).forEach(queue::add);}
         id.methods.removeIf(m->!keep.contains(m));id.fields.removeIf(f->!Set.of("namespace","path","$assertionsDisabled").contains(f.name));if(mutateApi)method(id,"withPrefix").instructions.insert(new InsnNode(Opcodes.NOP));
         Map<String,byte[]> definitions=new HashMap<>();for(ClassNode type:List.of(guest,base,wood,id,mapped.get("fixture/resource/BadId")))definitions.put(type.name.replace('/','.'),write(type));
+        for(ClassNode type:Arrays.asList(open.woodSubclass(),open.idSubclass()))if(type!=null)definitions.put(type.name.replace('/','.'),write(type));
         ClassLoader parent=new java.net.URLClassLoader(new java.net.URL[]{Path.of(System.getProperty("forbric.mixinExtrasForTests")).toUri().toURL()},MixinResourceContinuationAdapterTest.class.getClassLoader());
         ClassLoader loader=new ClassLoader(parent){@Override protected Class<?> loadClass(String binary,boolean resolve)throws ClassNotFoundException{if(!definitions.containsKey(binary))return super.loadClass(binary,resolve);synchronized(getClassLoadingLock(binary)){Class<?> type=findLoadedClass(binary);if(type==null){byte[] bytes=definitions.get(binary);type=defineClass(binary,bytes,0,bytes.length);DefinedMethodContracts.observe(this,binary,bytes);}if(resolve)resolveClass(type);return type;}}};
-        Class<?> value=loader.loadClass("fixture.resource.Id"),sourceType=loader.loadClass("fixture.resource.Wood"),type=loader.loadClass("fixture.resource.Guest");Object sourceValue=sourceType.getConstructor(String.class).newInstance(name);Object receiver=type.getConstructor(sourceType).newInstance(sourceValue),partial=value.getMethod("parse",String.class).invoke(null,String.valueOf(name)+".png");Class<?> operation=loader.loadClass("com.llamalad7.mixinextras.injector.wrapoperation.Operation");var wrapper=type.getDeclaredMethod("init",value,String.class,operation);wrapper.setAccessible(true);
+        Class<?> value=loader.loadClass("fixture.resource.Id"),sourceType=loader.loadClass("fixture.resource.Wood"),type=loader.loadClass("fixture.resource.Guest");
+        Object sourceValue=(open.woodSubclass()==null?sourceType:loader.loadClass(open.woodSubclass().name.replace('/','.'))).getConstructor(String.class).newInstance(name);
+        // The partial the host builds: the parse of the source's actual name, of the subclass the test asks for.
+        Object receiver=type.getConstructor(sourceType).newInstance(sourceValue),partial=value.getMethod("parse",String.class).invoke(null,String.valueOf(sourceType.getMethod("name").invoke(sourceValue))+".png");
+        if(open.idSubclass()!=null)partial=loader.loadClass(open.idSubclass().name.replace('/','.')).getConstructor(String.class,String.class).newInstance(value.getMethod("getNamespace").invoke(partial),value.getMethod("getPath").invoke(partial));Class<?> operation=loader.loadClass("com.llamalad7.mixinextras.injector.wrapoperation.Operation");var wrapper=type.getDeclaredMethod("init",value,String.class,operation);wrapper.setAccessible(true);
         return new Runtime(receiver,value,wrapper,operation,partial,hanging?"textures/gui/hanging_signs/":"textures/gui/signs/",new AtomicInteger());
     }
     private static Inputs inputs(boolean hanging)throws Exception {

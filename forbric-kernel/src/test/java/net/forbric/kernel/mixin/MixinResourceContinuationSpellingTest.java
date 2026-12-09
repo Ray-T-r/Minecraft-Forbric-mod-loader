@@ -87,6 +87,22 @@ class MixinResourceContinuationSpellingTest {
 		}
 	}
 
+	/**
+	 * An access widener's {@code extendable class} line for the wood type (or the identifier) clears only its final flag:
+	 * no body the move reads changes, so the wrap still follows the continuation. Before, either class had to be final.
+	 */
+	@Test void aNameOwnerOrIdentifierAnAccessWidenerOpenedStillFollowsTheContinuation() throws Exception {
+		for (List<String> opened : List.of(List.of("net/minecraft/world/level/block/state/properties/WoodType"), List.of("net/minecraft/resources/Identifier"),
+				List.of("net/minecraft/world/level/block/state/properties/WoodType", "net/minecraft/resources/Identifier"))) {
+			Inputs input = inputs();
+			for (String name : opened) {
+				assertNotEquals(0, input.classes().get(name).access & Opcodes.ACC_FINAL, "premise: " + name + " is final in the staged base");
+				input.classes().get(name).access &= ~Opcodes.ACC_FINAL;
+			}
+			assertMoved(input, input.point(), "opened: " + opened);
+		}
+	}
+
 	/** Another constructor declared after the one it was written for, in both classes: the bare {@code <init>} still binds it. */
 	@Test void aBareConstructorNameBindsTheFirstConstructor() throws Exception {
 		Inputs input = inputs();
