@@ -2039,8 +2039,10 @@ public final class MixinFit {
 		return true;
 	}
 
-	private static Anchor accessorAnchor(MethodNode m, ClassNode target, Function<String, byte[]> resolver) {
+	/** The target field ({@code owner == null}) an {@code @Accessor} method binds, or {@code null} when not judged. */
+	static Member accessorTarget(MethodNode m) {
 		AnnotationNode a = annotation(m, ACCESSOR_DESC);
+		if (a == null) return null;
 		String name = asString(value(a, "value"));
 		Type[] params = Type.getArgumentTypes(m.desc);
 		Type ret = Type.getReturnType(m.desc);
@@ -2054,20 +2056,33 @@ public final class MixinFit {
 		} else {
 			return null;    // not a shape this can judge
 		}
-		if (name == null) return null;
-		return new Anchor("@Accessor field", name + ":" + desc, accessorBinds(target, resolver,
-				c -> c.fields == null ? List.of() : c.fields.stream().filter(f -> f.desc.equals(desc)).map(f -> f.name).toList(),
-				name));
+		return name == null ? null : new Member(null, name, desc);
 	}
 
-	private static Anchor invokerAnchor(MethodNode m, ClassNode target, Function<String, byte[]> resolver) {
+	/** The target method ({@code owner == null}) an {@code @Invoker} method binds, or {@code null} when not judged. */
+	static Member invokerTarget(MethodNode m) {
 		AnnotationNode a = annotation(m, INVOKER_DESC);
+		if (a == null) return null;
 		String name = asString(value(a, "value"));
 		if (name == null || name.isEmpty()) name = derived(m.name, "invoke", "call");
 		if (name == null || name.startsWith("<")) return null;    // constructor invokers: not judged
-		return new Anchor("@Invoker method", name + m.desc, accessorBinds(target, resolver,
-				c -> c.methods == null ? List.of() : c.methods.stream().filter(t -> t.desc.equals(m.desc)).map(t -> t.name).toList(),
-				name));
+		return new Member(null, name, m.desc);
+	}
+
+	private static Anchor accessorAnchor(MethodNode m, ClassNode target, Function<String, byte[]> resolver) {
+		Member want = accessorTarget(m);
+		if (want == null) return null;
+		return new Anchor("@Accessor field", want.name() + ":" + want.desc(), accessorBinds(target, resolver,
+				c -> c.fields == null ? List.of() : c.fields.stream().filter(f -> f.desc.equals(want.desc())).map(f -> f.name).toList(),
+				want.name()));
+	}
+
+	private static Anchor invokerAnchor(MethodNode m, ClassNode target, Function<String, byte[]> resolver) {
+		Member want = invokerTarget(m);
+		if (want == null) return null;
+		return new Anchor("@Invoker method", want.name() + want.desc(), accessorBinds(target, resolver,
+				c -> c.methods == null ? List.of() : c.methods.stream().filter(t -> t.desc.equals(want.desc())).map(t -> t.name).toList(),
+				want.name()));
 	}
 
 	/**

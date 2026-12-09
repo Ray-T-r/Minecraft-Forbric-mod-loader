@@ -106,6 +106,6 @@ class MixinUnusedArgumentObserverWeaveTest {
         WeaveHarness.assertWovenAndVerified(writingOn,"fixture/observer/Actor",fixture);
     }
     private static WeaveHarness.Result run(String label,String type,Map<String,String> properties)throws Exception{return run(label,"observer.mixins.json",type,properties);}
-    private static WeaveHarness.Result run(String label,String guest,String type,Map<String,String> properties)throws Exception{return WeaveHarness.run(work,label,fixture,List.of(new WeaveHarness.Config(guest,"observer",Ecosystem.FABRIC),new WeaveHarness.Config("counter.mixins.json","counter",Ecosystem.FABRIC)),List.of(),EnvType.SERVER,type,"probe",properties);}
+    private static WeaveHarness.Result run(String label,String guest,String type,Map<String,String> properties)throws Exception{Map<String,String> props=new LinkedHashMap<>(properties);props.putIfAbsent("forbric.keepMixins","counter.mixins.json:Counter");return WeaveHarness.run(work,label,fixture,List.of(new WeaveHarness.Config(guest,"observer",Ecosystem.FABRIC),new WeaveHarness.Config("counter.mixins.json","counter",Ecosystem.FABRIC)),List.of(),EnvType.SERVER,type,"probe",props);}
     private static Path write(Path directory,String name,String source)throws Exception{Files.createDirectories(directory);Path path=directory.resolve(name);Files.writeString(path,source);return path;}
 }

@@ -202,6 +202,32 @@ class MixinAddedMembersTest {
 				"equal-priority mixins apply in the order their configs were created");
 	}
 
+	@Test
+	void addedByOtherConfigsIsOrderIndependentAndExcludesOwnConfig() {
+		Stage stage = new Stage();
+		stage.config("early.mixins.json", "early.mixin", mixin("early/mixin/Early", 900)
+				.uniqueField("ownField").method("ownMethod", "()Z"));
+		stage.config("late.mixins.json", "late.mixin", mixin("late/mixin/Late", 1200)
+				.uniqueField("mesh").method("renderer$cull", "()Z").injector("onRender").shadowField("parts"));
+		ForbricMixinService.setGuestConfigs(stage.names());
+
+		// Priority 900 sees what priority 1200 adds (MAIN runs for all mixins before PREINJECT/INJECT),
+		// excludes own config's members, and excludes @Shadow and injector handlers.
+		List<MixinAddedMembers.Added> fromOther = MixinAddedMembers.addedByOtherConfigs("early.mixins.json", TARGET, stage);
+		assertEquals(List.of("mesh:" + MESH, "renderer$cull()Z"),
+				fromOther.stream().map(a -> a.field() ? a.name() + ":" + a.desc() : a.name() + a.desc()).toList());
+
+		MixinAddedMembers.Added byNameOnly = MixinAddedMembers.addedByAnother("early.mixins.json", TARGET, false, "renderer$cull", null, stage);
+		assertEquals("late.mixins.json", byNameOnly.by().config());
+		assertEquals("Late", byNameOnly.by().entry());
+
+		assertEquals(byNameOnly, MixinAddedMembers.addedByAnother("early.mixins.json", TARGET, false, "renderer$cull", "()Z", stage));
+		assertEquals(null, MixinAddedMembers.addedByAnother("early.mixins.json", TARGET, false, "renderer$cull", "()V", stage));
+		assertEquals(null, MixinAddedMembers.addedByAnother("early.mixins.json", TARGET, true, "renderer$cull", null, stage));
+		assertEquals(null, MixinAddedMembers.addedByAnother("early.mixins.json", TARGET, false, "onRender", null, stage));
+		assertEquals(null, MixinAddedMembers.addedByAnother("early.mixins.json", TARGET, false, "ownMethod", null, stage));
+	}
+
 	/** The two real mixins against the raw merged BlockModelRenderState. */
 	@Test
 	void morecullingsShadowOfFabricRenderersMeshResolves() throws Exception {
