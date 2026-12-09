@@ -35,6 +35,7 @@ import net.minecraft.server.packs.PackSelectionConfig;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.metadata.pack.PackFormat;
 import net.minecraft.server.packs.metadata.pack.PackMetadataSection;
+import net.minecraft.server.packs.repository.KnownPack;
 import net.minecraft.server.packs.repository.Pack;
 import net.minecraft.server.packs.repository.PackCompatibility;
 import net.minecraft.server.packs.repository.PackRepository;
@@ -42,8 +43,13 @@ import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.repository.RepositorySource;
 import net.minecraft.util.InclusiveRange;
 import net.minecraft.world.flag.FeatureFlagSet;
+import net.neoforged.fml.ModList;
+import net.neoforged.fml.ModLoader;
+import net.neoforged.fml.ModLoadingIssue;
 import net.neoforged.neoforge.resource.EmptyPackResources;
 import net.neoforged.neoforge.resource.ResourcePackLoader;
+import net.neoforged.neoforgespi.language.IModFileInfo;
+import net.neoforged.neoforgespi.locating.IModFile;
 
 /**
  * The game side of serving an ecosystem jar's {@code assets/} to the CLIENT resource repository.
@@ -85,6 +91,72 @@ public final class KernelClientPackSource {
 				new PackLocationInfo(id, title, PackSource.BUILT_IN, Optional.empty());
 		PackSelectionConfig selection = new PackSelectionConfig(!asChild, Pack.Position.TOP, !asChild);
 		return readPack(location, resources, selection, vanillaReader).hidden();
+	}
+
+	/**
+	 * One visible, optional top-level {@code Pack} over a NeoForge mod jar whose {@code neoforge.mods.toml} declares
+	 * {@code showAsResourcePack = true}.
+	 *
+	 * <p>Matches native {@code ResourcePackLoader.packFinder} ({@code javap}, NeoForge 26.2):
+	 * {@code PackLocationInfo(id, Component.literal(fileName), PackSource.DEFAULT, Optional.of(new KnownPack("neoforge",
+	 * id, versions)))}, selection {@code (required=false, TOP, fixed=false)} ({@code MOD_PACK_SELECTION_CONFIG}), read
+	 * strictly through {@code Pack.readMetaAndCreate} without hiding the pack or forcing compatibility. When
+	 * {@code pack.mcmeta} is missing or unreadable, reports a {@code fml.modloadingissue.brokenresources} warning to
+	 * {@code ModLoader} and returns {@code null} so the jar is omitted rather than merged into
+	 * {@code forbric/mod_resources}.
+	 */
+	public static Object buildStandalonePack(String id, Path jar, String firstModId, String versions) {
+		Path fileNamePath = jar.getFileName();
+		String fileName = fileNamePath == null ? "" : fileNamePath.toString();
+		Component title = Component.literal(fileName.isEmpty() ? "[unnamed]" : fileName);
+		Optional<KnownPack> known = versions == null
+				? Optional.empty()
+				: Optional.of(new KnownPack("neoforge", id, versions));
+		PackLocationInfo location = new PackLocationInfo(id, title, PackSource.DEFAULT, known);
+		PackSelectionConfig selection = new PackSelectionConfig(false, Pack.Position.TOP, false);
+		Pack.ResourcesSupplier resources = new FilePackResources.FileResourcesSupplier(jar);
+		try {
+			Pack pack = Pack.readMetaAndCreate(location, resources, PackType.CLIENT_RESOURCES, selection);
+			if (pack == null) {
+				reportBrokenResources(jar, firstModId, null);
+				return null;
+			}
+			return pack;
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/ClientPacks] Failed to read pack.mcmeta file of standalone resource pack %s (%s)",
+					id, jar.getFileName());
+			reportBrokenResources(jar, firstModId, t);
+			return null;
+		}
+	}
+
+	private static void reportBrokenResources(Path jar, String firstModId, Throwable cause) {
+		ForbricLog.warn("[Forbric/ClientPacks] standalone resource pack %s (%s) has missing or unreadable pack.mcmeta; "
+				+ "reporting fml.modloadingissue.brokenresources", firstModId, jar.getFileName());
+		try {
+			IModFile modFile = findModFile(firstModId);
+			ModLoadingIssue issue = ModLoadingIssue.warning("fml.modloadingissue.brokenresources",
+					modFile != null ? modFile : jar.getFileName().toString());
+			if (modFile != null) issue = issue.withAffectedModFile(modFile);
+			else issue = issue.withAffectedPath(jar);
+			if (cause != null) issue = issue.withCause(cause);
+			ModLoader.addLoadingIssue(issue);
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/ClientPacks] could not record fml.modloadingissue.brokenresources for %s",
+					jar.getFileName());
+		}
+	}
+
+	private static IModFile findModFile(String modId) {
+		if (modId == null || modId.isEmpty()) return null;
+		ModList modList = ModList.get();
+		if (modList == null) return null;
+		IModFileInfo info = modList.getModFileById(modId);
+		if (info != null) return info.getFile();
+		return modList.getModContainerById(modId)
+				.map(container -> container.getModInfo().getOwningFile())
+				.map(IModFileInfo::getFile)
+				.orElse(null);
 	}
 
 	/** The readers, in order, over one pack's resources: {@link #buildPack}'s body once the jar is opened. */
