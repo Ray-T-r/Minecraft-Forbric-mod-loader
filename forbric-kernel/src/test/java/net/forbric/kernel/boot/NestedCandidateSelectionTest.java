@@ -127,7 +127,23 @@ class NestedCandidateSelectionTest {
 		assertFalse(decision.suppressed(plan.nestedFiles().getFirst()));
 		assertTrue(plan.inventory().edges().getFirst().payload());
 		assertTrue(plan.verify(plan.nestedFiles()));
+		assertTrue(decision.ownerByModId().isEmpty(), () -> "a wrapper and its own same-id payload are one mod, not a duplicate: " + decision.ownerByModId());
+		assertTrue(decision.crossEcosystemIds().isEmpty());
+		assertFalse(Files.exists(root.resolve(DuplicateModArbiter.OVERRIDE_FILE)), "a single wrapper+payload mod must not generate forbric-mods.txt");
+		assertFalse(Files.exists(root.resolve(".forbric-kernel").resolve("merge-report.txt")), "a single wrapper+payload mod must not generate merge-report.txt");
 		try (ZipFile zip = new ZipFile(plan.nestedFiles().getFirst().toFile())) { assertNotNull(zip.getEntry("payload.marker")); }
+
+		// Control: add a Fabric build of the same id beside the NeoForge wrapper+payload; NOW it is a real cross-ecosystem contest.
+		reset();
+		Path fabricBuild = install("sodium-fabric.jar", fabric("sodium", "1", Map.of(), "", Map.of()));
+		var cross = decide();
+		assertTrue(cross.suppressed(fabricBuild));
+		assertFalse(cross.suppressed(wrapper));
+		assertEquals(wrapper.toAbsolutePath(), cross.ownerByModId().get("sodium"));
+		assertEquals(Set.of("sodium"), cross.crossEcosystemIds());
+		assertTrue(Files.exists(root.resolve(DuplicateModArbiter.OVERRIDE_FILE)));
+		assertTrue(Files.readString(root.resolve(DuplicateModArbiter.OVERRIDE_FILE)).contains("# sodium = neoforge"));
+		assertTrue(Files.exists(root.resolve(".forbric-kernel").resolve("merge-report.txt")));
 	}
 
 	@Test void aNestedDependencyCanForceChangingTheTopLevelWinner() throws Exception {
