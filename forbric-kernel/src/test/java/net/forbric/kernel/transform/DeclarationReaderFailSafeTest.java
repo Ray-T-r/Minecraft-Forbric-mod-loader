@@ -288,7 +288,7 @@ class DeclarationReaderFailSafeTest {
 		DiscoveredMod declared = new DiscoveredMod(Ecosystem.NEOFORGE, "native_halo", "3.0.0", "Native Halo", List.of(),
 				List.of(), null, null).withModProperties(Map.of("halolib:addon", "fixture.neo.NativeAddon"));
 		Object info = Class.forName("net.forbric.kernel.runtime.KernelModInfo", true, game)
-				.getConstructor(String.class, Path.class, DiscoveredMod.class).newInstance("native_halo", null, declared);
+				.getMethod("of", String.class, Path.class, DiscoveredMod.class).invoke(null, "native_halo", null, declared);
 		Class<?> busType = Class.forName("net.neoforged.bus.api.IEventBus", false, game);
 		Object bus = Proxy.newProxyInstance(game, new Class<?>[] {busType}, (proxy, method, args) -> switch (method.getName()) {
 			case "hashCode" -> System.identityHashCode(proxy);

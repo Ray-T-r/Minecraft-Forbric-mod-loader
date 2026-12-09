@@ -220,7 +220,7 @@ class DeclarationReaderNameOfferTest {
 		DiscoveredMod declared = new DiscoveredMod(Ecosystem.NEOFORGE, "native_prism", "1.0.0", "Native Prism", List.of(),
 				List.of(), null, null).withModProperties(Map.of("prismlib:palette", "fixture.neo.NativePalette"));
 		Object info = Class.forName("net.forbric.kernel.runtime.KernelModInfo", true, game)
-				.getConstructor(String.class, Path.class, DiscoveredMod.class).newInstance("native_prism", null, declared);
+				.getMethod("of", String.class, Path.class, DiscoveredMod.class).invoke(null, "native_prism", null, declared);
 		Object container = Class.forName("net.forbric.kernel.runtime.KernelModContainer", true, game)
 				.getConstructor(Class.forName("net.neoforged.neoforgespi.language.IModInfo", false, game),
 						Class.forName("net.neoforged.bus.api.IEventBus", false, game))

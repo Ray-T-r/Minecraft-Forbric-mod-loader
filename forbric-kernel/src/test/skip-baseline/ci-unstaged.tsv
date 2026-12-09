@@ -28,6 +28,7 @@ test	net.forbric.kernel.boot.BlockStateIdNumberingStagedTest	neoForgesUnfreezeEm
 test	net.forbric.kernel.boot.BlockStateIdNumberingStagedTest	theFluidStateMapHasNoSecondNumbering()	[fixture:staged] the genuine stage's base and carrier: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.boot.CarrierLanguagesTest	everyCarriersLoaderAndTableAreWhereTheTableSaysTheyAre()	[fixture:staged] staged carrier absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
 test	net.forbric.kernel.boot.CarrierOwnModTest	neoForgesOwnContainerAnswersWhatTheStagedCarriersManifestSays()	[fixture:staged] staged carrier absent
+test	net.forbric.kernel.boot.CarrierOwnModTest	theMinecraftContainerDescribesTheGameAsNeoForgeDoes()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.boot.ClientSetupRefusalTest	aStrictRefusalInsideMinecraftInitReturnsThroughMainsQuietHandlerAndExitsWithThePolicyCode()	[fixture:staged] staged base absent
 test	net.forbric.kernel.boot.ClientSetupRefusalTest	mainsFirstHandlerAroundTheConstructorIsTheQuietOneAndItNeitherCrashesNorExits()	[fixture:staged] staged base absent
 test	net.forbric.kernel.boot.ConfigApiBridgeForwardingTest	allThreeConfigEventsAreForwarded()	[fixture:game-side] game-side classes not compiled yet
@@ -99,6 +100,7 @@ test	net.forbric.kernel.boot.PassiveSeederFileConfigTest	theSeededFileAnswersLit
 test	net.forbric.kernel.boot.PassiveSeederLoadingModListTest	aModReadsItsOwnFilesThroughTheSeededList()	[fixture:staged] staged neoforge-runtime.jar absent — skipping real-bytecode LoadingModList seeding check
 test	net.forbric.kernel.boot.PassiveSeederLoadingModListTest	offSwitchRestoresTheEmptyList()	[fixture:staged] staged neoforge-runtime.jar absent — skipping real-bytecode LoadingModList seeding check
 test	net.forbric.kernel.boot.PassiveSeederLoadingModListTest	seedsARealModFileInfoAndModInfoForANeoForgeJar()	[fixture:staged] staged neoforge-runtime.jar absent — skipping real-bytecode LoadingModList seeding check
+test	net.forbric.kernel.boot.PassiveSeederLoadingModListTest	theSeededDescriptorAnswersWhatTheModsManifestDeclares()	[fixture:staged] staged neoforge-runtime.jar absent — skipping real-bytecode LoadingModList seeding check
 test	net.forbric.kernel.boot.PassiveSeederLoadingModListTest	versionArgumentsAreReadByTheNativeNeoForgeParser()	[fixture:staged] staged neoforge-runtime.jar absent — skipping real-bytecode LoadingModList seeding check
 test	net.forbric.kernel.boot.PassiveSeederLoadingModListTest	zeroForgeFamilyModsKeepsTheEmptyList()	[fixture:staged] staged neoforge-runtime.jar absent — skipping real-bytecode LoadingModList seeding check
 test	net.forbric.kernel.boot.PassiveSeederNestedModsTest	aNestedModResolvesThroughTheSeededListWithItsOwnProperties()	[fixture:staged] staged neoforge-runtime.jar absent
@@ -1534,6 +1536,10 @@ test	net.forbric.kernel.runtime.KernelConditionKillSwitchesTest	aRecipeIsJudgedB
 test	net.forbric.kernel.runtime.KernelConditionKillSwitchesTest	fabricResourceLoadersOwnPackTypesAreRecognisedAndTheBasesAreNot()	[fixture:staged] the pinned Fabric API fixture: $ROOT/forbric-kernel/run/client-merged-pack/mods/fabric-api-0.155.2+26.2.jar
 test	net.forbric.kernel.runtime.KernelConditionKillSwitchesTest	neoForgeLeniencyIgnoresAForeignTypeUnlessSwitchedOff()	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
 test	net.forbric.kernel.runtime.KernelConditionKillSwitchesTest	outsideAFabricModsPackTheStrictCodecDecides()	[fixture:staged] the staged artifacts are absent: $ROOT/forbric-loader/run/neoforge-runtime/neoforge-runtime.jar
+test	net.forbric.kernel.runtime.KernelContainersConcreteTypesTest	aModGuardingItsCastWithInstanceofReadsTheDeclaredIssueTracker()	[fixture:staged] staged carrier absent
+test	net.forbric.kernel.runtime.KernelContainersConcreteTypesTest	aModThatCastsItsContainersDescriptorsDownReachesItsOwnModClass()	[fixture:staged] staged carrier absent
+test	net.forbric.kernel.runtime.KernelContainersConcreteTypesTest	everyDescriptorTheKernelBuildsIsFmlsConcreteTypeAllTheWayDown()	[fixture:staged] staged carrier absent
+test	net.forbric.kernel.runtime.KernelContainersConcreteTypesTest	everyPublicMethodOfTheConcreteTypesIsAnsweredByTheKernelsOwnClass()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelCreativePagerMergedScreenTest	theBridgedMergedScreenLinksAndAnswersThroughTheFabricInterface()	[fixture:staged] the staged game is absent: $ROOT/forbric-loader/run/neoforge-patched/patched-mc-neoforge-26.2.jar
 test	net.forbric.kernel.runtime.KernelCreativePagerTest	neoForgesPageButtonsKeepTheSelectionUnlessAHookActs()	[fixture:game-side] compile the staged runtime source set before this test: build/classes/java/runtime/net/forbric/kernel/runtime/KernelCreativePager.class
 test	net.forbric.kernel.runtime.KernelCreativePagerTest	theBridgeAnswersEveryCallFromNeoForgesPager()	[fixture:game-side] compile the staged runtime source set before this test: build/classes/java/runtime/net/forbric/kernel/runtime/KernelCreativePager.class
@@ -1578,10 +1584,12 @@ test	net.forbric.kernel.runtime.KernelModInfoConfigTest	everyKeyAnswersAsNeoForg
 test	net.forbric.kernel.runtime.KernelModInfoConfigTest	notEnoughCrashesDescribesAKernelModAsNeoForgeLetsIt()	[fixture:third-party] the sweep's Not Enough Crashes jar is not here
 test	net.forbric.kernel.runtime.KernelModInfoConfigTest	puzzlesLibReadsItsAuthorsAndHomepage()	[fixture:third-party] the popular pack's Puzzles Lib jar is not here
 test	net.forbric.kernel.runtime.KernelModInfoConfigTest	switchedOffTheFileHasNoConfigAndTheModDeclaresNothing()	[fixture:staged] staged carrier absent
+test	net.forbric.kernel.runtime.KernelModInfoDeclaredTest	aModDeclaringNoneOfThemAnswersAsNeoForgeDoesForAnAbsentKey()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelModInfoDeclaredTest	aNestedModIsDescribedByWhatItsOwnJarDeclared()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelModInfoDeclaredTest	anotherModsEntryIsNeverTakenForThisOne()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelModInfoDeclaredTest	libjfTranslatesMigrationTableReachesConfigCoreAsTheConfigItCastsTo()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelModInfoDeclaredTest	switchedOffItIsDescribedFromPresenceAloneAgain()	[fixture:staged] staged carrier absent
+test	net.forbric.kernel.runtime.KernelModInfoDeclaredTest	theTypedAccessorsAnswerWhatTheModsManifestDeclares()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelModInfoDeclaredTest	withNothingDeclaredPresenceStillAnswers()	[fixture:staged] staged carrier absent
 test	net.forbric.kernel.runtime.KernelModListScreenPointersTest	confirmedLossesStillPointAtTheLoadReportTheyKeep()	[fixture:game-side] the GAME-side classes are compiled before the tests: build/classes/java/runtime/net/forbric/kernel/runtime/KernelModListScreen.class
 test	net.forbric.kernel.runtime.KernelModListScreenPointersTest	theRestOfAModsSuspicionsArePointedAtTheReportThatAlwaysListsThem()	[fixture:game-side] the GAME-side classes are compiled before the tests: build/classes/java/runtime/net/forbric/kernel/runtime/KernelModListScreen.class

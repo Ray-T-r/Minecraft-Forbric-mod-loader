@@ -318,7 +318,7 @@ class DeclarationReaderModListInjectorTest {
 		DiscoveredMod declared = new DiscoveredMod(Ecosystem.NEOFORGE, "native_glow", "2.0.0", "Native Glow", List.of(),
 				List.of(), null, null).withModProperties(Map.of(PLUGIN_KEY, "fixture.neo.NativePlugin"));
 		Object info = Class.forName("net.forbric.kernel.runtime.KernelModInfo", true, game)
-				.getConstructor(String.class, Path.class, DiscoveredMod.class).newInstance("native_glow", null, declared);
+				.getMethod("of", String.class, Path.class, DiscoveredMod.class).invoke(null, "native_glow", null, declared);
 		Object container = Class.forName("net.forbric.kernel.runtime.KernelModContainer", true, game)
 				.getConstructor(Class.forName("net.neoforged.neoforgespi.language.IModInfo", false, game),
 						Class.forName("net.neoforged.bus.api.IEventBus", false, game))

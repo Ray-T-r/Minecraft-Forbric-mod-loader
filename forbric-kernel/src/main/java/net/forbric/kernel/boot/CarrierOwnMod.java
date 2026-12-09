@@ -5,7 +5,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
 import java.util.zip.ZipEntry;
@@ -14,6 +16,7 @@ import net.forbric.api.DiscoveredMod;
 import net.forbric.api.Ecosystem;
 import net.forbric.kernel.metadata.forge.ForgeMetadataMapper;
 import net.forbric.kernel.metadata.forge.ForgeModsToml;
+import net.forbric.kernel.fabric.KernelFabricLoader;
 import net.forbric.kernel.metadata.forge.ModsTomlParser;
 import net.forbric.kernel.util.Caught;
 
@@ -27,9 +30,13 @@ import net.forbric.kernel.util.Caught;
  * inside its own jar ({@code displayName="NeoForge"}, its release version, its description and authors), and a mod reading
  * {@code ModList.getModContainerById("neoforge").getModInfo()} -- a version check, a mod list, the kernel's own Mods
  * screen -- reads those. This hands that entry to the container, so it answers what the carrier's manifest says.
+ *
+ * <p>The {@code "minecraft"} container is the same case with no manifest to read: NeoForge builds its description in
+ * code ({@link #minecraft}).
  */
 public final class CarrierOwnMod {
 	public static final String NEOFORGE_ID = "neoforge";
+	public static final String MINECRAFT_ID = "minecraft";
 	static final String NEOFORGE_MANIFEST = "META-INF/neoforge.mods.toml";
 
 	private CarrierOwnMod() {
@@ -46,6 +53,37 @@ public final class CarrierOwnMod {
 		return new DiscoveredMod(Ecosystem.NEOFORGE, NEOFORGE_ID,
 				net.forbric.kernel.metadata.forge.EcosystemVersions.provided(NEOFORGE_ID), Ecosystem.NEOFORGE.displayName(),
 				List.of(), List.of(), null, null);
+	}
+
+	/**
+	 * Minecraft's own entry, as NeoForge's {@code MinecraftModInfo.buildMinecraftModInfo} writes it ({@code javap},
+	 * staged carrier): {@code displayName} and {@code description} "Minecraft", the game's version, and a file whose
+	 * {@code license} is "Mojang Studios, All Rights Reserved". The kernel described the container from discovery,
+	 * which lists the game as a Fabric built-in only, so it answered its id as its name and {@code "0.0"} as the
+	 * version of the game a mod was asking about.
+	 *
+	 * @param version the running game's version, or null when unknown ({@code "0.0"} is answered then, as before)
+	 */
+	public static DiscoveredMod minecraft(String version) {
+		Map<String, Object> entry = new LinkedHashMap<>();
+		entry.put("modId", MINECRAFT_ID);
+		if (version != null) entry.put("version", version);
+		entry.put("displayName", "Minecraft");
+		entry.put("description", "Minecraft");
+		Map<String, Object> file = new LinkedHashMap<>();
+		file.put("modLoader", MINECRAFT_ID);
+		file.put("loaderVersion", "1");
+		file.put("license", "Mojang Studios, All Rights Reserved");
+		return new DiscoveredMod(Ecosystem.NEOFORGE, MINECRAFT_ID, version, "Minecraft", List.of(), List.of(), null, null)
+				.withConfigElements(entry).withFileConfigElements(file);
+	}
+
+	/** The running game's version, as the kernel's Fabric loader registered its built-in {@code minecraft}; or null. */
+	public static String gameVersion() {
+		KernelFabricLoader fabric = KernelFabricLoader.getInstanceOrNull();
+		if (fabric == null) return null;
+		return fabric.getModContainer(MINECRAFT_ID)
+				.map(container -> container.getMetadata().getVersion().getFriendlyString()).orElse(null);
 	}
 
 	/** The entry {@code manifest} in one of {@code runtimeJars} declares for {@code modId}, or null when none does. */
