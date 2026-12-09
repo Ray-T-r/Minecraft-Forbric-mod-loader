@@ -18,6 +18,7 @@ package net.forbric.kernel.metadata.forge;
 
 import java.io.InputStream;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -53,25 +54,61 @@ import net.forbric.kernel.util.ForbricLog;
  * it is a separate call.
  */
 public final class EcosystemVersions {
+	/**
+	 * {@code -Dforbric.rootPlatformRange=load} loads root mods whose declared {@code minecraft}/{@code neoforge}/
+	 * {@code java} range excludes this instance with a warning instead of refusing them.
+	 */
+	public static final String ROOT_PLATFORM_RANGE_SWITCH = "forbric.rootPlatformRange";
+
 	/** The ecosystem mod ids a carrier can claim, and the only ones a range is checked against. */
 	private static final List<String> ECOSYSTEMS = List.of("neoforge", "forge", "minecraft");
 
 	private static final Map<String, String> PROVIDED = new LinkedHashMap<>();
+	private static volatile boolean platformMismatch;
+
+	/** One NeoForge jar whose mandatory platform version constraint excludes this instance. */
+	public record Mismatch(List<String> modIds, String displayName, String reason) {
+	}
 
 	private EcosystemVersions() {
 	}
 
-	/** Forgets what was recorded. For tests. */
-	static void reset() {
+	/** Whether root mods outside the running platform version range are refused (the default) rather than loaded. */
+	public static boolean refusesRootPlatformRange() {
+		return !"load".equalsIgnoreCase(System.getProperty(ROOT_PLATFORM_RANGE_SWITCH, "refuse").trim());
+	}
+
+	/** Notes that at least one loaded mod violated a platform version constraint this boot. */
+	public static void recordMismatch() {
+		platformMismatch = true;
+	}
+
+	/** Whether any loaded mod violated a platform version constraint this boot. */
+	public static boolean hasMismatches() {
+		return platformMismatch;
+	}
+
+	/** Forgets what was recorded. Called at the start of a boot and by tests. */
+	public static void reset() {
 		synchronized (PROVIDED) {
 			PROVIDED.clear();
 		}
+		platformMismatch = false;
 	}
 
 	/** The version this instance provides for {@code modId}, or {@code null} if no carrier claimed it. */
 	public static String provided(String modId) {
 		synchronized (PROVIDED) {
 			return PROVIDED.get(modId);
+		}
+	}
+
+	/** Records the running Minecraft version when not already recorded from a carrier manifest. */
+	public static void recordMinecraft(String minecraftVersion) {
+		String version = usableVersion(minecraftVersion);
+		if (version == null) return;
+		synchronized (PROVIDED) {
+			PROVIDED.putIfAbsent("minecraft", version);
 		}
 	}
 
@@ -83,13 +120,22 @@ public final class EcosystemVersions {
 	 * is never audited rather than being audited against a guess.
 	 */
 	public static void record(List<Path> runtimeJars) {
-		if (runtimeJars == null) return;
+		record(runtimeJars, null);
+	}
 
-		for (Path jar : runtimeJars) {
-			for (String manifest : List.of("META-INF/neoforge.mods.toml", "META-INF/mods.toml")) {
-				readInto(jar, manifest);
+	/**
+	 * As {@link #record(List)}, also recording {@code minecraftVersion} as the version this instance provides for
+	 * {@code minecraft} so a NeoForge mod's {@code minecraft} {@code versionRange} is checked beside {@code neoforge}.
+	 */
+	public static void record(List<Path> runtimeJars, String minecraftVersion) {
+		if (runtimeJars != null) {
+			for (Path jar : runtimeJars) {
+				for (String manifest : List.of("META-INF/neoforge.mods.toml", "META-INF/mods.toml")) {
+					readInto(jar, manifest);
+				}
 			}
 		}
+		recordMinecraft(minecraftVersion);
 		synchronized (PROVIDED) {
 			if (!PROVIDED.isEmpty()) {
 				ForbricLog.info("[Forbric/Versions] this instance provides %s — a mod's versionRange is checked "
@@ -143,6 +189,52 @@ public final class EcosystemVersions {
 	}
 
 	/**
+	 * Returns the first unmet mandatory platform version requirement in {@code toml} (checked against
+	 * {@link #provided(String)}), or {@code null} when every declared platform range includes this instance.
+	 */
+	public static Mismatch unmet(ForgeModsToml toml) {
+		if (toml == null) return null;
+		List<String> modIds = new ArrayList<>();
+		String displayName = "";
+		List<String> reasons = new ArrayList<>();
+		for (ForgeModEntry mod : toml.getMods()) {
+			if (mod.getModId() != null && !mod.getModId().isBlank() && !modIds.contains(mod.getModId())) {
+				modIds.add(mod.getModId());
+			}
+			if (displayName.isEmpty() && mod.getDisplayName() != null && !mod.getDisplayName().isBlank()) {
+				displayName = mod.getDisplayName();
+			}
+			for (ForgeDependency dep : mod.getDependencies()) {
+				if (!dep.isMandatory()) continue;
+				String have = provided(dep.getModId());
+				if (have == null) continue;
+				if (ForgeVersionRange.satisfies(dep.getVersionRange(), have)) continue;
+				String reason = dep.getModId() + " " + dep.getVersionRange() + " does not include " + have;
+				if (!reasons.contains(reason)) reasons.add(reason);
+			}
+		}
+		return reasons.isEmpty() ? null : new Mismatch(List.copyOf(modIds), displayName, String.join(", ", reasons));
+	}
+
+	/**
+	 * Checks {@code META-INF/neoforge.mods.toml} in {@code jar} for any mandatory platform version constraint
+	 * excluding this instance. Unreadable jars return {@code null} (the discovery pass reports those).
+	 */
+	public static Mismatch unmetJar(Path jar) {
+		if (jar == null || !java.nio.file.Files.isRegularFile(jar)) return null;
+		try (ZipFile zip = new ZipFile(jar.toFile())) {
+			ZipEntry entry = zip.getEntry("META-INF/neoforge.mods.toml");
+			if (entry == null) return null;
+			try (InputStream in = zip.getInputStream(entry)) {
+				return unmet(ModsTomlParser.parse(in));
+			}
+		} catch (Exception unreadable) {
+			Caught.expected(unreadable);
+			return null;
+		}
+	}
+
+	/**
 	 * Warns for each MANDATORY dependency in {@code toml} that names an ecosystem this instance provides at a
 	 * version outside the declared range. Optional dependencies are left alone: a mod that declares one has already
 	 * said it can do without.
@@ -158,6 +250,7 @@ public final class EcosystemVersions {
 				if (have == null) continue; // not an ecosystem we claim to provide — not ours to judge
 				if (ForgeVersionRange.satisfies(dep.getVersionRange(), have)) continue;
 
+				recordMismatch();
 				ForbricLog.warn("[Forbric/Versions] %s requires %s %s but this instance provides %s (%s) — it is "
 						+ "being loaded anyway, and a genuine loader would have refused; expect it to fail on "
 						+ "whatever the newer version added", mod.getModId(), dep.getModId(),

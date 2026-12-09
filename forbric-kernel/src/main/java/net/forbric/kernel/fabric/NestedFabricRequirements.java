@@ -155,6 +155,16 @@ public final class NestedFabricRequirements {
 	/** Why a nested Fabric mod cannot load on {@code platform}, or {@code null} if it can. */
 	public static String unmet(ModMetadata metadata, Platform platform) {
 		if (metadata == null || platform == null || !judged(metadata.getId())) return null;
+		return unmetPlatform(metadata, platform);
+	}
+
+	/**
+	 * Why {@code metadata}'s declared {@code minecraft} or {@code java} constraint excludes {@code platform}, or
+	 * {@code null} when every constraint includes it. Independent of the nested-mod switch so root mods use the exact
+	 * same rule.
+	 */
+	public static String unmetPlatform(ModMetadata metadata, Platform platform) {
+		if (metadata == null || platform == null) return null;
 		for (ModDependency dependency : metadata.getDependencies()) {
 			String running = switch (dependency.getModId()) {
 				case "minecraft" -> platform.minecraft();
@@ -174,6 +184,30 @@ public final class NestedFabricRequirements {
 			}
 		}
 		return null;
+	}
+
+	/** A root Fabric jar whose declared {@code minecraft} or {@code java} range excludes the running platform. */
+	public record RootMismatch(String modId, String displayName, String reason) {
+	}
+
+	/**
+	 * Reads {@code fabric.mod.json} from {@code jar} and checks its {@code minecraft}/{@code java} constraints against
+	 * {@code platform}, returning the mismatch or {@code null} when compatible or unreadable.
+	 */
+	public static RootMismatch unmetRoot(Path jar, Platform platform) {
+		if (jar == null || platform == null || !java.nio.file.Files.isRegularFile(jar)) return null;
+		try (ZipFile zip = new ZipFile(jar.toFile())) {
+			ZipEntry entry = zip.getEntry(FabricModDiscovery.MANIFEST);
+			if (entry == null) return null;
+			try (InputStream in = zip.getInputStream(entry)) {
+				KernelModMetadata metadata = FabricModMetadataParser.read(in);
+				String reason = unmetPlatform(metadata, platform);
+				return reason == null ? null : new RootMismatch(metadata.getId(), metadata.getName(), reason);
+			}
+		} catch (Exception unreadable) {
+			Caught.expected(unreadable);
+			return null;
+		}
 	}
 
 	/** A Fabric mod's {@code depends}, as requirements. */

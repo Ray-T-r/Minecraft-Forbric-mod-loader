@@ -141,6 +141,9 @@ public final class KernelBoot {
 		net.forbric.api.CompatibilityFindings.reset();
 		net.forbric.kernel.discovery.MetadataFailures.reset();
 		net.forbric.kernel.discovery.EarlyServiceJars.reset();
+		net.forbric.kernel.fabric.EnvironmentExcludedMods.reset();
+		DependencyAudit.reset();
+		EcosystemVersions.reset();
 		net.forbric.kernel.ui.CompatibilityDecision.reset();
 		net.forbric.kernel.mixin.MixinCompatibility.reset();
 		List<URL> owned = new ArrayList<>();
@@ -209,6 +212,11 @@ public final class KernelBoot {
 		Path gameDir = extractGameDir(gameArgs, side.stripGameDir);
 		String gameVersion = detectGameVersion(gameJar);
 
+		// Learn what the carrier and game say their own versions are BEFORE arbitration or discovery reads any
+		// mod manifest, so a root mod whose minecraft/neoforge versionRange excludes this instance is refused
+		// upfront rather than loaded into a later crash.
+		EcosystemVersions.record(runtimeJars, gameVersion);
+
 		// After a crash the last run attributed, offer to start without its suspects. Here, before arbitration,
 		// because "start without" is a line in forbric-disabled.txt and arbitration is what reads that file.
 		if (!CrashSuspectOffer.run(gameDir, side == Side.CLIENT)) return;
@@ -224,9 +232,6 @@ public final class KernelBoot {
 
 		// Forge/NeoForge mod jars (Mojmap-compiled like the base → load directly, no remap), plus the
 		// libraries they nest at META-INF/jarjar/ — see extractForgeFamilyJarJar.
-		// Learn what the carrier says its own version is BEFORE discovery reads the mods, so a mod whose
-		// versionRange this instance cannot satisfy says so as it is discovered rather than failing later.
-		EcosystemVersions.record(runtimeJars);
 		ForgeFamilyMods forgeFamily = discoverForgeFamilyModJars(gameDir.resolve("mods"), topLevelDupes);
 
 		// Presence, not loading. Every ecosystem keeps its own mod list, so a mod asking its own loader whether some
@@ -307,7 +312,9 @@ public final class KernelBoot {
 		// reports on its own.
 		net.forbric.kernel.discovery.MetadataFailures.recordFindings(
 				jar -> MultiLoaderArbiter.claimOf(jar) instanceof JarClaim.Owned loads ? loads.ecosystem() : null,
-				runtimeJars, gameDir.resolve("mods"), topLevelDupes::suppressed, DuplicateModArbiter::loadedClaimant);
+				runtimeJars, gameDir.resolve("mods"),
+				jar -> topLevelDupes.suppressed(jar) && !net.forbric.kernel.discovery.MetadataFailures.wrongGame(jar),
+				DuplicateModArbiter::loadedClaimant);
 
 		// Game-side bundled libraries (MixinExtras) and the kernel's own runtime jar. The latter also carries
 		// the kernel's client assets -- the Mods button's icon lives in it -- so its extracted path is handed to

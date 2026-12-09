@@ -40,6 +40,7 @@ import net.fabricmc.loader.api.metadata.Person;
  * metadata, so they live here.
  */
 public final class KernelModMetadata implements ModMetadata, net.fabricmc.loader.impl.metadata.LoaderModMetadata {
+	private final int schemaVersion;
 	private final String type;
 	private final String id;
 	private final Collection<String> provides;
@@ -61,12 +62,13 @@ public final class KernelModMetadata implements ModMetadata, net.fabricmc.loader
 	private final List<String> nestedJars;
 	private final Map<String, String> languageAdapters;
 
-	KernelModMetadata(String type, String id, Collection<String> provides, Version version, ModEnvironment environment,
+	KernelModMetadata(int schemaVersion, String type, String id, Collection<String> provides, Version version, ModEnvironment environment,
 			Collection<ModDependency> dependencies, String name, String description, Collection<Person> authors,
 			Collection<Person> contributors, ContactInformation contact, Collection<String> license,
 			Map<Integer, String> icons, Map<String, CustomValue> customValues,
 			Map<String, List<EntrypointDecl>> entrypoints, List<MixinConfigDecl> mixinConfigs, String accessWidener,
 			List<String> nestedJars, Map<String, String> languageAdapters) {
+		this.schemaVersion = schemaVersion;
 		this.type = type;
 		this.id = id;
 		this.provides = Collections.unmodifiableCollection(provides);
@@ -127,7 +129,7 @@ public final class KernelModMetadata implements ModMetadata, net.fabricmc.loader
 			throw new IllegalArgumentException("builtin mod " + id + " has an unparseable version " + version, e);
 		}
 
-		return new KernelModMetadata("builtin", id, List.of(), parsed, ModEnvironment.UNIVERSAL, List.of(), name, "",
+		return new KernelModMetadata(1, "builtin", id, List.of(), parsed, ModEnvironment.UNIVERSAL, List.of(), name, "",
 				List.of(), List.of(), ContactInformation.EMPTY, List.of(), Map.of(),
 				customValues == null ? Map.of() : Map.copyOf(customValues),
 				entrypoints == null ? Map.of() : Map.copyOf(entrypoints), List.of(), null, List.of(), Map.of());
@@ -146,13 +148,18 @@ public final class KernelModMetadata implements ModMetadata, net.fabricmc.loader
 			Map<String, CustomValue> customValues, Map<String, List<EntrypointDecl>> entrypoints) {
 		KernelModMetadata bare = builtin(id, version, display == null ? id : display.getName(), customValues, entrypoints);
 		if (display == null) return bare;
-		return new KernelModMetadata(bare.type, bare.id, bare.provides, bare.version, bare.environment, bare.dependencies,
+		return new KernelModMetadata(bare.schemaVersion, bare.type, bare.id, bare.provides, bare.version, bare.environment, bare.dependencies,
 				display.name, display.description, display.authors, display.contributors, display.contact, display.license,
 				display.icons, bare.customValues, bare.entrypoints, bare.mixinConfigs, bare.accessWidener, bare.nestedJars,
 				bare.languageAdapters);
 	}
 
 	// --- loader-facing (kernel) ---
+
+	/** The {@code schemaVersion} declared by {@code fabric.mod.json} (defaults to 1 when omitted). */
+	public int getSchemaVersion() {
+		return schemaVersion;
+	}
 
 	/** Entrypoint declarations by key ({@code main}, {@code client}, {@code server}, {@code preLaunch}, custom…). */
 	public Map<String, List<EntrypointDecl>> getEntrypoints() {

@@ -44,6 +44,7 @@ public final class DiscoveredMod {
 	private final Map<String, Object> modProperties;
 	private final Map<String, Object> configElements;
 	private final Map<String, Object> fileConfigElements;
+	private final int schemaVersion;
 
 	public DiscoveredMod(Ecosystem ecosystem, String id, String version, String displayName,
 			List<UnifiedDependency> dependencies, List<String> mixinConfigs, String accessConfig, String source) {
@@ -54,14 +55,14 @@ public final class DiscoveredMod {
 			List<UnifiedDependency> dependencies, List<String> mixinConfigs, String accessConfig,
 			List<String> accessTransformers, String source) {
 		this(ecosystem, id, version, displayName, dependencies, mixinConfigs, accessConfig, accessTransformers,
-				source, Collections.emptyList(), Map.of(), Map.of(), Map.of());
+				source, Collections.emptyList(), Map.of(), Map.of(), Map.of(), ecosystem == Ecosystem.FABRIC ? 1 : -1);
 	}
 
 	private DiscoveredMod(Ecosystem ecosystem, String id, String version, String displayName,
 			List<UnifiedDependency> dependencies, List<String> mixinConfigs, String accessConfig,
 			List<String> accessTransformers, String source, List<String> aliases,
 			Map<String, Object> modProperties, Map<String, Object> configElements,
-			Map<String, Object> fileConfigElements) {
+			Map<String, Object> fileConfigElements, int schemaVersion) {
 		this.ecosystem = ecosystem;
 		this.id = id;
 		this.version = version;
@@ -75,6 +76,23 @@ public final class DiscoveredMod {
 		this.modProperties = modProperties == null ? Map.of() : Map.copyOf(modProperties);
 		this.configElements = configElements == null ? Map.of() : Map.copyOf(configElements);
 		this.fileConfigElements = fileConfigElements == null ? Map.of() : Map.copyOf(fileConfigElements);
+		this.schemaVersion = schemaVersion;
+	}
+
+	/**
+	 * A copy of this mod carrying its Fabric {@code fabric.mod.json} {@code schemaVersion} (0, 1, 2, …).
+	 */
+	public DiscoveredMod withSchemaVersion(int schemaVersion) {
+		return new DiscoveredMod(ecosystem, id, version, displayName, dependencies, mixinConfigs, accessConfig,
+				accessTransformers, source, aliases, modProperties, configElements, fileConfigElements, schemaVersion);
+	}
+
+	/**
+	 * The {@code schemaVersion} declared by a Fabric mod's {@code fabric.mod.json} (defaults to {@code 1} for Fabric,
+	 * {@code -1} for other ecosystems).
+	 */
+	public int getSchemaVersion() {
+		return schemaVersion;
 	}
 
 	/**
@@ -85,7 +103,7 @@ public final class DiscoveredMod {
 	 */
 	public DiscoveredMod withAliases(List<String> aliases) {
 		return new DiscoveredMod(ecosystem, id, version, displayName, dependencies, mixinConfigs, accessConfig,
-				accessTransformers, source, aliases, modProperties, configElements, fileConfigElements);
+				accessTransformers, source, aliases, modProperties, configElements, fileConfigElements, schemaVersion);
 	}
 
 	/**
@@ -100,7 +118,7 @@ public final class DiscoveredMod {
 	 */
 	public DiscoveredMod withModProperties(Map<String, Object> properties) {
 		return new DiscoveredMod(ecosystem, id, version, displayName, dependencies, mixinConfigs, accessConfig,
-				accessTransformers, source, aliases, properties, configElements, fileConfigElements);
+				accessTransformers, source, aliases, properties, configElements, fileConfigElements, schemaVersion);
 	}
 
 	/**
@@ -113,7 +131,7 @@ public final class DiscoveredMod {
 	 */
 	public DiscoveredMod withConfigElements(Map<String, Object> elements) {
 		return new DiscoveredMod(ecosystem, id, version, displayName, dependencies, mixinConfigs, accessConfig,
-				accessTransformers, source, aliases, modProperties, elements, fileConfigElements);
+				accessTransformers, source, aliases, modProperties, elements, fileConfigElements, schemaVersion);
 	}
 
 	/**
@@ -127,7 +145,7 @@ public final class DiscoveredMod {
 	 */
 	public DiscoveredMod withFileConfigElements(Map<String, Object> elements) {
 		return new DiscoveredMod(ecosystem, id, version, displayName, dependencies, mixinConfigs, accessConfig,
-				accessTransformers, source, aliases, modProperties, configElements, elements);
+				accessTransformers, source, aliases, modProperties, configElements, elements, schemaVersion);
 	}
 
 	/**

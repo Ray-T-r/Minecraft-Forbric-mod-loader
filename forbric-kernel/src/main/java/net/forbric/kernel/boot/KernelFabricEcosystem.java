@@ -362,6 +362,7 @@ public final class KernelFabricEcosystem {
 					String.valueOf(kernel.getMetadata().getVersion()), kernel.getMetadata().getName(),
 					unifiedDependencies(kernel.getMetadata()), List.of(), null, kernel.getJar().toString())
 					.withAliases(List.copyOf(kernel.getMetadata().getProvides()))
+					.withSchemaVersion(kernel.getMetadata().getSchemaVersion())
 					.withModProperties(declared));
 		}
 		CrossEcosystemDeclarations.publishFabricEntrypointNames(entrypointNames);

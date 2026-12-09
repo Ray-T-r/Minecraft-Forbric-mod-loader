@@ -263,12 +263,14 @@ public final class CompatibilityDecision {
 	}
 
 	/**
-	 * Whether an unmet requirement the audit reported is the same question as a required finding the candidate
-	 * arbitration recorded for it ({@code arbitration:dependency:<id>} on the consumer). Asked once, not twice.
+	 * Whether an unmet requirement the audit reported is the same question as a required finding recorded for it
+	 * ({@code arbitration:dependency:<id>} or {@code dependency:<id>} on the consumer). Asked once, not twice.
 	 */
 	static boolean asksAbout(List<CompatibilityFinding> findings, DependencyReport.Row row) {
-		String id = "arbitration:dependency:" + row.requiredId();
-		return findings.stream().anyMatch(f -> f.modId().equals(row.requiredBy()) && f.id().equalsIgnoreCase(id));
+		String arbitrationId = "arbitration:dependency:" + row.requiredId();
+		String auditId = "dependency:" + row.requiredId();
+		return findings.stream().anyMatch(f -> f.modId().equals(row.requiredBy())
+				&& (f.id().equalsIgnoreCase(arbitrationId) || f.id().equalsIgnoreCase(auditId)));
 	}
 
 	/**

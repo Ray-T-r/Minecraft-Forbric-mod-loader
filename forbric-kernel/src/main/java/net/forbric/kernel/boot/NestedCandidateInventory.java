@@ -11,6 +11,7 @@ import net.fabricmc.api.EnvType;
 import net.forbric.api.Ecosystem;
 import net.forbric.kernel.discovery.EarlyServiceJars;
 import net.forbric.kernel.discovery.ForbricModDiscoverer;
+import net.forbric.kernel.fabric.EnvironmentExcludedMods;
 import net.forbric.kernel.fabric.FabricModMetadataParser;
 import net.forbric.kernel.fabric.FabricUniqueIds;
 import net.forbric.kernel.fabric.KernelModMetadata;
@@ -607,7 +608,14 @@ public final class NestedCandidateInventory {
 			if (side == null || !MultiLoaderArbiter.claimOf(child).ownedBy(Ecosystem.FABRIC)) return false;
 			try (ZipFile zip = new ZipFile(child.toFile())) {
 				ZipEntry manifest = zip.getEntry("fabric.mod.json"); if (manifest == null) return false;
-				try (InputStream in = zip.getInputStream(manifest)) { return !FabricModMetadataParser.read(in).getEnvironment().matches(side); }
+				try (InputStream in = zip.getInputStream(manifest)) {
+					KernelModMetadata metadata = FabricModMetadataParser.read(in);
+					if (!metadata.getEnvironment().matches(side)) {
+						EnvironmentExcludedMods.record(metadata, child);
+						return true;
+					}
+					return false;
+				}
 			} catch (Exception unreadable) {
 				Caught.warn(unreadable, "[Forbric/JiJ] could not read the environment of %s; it is not left out by side", child);
 				return false;

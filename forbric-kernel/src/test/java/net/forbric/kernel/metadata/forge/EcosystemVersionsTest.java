@@ -43,6 +43,14 @@ class EcosystemVersionsTest {
 	}
 
 	@Test
+	void recordAlsoRecordsTheGameVersionAsMinecraft() throws Exception {
+		EcosystemVersions.record(List.of(carrier("neoforge-runtime.jar", "META-INF/neoforge.mods.toml",
+				"neoforge", "26.2.0.93")), "26.2");
+		assertEquals("26.2.0.93", EcosystemVersions.provided("neoforge"));
+		assertEquals("26.2", EcosystemVersions.provided("minecraft"));
+	}
+
+	@Test
 	void aCarriersOwnManifestIsWhereTheVersionComesFrom() throws Exception {
 		EcosystemVersions.record(List.of(carrier("neoforge-runtime.jar", "META-INF/neoforge.mods.toml",
 				"neoforge", "26.2.0.7-beta")));
