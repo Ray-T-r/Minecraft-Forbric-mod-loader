@@ -122,6 +122,8 @@ public final class KernelFabricLoader implements FabricLoader {
 		}
 	};
 	private final Map<String, List<Entrypoint>> entrypointsByKey = new LinkedHashMap<>();
+	/** Per-class, per-requested-type instance cache for NeoForge plugins bridged by {@code ForeignScanData}. */
+	private final Map<String, Map<Class<?>, Object>> bridgedInstances = new java.util.concurrent.ConcurrentHashMap<>();
 
 	private volatile ClassLoader gameLoader;
 	private volatile Object gameInstance;
@@ -480,7 +482,7 @@ public final class KernelFabricLoader implements FabricLoader {
 	}
 
 	/** Forgets the process-wide instance and the storage it filled — for tests. */
-	static void resetForTests() {
+	public static void resetForTests() {
 		synchronized (KernelFabricLoader.class) {
 			instance = null;
 		}
@@ -529,19 +531,58 @@ public final class KernelFabricLoader implements FabricLoader {
 	@Override
 	public <T> List<EntrypointContainer<T>> getEntrypointContainers(String key, Class<T> type) {
 		List<Entrypoint> entries = entrypointsByKey.get(key);
-		if (entries == null) return List.of();
+		List<EntrypointContainer<T>> out = entries == null ? new ArrayList<>() : new ArrayList<>(entries.size());
 
-		List<EntrypointContainer<T>> out = new ArrayList<>(entries.size());
+		if (entries != null) {
+			for (Entrypoint entry : entries) {
+				// Type-filter before construction: a mod may register several entrypoint types under one key (Fabric's
+				// own `main` key carries only ModInitializer, but custom keys are routinely polymorphic).
+				if (!entry.provides(type)) continue;
 
-		for (Entrypoint entry : entries) {
-			// Type-filter before construction: a mod may register several entrypoint types under one key (Fabric's
-			// own `main` key carries only ModInitializer, but custom keys are routinely polymorphic).
-			if (!entry.provides(type)) continue;
+				out.add(new TypedContainer<>(key, entry, type));
+			}
+		}
 
-			out.add(new TypedContainer<>(key, entry, type));
+		// Layer 2 Reverse: when a Fabric consumer asks a non-lifecycle key for an interface whose package contains a
+		// unique TYPE-targetable annotation A, append NeoForge-owned classes annotated with @A that implement `type`.
+		if (type != null && type.isInterface() && !type.isAnnotation() && !LIFECYCLE_KEYS.contains(key)
+				&& net.forbric.kernel.boot.ForeignScanData.enabled()) {
+			Set<String> present = new LinkedHashSet<>();
+			for (EntrypointContainer<T> existing : out) {
+				String def = existing.getDefinition();
+				if (def != null && !def.isBlank()) {
+					int sep = def.indexOf("::");
+					present.add(sep < 0 ? def : def.substring(0, sep));
+				}
+			}
+			net.forbric.kernel.boot.ForeignScanData.BridgedResult bridged =
+					net.forbric.kernel.boot.ForeignScanData.findNeoForgePlugins(type, entrypointLoader(), present);
+			if (!bridged.plugins().isEmpty()) {
+				List<String> names = new ArrayList<>(bridged.plugins().size());
+				for (net.forbric.kernel.boot.ForeignScanData.BridgedPlugin plugin : bridged.plugins()) {
+					out.add(new BridgedContainer<>(key, plugin.className(), resolveBridgedProvider(plugin), type));
+					names.add(plugin.className());
+				}
+				ForbricLog.info("[Forbric/Plugins] bridged %d NeoForge plugin(s) annotated with @%s into Fabric "
+						+ "entrypoint '%s' (%s): %s", names.size(),
+						net.forbric.kernel.boot.ForeignScanData.simpleAnnotationName(bridged.annotationDesc()),
+						key, type.getName(), names);
+			}
 		}
 
 		return out;
+	}
+
+	private ModContainer resolveBridgedProvider(net.forbric.kernel.boot.ForeignScanData.BridgedPlugin plugin) {
+		if (plugin.modId() != null) {
+			ModContainer existing = modsById.get(plugin.modId());
+			if (existing != null) return existing;
+		}
+		String id = plugin.modId() != null && !plugin.modId().isBlank() ? plugin.modId() : "neoforge";
+		String version = plugin.version() != null && !plugin.version().isBlank() ? plugin.version() : "0";
+		String displayName = plugin.displayName() != null && !plugin.displayName().isBlank()
+				? plugin.displayName() : id;
+		return KernelModContainer.presence(KernelModMetadata.builtin(id, version, displayName), plugin.jar());
 	}
 
 	@Override
@@ -969,6 +1010,56 @@ public final class KernelFabricLoader implements FabricLoader {
 		@Override
 		public String getDefinition() {
 			return entry.definition();
+		}
+	}
+
+	/** A NeoForge-annotated plugin bridged into a Fabric {@link #getEntrypointContainers} query. */
+	private final class BridgedContainer<T> implements EntrypointContainer<T> {
+		private final String key;
+		private final String className;
+		private final ModContainer provider;
+		private final Class<T> type;
+
+		BridgedContainer(String key, String className, ModContainer provider, Class<T> type) {
+			this.key = key;
+			this.className = className;
+			this.provider = provider;
+			this.type = type;
+		}
+
+		@Override
+		public T getEntrypoint() {
+			Map<Class<?>, Object> byType = bridgedInstances.computeIfAbsent(className, k -> new IdentityHashMap<>());
+			synchronized (byType) {
+				if (byType.containsKey(type)) return type.cast(byType.get(type));
+				try {
+					Class<?> cls = Class.forName(className, true, entrypointLoader());
+					java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor();
+					ctor.setAccessible(true);
+					T instance = type.cast(ctor.newInstance());
+					byType.put(type, instance);
+					return instance;
+				} catch (net.fabricmc.loader.api.EntrypointException own) {
+					throw own;
+				} catch (java.lang.reflect.InvocationTargetException ite) {
+					Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
+					throw new net.fabricmc.loader.api.EntrypointException(key, provider.getMetadata().getId(), cause);
+				} catch (Error raw) {
+					throw raw;
+				} catch (Throwable failed) {
+					throw new net.fabricmc.loader.api.EntrypointException(key, provider.getMetadata().getId(), failed);
+				}
+			}
+		}
+
+		@Override
+		public ModContainer getProvider() {
+			return provider;
+		}
+
+		@Override
+		public String getDefinition() {
+			return className;
 		}
 	}
 }
