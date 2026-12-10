@@ -25,15 +25,15 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.jar.JarEntry;
-import java.util.jar.JarOutputStream;
+import java.util.Set;
 import javax.tools.ToolProvider;
 
 /**
- * Tests {@link InProcessJavaTool} (stdout/stderr/partial-line capture, context class loader & stdio restoration,
- * exception stack-trace capture) and {@link NeoFormInProcess} ({@code copyUnpatchedClasses} semantics, coordinate path
- * resolution, SHA-1 mismatch rejection, and — when prepared NFRT artifacts exist on disk — real end-to-end build
- * producing {@link Pins#BASE_SHA1}).
+ * Tests {@link InProcessJavaTool} ({@code knownNoExit} guard, stdout/stderr/partial-line capture, context class loader
+ * &amp; stdio restoration, exception and {@link LinkageError} capture) and {@link NeoFormInProcess} (allowlist guard,
+ * pre-flight path/argument validation, {@code copyUnpatchedClasses} semantics, coordinate path resolution, SHA-1
+ * mismatch rejection, and — when prepared NFRT artifacts exist on disk — real end-to-end build producing
+ * {@link Pins#BASE_SHA1}).
  */
 public final class NeoFormInProcessTest {
 	public static void main(String[] args) throws Exception {
@@ -54,7 +54,8 @@ public final class NeoFormInProcessTest {
 		checks += testInProcessJavaTool(work.resolve("tool"));
 		checks += testCopyUnpatchedClasses(work.resolve("copy"));
 		checks += testCoordinatePaths();
-		checks += testSyntheticPipelineAndSha1Rejection(work.resolve("synthetic"));
+		checks += testPreflightValidation(work.resolve("preflight"));
+		checks += testSyntheticPipelineAllowlistAndSha1Rejection(work.resolve("synthetic"));
 		checks += testPreparedArtifactsIfPresent(work.resolve("prepared"));
 
 		System.out.println("PASS NeoForm in-process: " + checks + " checks");
@@ -79,22 +80,47 @@ public final class NeoFormInProcessTest {
 					}
 				}
 				""");
+		Path clinitFailSrc = src.resolve("BadInitTool.java");
+		Files.writeString(clinitFailSrc, """
+				package demo;
+				public class BadInitTool {
+					static {
+						if (true) throw new RuntimeException("clinit failed");
+					}
+					public static void main(String[] args) { }
+				}
+				""");
 		require(ToolProvider.getSystemJavaCompiler().run(null, null, null,
-				"--release", "17", "-d", classes.toString(), toolSrc.toString()) == 0, "javac failed");
+				"--release", "17", "-d", classes.toString(), toolSrc.toString(), clinitFailSrc.toString()) == 0,
+				"javac failed");
 		Path toolJar = work.resolve("demo-tool.jar");
 		Map<String, byte[]> entries = new LinkedHashMap<>();
 		entries.put("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nMain-Class: demo.DemoTool\r\n\r\n"
 				.getBytes(StandardCharsets.UTF_8));
 		entries.put("demo/DemoTool.class", Files.readAllBytes(classes.resolve("demo/DemoTool.class")));
+		entries.put("demo/BadInitTool.class", Files.readAllBytes(classes.resolve("demo/BadInitTool.class")));
 		Zips.writeJar(toolJar, entries);
 
 		PrintStream origOut = System.out;
 		PrintStream origErr = System.err;
 		ClassLoader origCl = Thread.currentThread().getContextClassLoader();
 
-		// Normal run: captures stdout, stderr, trailing partial line, and restores stdio + context CL.
+		// 1) knownNoExit=false is refused immediately before loading or running the tool.
 		List<String> lines = new ArrayList<>();
-		InProcessJavaTool.runMain(toolJar, null, List.of("ok"), lines::add);
+		try {
+			InProcessJavaTool.runMain(toolJar, null, List.of("ok"), false, lines::add);
+			throw new AssertionError("unaudited tool (knownNoExit=false) was allowed to run in-process");
+		} catch (IOException expected) {
+			require(expected.getMessage().contains("unaudited tool") && expected.getMessage().contains("System.exit"),
+					"unexpected refusal for knownNoExit=false: " + expected.getMessage());
+			require(lines.isEmpty(), "refused tool should not have run or produced output: " + lines);
+		}
+		require(System.out == origOut && System.err == origErr
+				&& Thread.currentThread().getContextClassLoader() == origCl, "state mutated on knownNoExit refusal");
+
+		// 2) Normal run with knownNoExit=true: captures stdout, stderr, trailing partial line, and restores stdio + CL.
+		lines.clear();
+		InProcessJavaTool.runMain(toolJar, null, List.of("ok"), true, lines::add);
 		require(System.out == origOut && System.err == origErr, "System.out/err were not restored");
 		require(Thread.currentThread().getContextClassLoader() == origCl, "context ClassLoader was not restored");
 		require(lines.contains("cl=URLClassLoader"), "context CL was not URLClassLoader: " + lines);
@@ -102,10 +128,10 @@ public final class NeoFormInProcessTest {
 		require(lines.contains("err-line"), "stderr line missing: " + lines);
 		require(lines.contains("trailing-no-newline"), "partial trailing line was not flushed: " + lines);
 
-		// Exception run: throws IOException, captures stack trace, still restores stdio + context CL.
+		// 3) Exception run: throws IOException, captures stack trace, still restores stdio + context CL.
 		lines.clear();
 		try {
-			InProcessJavaTool.runMain(toolJar, null, List.of("fail"), lines::add);
+			InProcessJavaTool.runMain(toolJar, null, List.of("fail"), true, lines::add);
 			throw new AssertionError("expected failure from DemoTool");
 		} catch (IOException expected) {
 			require(expected.getCause() instanceof IllegalStateException,
@@ -115,7 +141,26 @@ public final class NeoFormInProcessTest {
 		}
 		require(System.out == origOut && System.err == origErr, "System.out/err were not restored after failure");
 		require(Thread.currentThread().getContextClassLoader() == origCl, "context CL was not restored after failure");
-		return 3;
+
+		// 4) LinkageError (ExceptionInInitializerError from Class.forName) is converted to IOException, logged,
+		//    and still restores stdio + context CL cleanly.
+		lines.clear();
+		try {
+			InProcessJavaTool.runMain(List.of(toolJar), "demo.BadInitTool", List.of(), true,
+					work.resolve("cache-dir"), lines::add);
+			throw new AssertionError("expected LinkageError from BadInitTool");
+		} catch (IOException expected) {
+			require(expected.getCause() instanceof ExceptionInInitializerError,
+					"expected ExceptionInInitializerError cause, got: " + expected.getCause());
+			require(expected.getMessage().contains("cache-dir"),
+					"link failure should suggest deleting cache dir: " + expected.getMessage());
+			require(lines.stream().anyMatch(l -> l.contains("ExceptionInInitializerError")),
+					"LinkageError stack trace was not written to log: " + lines);
+		}
+		require(System.out == origOut && System.err == origErr, "System.out/err were not restored after LinkageError");
+		require(Thread.currentThread().getContextClassLoader() == origCl,
+				"context CL was not restored after LinkageError");
+		return 5;
 	}
 
 	private static int testCopyUnpatchedClasses(Path work) throws Exception {
@@ -153,8 +198,45 @@ public final class NeoFormInProcessTest {
 		return 1;
 	}
 
-	/** Exercises the full 4-step wiring and SHA-1 mismatch rejection on a tiny synthetic tool without network. */
-	private static int testSyntheticPipelineAndSha1Rejection(Path work) throws Exception {
+	/** Verifies pre-flight checks reject missing inputs and unresolved placeholders before any tool runs. */
+	private static int testPreflightValidation(Path work) throws Exception {
+		Path existingJar = work.resolve("tool.jar");
+		Files.createDirectories(work);
+		Files.writeString(existingJar, "non-empty");
+		Path existingInput = work.resolve("in.jar");
+		Files.writeString(existingInput, "non-empty");
+		Path outJar = work.resolve("out/result.jar");
+
+		// Missing input file rejected
+		try {
+			NeoFormInProcess.preflightTool("preProcessJar", List.of(existingJar),
+					List.of("--input", work.resolve("missing.jar").toString()),
+					List.of(work.resolve("missing.jar")), outJar);
+			throw new AssertionError("preflight accepted missing input");
+		} catch (IOException expected) {
+			require(expected.getMessage().contains("pre-flight check failed")
+					&& expected.getMessage().contains("missing"), "unexpected message: " + expected.getMessage());
+		}
+
+		// Unresolved placeholder rejected
+		try {
+			NeoFormInProcess.preflightTool("preProcessJar", List.of(existingJar),
+					List.of("--output", "{output}"), List.of(existingInput), outJar);
+			throw new AssertionError("preflight accepted unresolved placeholder");
+		} catch (IOException expected) {
+			require(expected.getMessage().contains("unresolved placeholder"),
+					"unexpected message: " + expected.getMessage());
+		}
+
+		// Valid pre-flight passes
+		NeoFormInProcess.preflightTool("preProcessJar", List.of(existingJar),
+				List.of("--input", existingInput.toString(), "--output", outJar.toString()),
+				List.of(existingInput), outJar);
+		return 3;
+	}
+
+	/** Exercises unaudited-tool rejection, full 4-step wiring, and SHA-1 mismatch rejection without network. */
+	private static int testSyntheticPipelineAllowlistAndSha1Rejection(Path work) throws Exception {
 		Path src = Files.createDirectories(work.resolve("src/synth"));
 		Path classes = Files.createDirectories(work.resolve("classes"));
 		Path synthSrc = src.resolve("SynthTool.java");
@@ -230,18 +312,33 @@ public final class NeoFormInProcessTest {
 		Zips.writeJar(clientJar, Map.of("a/Client.class", new byte[] {1}));
 		Zips.writeJar(serverJar, Map.of("a/Server.class", new byte[] {2}));
 
+		// 1) Default audited allowlist refuses synth.SynthTool before invoking it.
 		List<String> logs = new ArrayList<>();
-		NeoFormInProcess runner = new NeoFormInProcess(null, artifacts, work.resolve("work"), nfrtJar, logs::add);
+		NeoFormInProcess defaultRunner = new NeoFormInProcess(null, artifacts, work.resolve("work-default"), nfrtJar, logs::add);
 		Path outJar = work.resolve("out/refused.jar");
 		try {
-			runner.build(clientJar, serverJar, userdevJar, outJar, "0000000000000000000000000000000000000000");
+			defaultRunner.build(clientJar, serverJar, userdevJar, outJar, null);
+			throw new AssertionError("unaudited synth.SynthTool was allowed under default allowlist");
+		} catch (IOException expected) {
+			require(expected.getMessage().contains("synth.SynthTool")
+					&& expected.getMessage().contains("System.exit"),
+					"expected allowlist refusal: " + expected.getMessage());
+			require(!Files.exists(outJar), "refused build must not publish outJar");
+		}
+
+		// 2) Explicitly allowlisting synth.SynthTool runs all 4 steps and tests SHA-1 mismatch rejection.
+		logs.clear();
+		NeoFormInProcess synthRunner = new NeoFormInProcess(null, artifacts, work.resolve("work-synth"), nfrtJar,
+				logs::add, Set.of("synth.SynthTool"));
+		try {
+			synthRunner.build(clientJar, serverJar, userdevJar, outJar, "0000000000000000000000000000000000000000");
 			throw new AssertionError("SHA-1 mismatch was not rejected");
 		} catch (IOException expected) {
 			require(expected.getMessage().contains("0000000000000000000000000000000000000000"),
 					"mismatch message did not name expected SHA-1: " + expected.getMessage());
 			require(!Files.exists(outJar), "refused jar must not be published at outJar");
 		}
-		return 1;
+		return 2;
 	}
 
 	/**

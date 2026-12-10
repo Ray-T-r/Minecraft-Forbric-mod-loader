@@ -286,6 +286,12 @@ final class InstallerText {
 		return chinese() ? "构建用 JVM    : 无可用版本" : "build JVM     : NONE USABLE";
 	}
 
+	static String doctorBuildModeInProcess(String reason) {
+		return chinese()
+				? "构建方式      : 进程内回退（无法启动子进程：" + reason + "）"
+				: "build mode    : in-process fallback (cannot start child process: " + reason + ")";
+	}
+
 	static String doctorGameArtifacts(Path artifactDir) {
 		if (chinese()) {
 			return "游戏产物      : " + (artifactDir == null ? "未手动指定（--artifacts），安装时自动构建" : "查找目录 " + artifactDir);
@@ -584,6 +590,28 @@ final class InstallerText {
 						+ "）；已拒绝使用该产物，避免装入与锁定版本不一致的游戏底座"
 				: "in-process build of " + fileName + " produced SHA-1 " + actual + ", expected " + expected
 						+ "; refusing to stage a game base that diverges from the pinned NFRT output";
+	}
+
+	static String inProcessToolExitNotAudited(String mainClass) {
+		return chinese()
+				? "拒绝在进程内运行未经审计的外部工具 " + mainClass + "（该工具未声明不会调用 System.exit，请改用支持启动子进程的宿主环境）"
+				: "refusing to run unaudited tool " + mainClass
+						+ " in-process (not audited to avoid System.exit; run on a host that allows child processes)";
+	}
+
+	static String inProcessToolLinkFailed(String mainClass, Path artifactsDir, String detail) {
+		String cacheHint = artifactsDir != null ? artifactsDir.toString() : ".forbric-build/nfrt/artifacts";
+		return chinese()
+				? "进程内加载工具 " + mainClass + " 失败（" + detail + "）；可尝试删除缓存目录 " + cacheHint + " 后重试"
+				: "failed to load/link tool " + mainClass + " in-process (" + detail
+						+ "); try deleting cached artifacts in " + cacheHint + " and retrying";
+	}
+
+	static String inProcessPreflightFailed(String step, String detail) {
+		return chinese()
+				? "进程内步骤 " + step + " 预检失败（" + detail + "）；已中止调用，避免外部工具直接退出安装器"
+				: "in-process pre-flight check failed for " + step + " (" + detail
+						+ "); refusing to invoke external tool";
 	}
 
 	static String neoformWrote(String fileName, long sizeMb) {

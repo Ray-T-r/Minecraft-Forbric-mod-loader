@@ -115,6 +115,10 @@ final class Doctor {
 		String problem = null;
 		try {
 			jvm = JdkLocator.locate(mcDir, explicitJdk, line -> log.accept(InstallerText.doctorBuildJvm(line)));
+			JdkLocator.ProbeResult buildProbe = JdkLocator.probe(jvm.javaBin());
+			if (!buildProbe.started()) {
+				log.accept(InstallerText.doctorBuildModeInProcess(buildProbe.startFailure()));
+			}
 		} catch (IOException noJvm) {
 			problem = noJvm.getMessage();
 			log.accept(InstallerText.doctorBuildJvmNone());

@@ -40,9 +40,22 @@ import java.util.jar.Manifest;
  * <p>Only used as a fallback when {@link ProcessBuilder#start()} throws {@link IOException} (for example on hosts that
  * forbid executing child binaries). Because the installer runs sequentially, {@link #runMain} temporarily redirects
  * {@link System#out} and {@link System#err} under {@link #STDIO_LOCK} and always restores both streams and the thread's
- * context class loader in a {@code finally} block. Only known tools that return normally from {@code main} (rather than
- * calling {@code System.exit}) should be run via {@link #runMain}; tools that expose a stream-taking entry point
- * ({@link #runWithStreams}) do not touch {@link System#out} or {@link System#err} at all.
+ * context class loader in a {@code finally} block.
+ *
+ * <h2>Residual risks and {@code System.exit} policy</h2>
+ *
+ * <p>{@code SecurityManager} is permanently disabled/removed on modern JVMs (Java 21/25), so a tool that invokes
+ * {@link System#exit(int)} in-process cannot be intercepted at runtime and will terminate the installer JVM immediately
+ * without running {@code finally} blocks. Therefore {@link #runMain} requires the caller to pass
+ * {@code knownNoExit = true} explicitly; any call with {@code knownNoExit = false} is refused with an
+ * {@link IOException} before loading the tool. Callers may pass {@code true} ONLY for tools audited not to call
+ * {@code System.exit} under valid arguments (and must run pre-flight argument/path validation beforehand — e.g.
+ * {@code ProcessMinecraftJar} calls {@code System.exit} only on invalid CLI arguments). Tools that spawn non-daemon
+ * background threads are similarly unsuitable because {@link URLClassLoader#close()} runs when {@code main} returns;
+ * the audited NeoForm tools and {@code LinkCheck} have been verified to leave zero non-daemon threads behind.
+ *
+ * <p>Tools that expose a stream-taking entry point ({@link #runWithStreams}) do not touch {@link System#out} or
+ * {@link System#err} at all and return their exit code directly.
  */
 final class InProcessJavaTool {
 
@@ -56,19 +69,30 @@ final class InProcessJavaTool {
 	 * Loads {@code jars} in an isolated {@link URLClassLoader} (parent = platform loader), redirects {@code System.out}
 	 * and {@code System.err} line-by-line to {@code lineSink}, and invokes {@code mainClass.main(String[])}.
 	 *
-	 * @param jars      one or more fat/classpath jars (the first jar's manifest supplies {@code Main-Class} if
-	 *                  {@code mainClass} is null)
-	 * @param mainClass fully qualified class name, or null to read {@code Main-Class} from {@code jars.get(0)}
-	 * @param args      command-line arguments passed to {@code main}
-	 * @param lineSink  receives each stdout/stderr line (and any exception stack trace)
-	 * @throws IOException if the tool cannot be loaded or throws an exception
+	 * @param jars        one or more fat/classpath jars (the first jar's manifest supplies {@code Main-Class} if
+	 *                    {@code mainClass} is null)
+	 * @param mainClass   fully qualified class name, or null to read {@code Main-Class} from {@code jars.get(0)}
+	 * @param args        command-line arguments passed to {@code main}
+	 * @param knownNoExit must be {@code true}, asserting the caller audited this tool not to call {@code System.exit}
+	 *                    for these pre-validated arguments; {@code false} is refused immediately
+	 * @param lineSink    receives each stdout/stderr line (and any exception/error stack trace)
+	 * @throws IOException if {@code knownNoExit} is false, the tool cannot be loaded/linked, or {@code main} throws
 	 */
-	static void runMain(List<Path> jars, String mainClass, List<String> args, Consumer<String> lineSink)
-			throws IOException {
+	static void runMain(List<Path> jars, String mainClass, List<String> args, boolean knownNoExit,
+			Consumer<String> lineSink) throws IOException {
+		runMain(jars, mainClass, args, knownNoExit, null, lineSink);
+	}
+
+	/** Package-private overload carrying the artifact cache directory for actionable link-error diagnostics. */
+	static void runMain(List<Path> jars, String mainClass, List<String> args, boolean knownNoExit,
+			Path artifactsCacheHint, Consumer<String> lineSink) throws IOException {
 		if (jars == null || jars.isEmpty()) {
 			throw new IOException("in-process tool needs at least one jar");
 		}
 		String effectiveMain = mainClass != null && !mainClass.isBlank() ? mainClass : readMainClass(jars.get(0));
+		if (!knownNoExit) {
+			throw new IOException(InstallerText.inProcessToolExitNotAudited(effectiveMain));
+		}
 		URL[] urls = toUrls(jars);
 		Consumer<String> safeSink = lineSink != null ? lineSink : line -> { };
 		Object sinkLock = new Object();
@@ -100,8 +124,16 @@ final class InProcessJavaTool {
 				flushAll(capturedOut, outSink, capturedErr, errSink);
 				logStackTrace(cause, syncedSink);
 				throw new IOException(effectiveMain + " failed in-process: " + cause, cause);
+			} catch (LinkageError e) {
+				flushAll(capturedOut, outSink, capturedErr, errSink);
+				logStackTrace(e, syncedSink);
+				throw new IOException(InstallerText.inProcessToolLinkFailed(
+						effectiveMain, artifactsCacheHint, e.toString()), e);
 			} catch (ReflectiveOperationException e) {
-				throw new IOException("cannot invoke " + effectiveMain + " in " + jars.get(0).getFileName() + ": " + e, e);
+				flushAll(capturedOut, outSink, capturedErr, errSink);
+				logStackTrace(e, syncedSink);
+				throw new IOException(InstallerText.inProcessToolLinkFailed(
+						effectiveMain, artifactsCacheHint, e.toString()), e);
 			} finally {
 				flushAll(capturedOut, outSink, capturedErr, errSink);
 				System.setOut(prevOut);
@@ -112,8 +144,9 @@ final class InProcessJavaTool {
 	}
 
 	/** Convenience overload for a single fat jar. */
-	static void runMain(Path jar, String mainClass, List<String> args, Consumer<String> lineSink) throws IOException {
-		runMain(List.of(jar), mainClass, args, lineSink);
+	static void runMain(Path jar, String mainClass, List<String> args, boolean knownNoExit,
+			Consumer<String> lineSink) throws IOException {
+		runMain(List.of(jar), mainClass, args, knownNoExit, null, lineSink);
 	}
 
 	/**
@@ -121,9 +154,9 @@ final class InProcessJavaTool {
 	 * {@link URLClassLoader} without touching {@link System#out} or {@link System#err}.
 	 *
 	 * <p>Used for {@code net.forbric.kernel.linkcheck.LinkCheck#run(String[], PrintStream, PrintStream)}, which returns
-	 * its exit code directly instead of calling {@code System.exit}. If the invoked method throws, its stack trace is
-	 * written to {@code lineSink} and {@code 1} is returned, matching a child JVM exiting non-zero on an uncaught
-	 * exception.
+	 * its exit code directly instead of calling {@code System.exit}. If the invoked method throws (or linking fails),
+	 * its stack trace is written to {@code lineSink} and {@code 1} is returned, matching a child JVM exiting non-zero
+	 * on an uncaught error.
 	 */
 	static int runWithStreams(Path jar, String className, String methodName, List<String> args,
 			Consumer<String> lineSink) throws IOException {
@@ -156,6 +189,10 @@ final class InProcessJavaTool {
 			Throwable cause = e.getTargetException() != null ? e.getTargetException() : e;
 			flushAll(capturedOut, outSink, capturedErr, errSink);
 			logStackTrace(cause, syncedSink);
+			return 1;
+		} catch (LinkageError e) {
+			flushAll(capturedOut, outSink, capturedErr, errSink);
+			logStackTrace(e, syncedSink);
 			return 1;
 		} catch (ReflectiveOperationException e) {
 			throw new IOException("cannot invoke " + className + "." + methodName + " in " + jar.getFileName()

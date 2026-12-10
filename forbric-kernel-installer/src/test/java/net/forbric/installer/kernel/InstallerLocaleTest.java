@@ -19,6 +19,8 @@ package net.forbric.installer.kernel;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -26,7 +28,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.regex.Matcher;
@@ -36,10 +42,13 @@ import javax.tools.ToolProvider;
 /**
  * Verifies complete bilingual ({@code zh} / {@code en}) coverage of user-facing installer text:
  * <ol>
- *   <li>Under {@code -Dforbric.dialogLanguage=zh}, {@link Doctor#examine} and a full {@link Installer#install}
- *       (using compiled supplied artifacts + a loopback release server) produce no line with 3+ consecutive English
- *       words once paths, bracket tags, {@code RESULT:}/{@code ALSO:}/{@code WARNING:} prefixes, {@code == ... ==}
- *       dividers, pins, coordinates and OS/JVM identifiers are stripped.</li>
+ *   <li>Under {@code -Dforbric.dialogLanguage=zh}, {@link Doctor#examine}, a full {@link Installer#install}
+ *       (using compiled supplied artifacts + a loopback release server), and real {@link NfrtRunner} +
+ *       {@link LinkCheckTool} in-process fallback runs (triggered by a 0644 {@code javaBin}) produce no line with
+ *       3+ consecutive English words once paths, bracket tags, {@code RESULT:}/{@code ALSO:}/{@code WARNING:}
+ *       prefixes, {@code == ... ==} dividers, pins, Maven coordinates and OS/JVM identifiers are stripped.</li>
+ *   <li>Reflectively invokes EVERY {@code static String} / {@code static List<String>} method in {@link InstallerText}
+ *       under {@code zh}, preventing new methods from escaping coverage.</li>
  *   <li>Scanning {@code InstallerGui.java} confirms every string passed to Swing components
  *       ({@code JFrame}, {@code JLabel}, {@code JButton}, {@code JTextArea}, {@code JFileChooser}, tooltips,
  *       {@code addRow}) comes from {@link InstallerText}, never a hardcoded string literal.</li>
@@ -56,10 +65,13 @@ public final class InstallerLocaleTest {
 		String savedLang = System.getProperty("forbric.dialogLanguage");
 		int checks = 0;
 		try {
+			checks += checkFilterSelfTest(work);
+
 			System.setProperty("forbric.dialogLanguage", "zh");
 			checks += checkDoctorInChinese(work.resolve("doctor-zh"));
 			checks += checkInstallInChinese(work.resolve("install-zh"));
-			checks += checkInstallerTextCatalogInChinese(work.resolve("catalog-zh"));
+			checks += checkInProcessFallbackLogsInChinese(work.resolve("inproc-zh"));
+			checks += checkAllInstallerTextMethodsReflectivelyInChinese(work.resolve("reflect-zh"));
 			checks += checkInstallerGuiSourceUsesInstallerText();
 
 			System.setProperty("forbric.dialogLanguage", "en");
@@ -68,8 +80,27 @@ public final class InstallerLocaleTest {
 			if (savedLang == null) System.clearProperty("forbric.dialogLanguage");
 			else System.setProperty("forbric.dialogLanguage", savedLang);
 		}
-		System.out.println("PASS installer locale: " + checks + " checks (Doctor & Installer zh logs clean of 3+ English"
-				+ " words, InstallerGui strings routed through InstallerText, English strings preserved)");
+		System.out.println("PASS installer locale: " + checks + " checks (filter self-test, Doctor/Installer/NfrtRunner/"
+				+ "LinkCheck zh logs clean, all InstallerText methods verified reflectively, InstallerGui routed through"
+				+ " InstallerText, English strings preserved)");
+	}
+
+	/** Ensures tightened prose filter still catches x:y and a/b shaped English phrases rather than stripping them. */
+	private static int checkFilterSelfTest(Path work) {
+		for (String bad : List.of(
+				"error: some english words here",
+				"hello/world more english words",
+				"foo:bar baz qux",
+				"WARNING: this sentence is still english")) {
+			boolean caught = false;
+			try {
+				assertNoEnglishProse("self-test", List.of(bad), List.of(work), List.of());
+			} catch (AssertionError expected) {
+				caught = true;
+			}
+			require(caught, "assertNoEnglishProse failed to catch English phrase: " + bad);
+		}
+		return 1;
 	}
 
 	private static int checkDoctorInChinese(Path work) throws Exception {
@@ -180,64 +211,206 @@ public final class InstallerLocaleTest {
 		return 1;
 	}
 
-	/** Spot-checks InstallerText methods for build steps, CLI and GUI that are not hit by a supplied-artifact install. */
-	private static int checkInstallerTextCatalogInChinese(Path work) {
-		List<String> samples = new ArrayList<>();
-		samples.add(InstallerText.windowTitle());
-		samples.add(InstallerText.title());
-		samples.add(InstallerText.windowIntro());
-		samples.add(InstallerText.fieldGameVersion());
-		samples.add(InstallerText.fieldLoaderVersion());
-		samples.add(InstallerText.fieldGameDirectory());
-		samples.add(InstallerText.fieldBuiltArtifactsLabel());
-		samples.add(InstallerText.fieldBuiltArtifactsTooltip().replaceAll("<[^>]+>", " "));
-		samples.add(InstallerText.browseButton());
-		samples.add(InstallerText.installButton());
-		samples.add(InstallerText.chooseMinecraftDirTitle());
-		samples.add(InstallerText.chooseArtifactsDirTitle());
-		samples.add(InstallerText.emptyGameDirectory());
-		samples.add(InstallerText.invalidFolderPath(InstallerText.fieldGameDirectory(), "bad", "原因"));
-		samples.add(InstallerText.installFailed("出错"));
-		samples.add(InstallerText.noDisplay());
-		samples.add(InstallerText.unknownOption("--foo"));
-		samples.add(InstallerText.optionNeedsValue("--dir"));
-		samples.add(InstallerText.dirRequired());
-		samples.add(InstallerText.slimOfflineRefused());
-		samples.add(InstallerText.cliHeader());
-		samples.add(InstallerText.cliMinecraftDir(work));
-		samples.add(InstallerText.cliGameVersion(Pins.MINECRAFT));
-		samples.add(InstallerText.cliForbricJars(InstallerText.sourceBundledOffline()));
-		samples.add(InstallerText.cliForbricJars(InstallerText.sourceGitHubRelease(
-				InstallerText.remoteDescribe("v0.4.0", true, null))));
-		samples.add(InstallerText.cliForbricJars(InstallerText.sourceBundledWithFallback(
-				InstallerText.remoteDescribe(null, false, "https://mirror.example/"))));
-		samples.add(InstallerText.buildingArtifactsIntro1());
-		samples.add(InstallerText.buildingArtifactsIntro2(work));
-		samples.add(InstallerText.pinsLine(Pins.stamp()));
-		samples.add(InstallerText.sectionChecking());
-		samples.add(InstallerText.gameArtifactsReady());
-		samples.add(InstallerText.neoforgeRuntimeUpToDate("neoforge-runtime.jar"));
-		samples.add(InstallerText.neoforgeRuntimeFetching(16));
-		samples.add(InstallerText.neoforgeRuntimeMerging(15, "neoforge-runtime.jar"));
-		samples.add(InstallerText.neoforgeRuntimeWrote("neoforge-runtime.jar", 9));
-		samples.add(InstallerText.neoformUpToDate("patched-mc-neoforge-26.2.jar"));
-		samples.add(InstallerText.neoformBuilding(Pins.NFRT_RESULT));
-		samples.add(InstallerText.neoformInProcess("权限不足"));
-		samples.add(InstallerText.neoformInProcessStep(1, 4, "preProcessJar"));
-		samples.add(InstallerText.neoformInProcessSha1Mismatch("patched-mc-neoforge-26.2.jar", Pins.BASE_SHA1, "deadbeef"));
-		samples.add(InstallerText.neoformWrote("patched-mc-neoforge-26.2.jar", 50));
-		samples.add(InstallerText.neoformSeeded("minecraft_26.2_server.jar", "server.jar"));
-		samples.add(InstallerText.neoformDownloadingServer("26.2"));
-		samples.add(InstallerText.downloadingClientJar("26.2", 39_000_000L));
-		samples.add(InstallerText.downloadingBaseVersion("26.2"));
-		samples.add(InstallerText.remoteUnpinnedWarning());
-		samples.add(InstallerText.remoteCached("net.forbric:forbric-kernel:0.4.0-dev"));
-		samples.add(InstallerText.remoteFallbackAfterError("https://example.invalid/a.jar", "超时"));
-		samples.add(InstallerText.remoteFallbackWrongBytes("https://example.invalid/a.jar"));
-		samples.addAll(InstallerText.cliUsage());
+	/**
+	 * Exercises REAL {@link NfrtRunner} and {@link LinkCheckTool} in-process fallback log lines in {@code zh} by
+	 * passing a 0644 {@code javaBin} so {@code ProcessBuilder.start()} actually fails and triggers the fallback path.
+	 */
+	private static int checkInProcessFallbackLogsInChinese(Path work) throws Exception {
+		Path nonExecJava = work.resolve("non-exec-java");
+		Files.createDirectories(work);
+		Files.writeString(nonExecJava, "#!/bin/sh\nexit 0\n");
+		Files.setPosixFilePermissions(nonExecJava, PosixFilePermissions.fromString("rw-r--r--"));
+		JdkLocator.Jvm nonExecJvm = new JdkLocator.Jvm(nonExecJava, Runtime.version().feature(), "0644");
+		String osStartError = JdkLocator.probe(nonExecJava).startFailure();
+		List<String> extraVerbatim = osStartError != null ? List.of(osStartError) : List.of();
 
-		assertNoEnglishProse("InstallerText catalog (zh)", samples, List.of(work));
+		// 1) Real LinkCheckTool in-process fallback in zh
+		Path src = Files.createDirectories(work.resolve("lc-src"));
+		Path c1 = Files.createDirectories(work.resolve("lc-c1"));
+		Path c2 = Files.createDirectories(work.resolve("lc-c2"));
+		compile(c2, null, source(src, "carrier", "public class Hook { public static void ping() { } }"));
+		compile(c1, c2.toString(), source(src, "game", "public class Main { void f() { carrier.Hook.ping(); } }"));
+		Path j1 = work.resolve("game.jar");
+		Path j2 = work.resolve("carrier.jar");
+		jar(c1, j1);
+		jar(c2, j2);
+		List<String> lcLogs = new ArrayList<>();
+		new LinkCheckTool(work.resolve("lc-tools"), lcLogs::add).linkCheck(nonExecJvm, j1, j2);
+		require(lcLogs.stream().anyMatch(l -> l.startsWith("[link-check] 当前系统无法启动子 Java 进程")
+				&& l.contains("改为进程内检查")), "missing zh LinkCheck in-process fallback line: " + lcLogs);
+		require(lcLogs.stream().anyMatch(l -> l.contains("悬空引用：0")),
+				"missing zh LinkCheck verdict line: " + lcLogs);
+		assertNoEnglishProse("LinkCheckTool in-process fallback (zh)", lcLogs, List.of(work, nonExecJava), extraVerbatim);
+
+		// 2) Real NfrtRunner -> NeoFormInProcess fallback in zh (offline synthetic cache, no network)
+		Path mcDir = Files.createDirectories(work.resolve("nfrt-mc"));
+		Path verDir = Files.createDirectories(mcDir.resolve("versions/26.2"));
+		Path clientJar = verDir.resolve("26.2.jar");
+		Zips.writeJar(clientJar, Map.of("a/Client.class", new byte[] {1}));
+		Path serverJar = work.resolve("dl/server.jar");
+		Zips.writeJar(serverJar, Map.of("a/Server.class", new byte[] {2}));
+		String serverSha1 = Util.sha1(serverJar);
+		Files.writeString(verDir.resolve("26.2.json"),
+				"{\"id\":\"26.2\",\"downloads\":{\"server\":{\"url\":\"http://127.0.0.1:1/server.jar\",\"sha1\":\""
+						+ serverSha1 + "\"}}}");
+
+		Path toolsDir = Files.createDirectories(work.resolve("nfrt-tools"));
+		Path nfrtJar = toolsDir.resolve("neoform-runtime-" + Pins.NFRT + "-all.jar");
+		Zips.writeJar(nfrtJar, Map.of("tools.properties",
+				"INSTALLER_TOOLS=org.example:synth:1.0:fatjar\n".getBytes(StandardCharsets.UTF_8)));
+
+		Path nfrtHome = Files.createDirectories(work.resolve("nfrt-home"));
+		Path artifacts = Files.createDirectories(nfrtHome.resolve("artifacts"));
+		Path synthToolJar = artifacts.resolve("org/example/synth/1.0/synth-1.0-fatjar.jar");
+		Zips.writeJar(synthToolJar, Map.of("META-INF/MANIFEST.MF",
+				"Manifest-Version: 1.0\r\nMain-Class: synth.UnauditedTool\r\n\r\n".getBytes(StandardCharsets.UTF_8)));
+		Path neoformZip = artifacts.resolve("org/example/neoform/1.0/neoform-1.0.zip");
+		Zips.writeJar(neoformZip, Map.of("config.json", """
+				{
+				  "functions": {
+				    "preProcessJar": {
+				      "classpath": ["org.example:synth:1.0:fatjar"],
+				      "args": ["--input", "{inputClientJar}", "--input", "{inputServerJar}", "--output", "{output}"]
+				    }
+				  }
+				}
+				""".getBytes(StandardCharsets.UTF_8)));
+		Path userdevJar = work.resolve("dl/userdev.jar");
+		Zips.writeJar(userdevJar, Map.of(
+				"config.json", """
+						{
+						  "mcp": "org.example:neoform:1.0@zip",
+						  "binpatches": "patches.lzma",
+						  "ats": "ats/",
+						  "binpatcher": {
+						    "version": "org.example:synth:1.0:fatjar",
+						    "args": ["--base", "{clean}", "--output", "{output}", "--patches", "{patch}"]
+						  }
+						}
+						""".getBytes(StandardCharsets.UTF_8),
+				"patches.lzma", "lzma".getBytes(StandardCharsets.UTF_8),
+				"ats/a.cfg", "public a.Client\n".getBytes(StandardCharsets.UTF_8)));
+
+		List<String> nfrtLogs = new ArrayList<>();
+		NfrtRunner runner = new NfrtRunner(new Http(nfrtLogs::add), toolsDir, nfrtHome, work.resolve("nfrt-work"),
+				nfrtLogs::add);
+		try {
+			runner.run(nonExecJvm, mcDir, work.resolve("out/patched-mc-neoforge-26.2.jar"),
+					"net.forbric:patched-mc-neoforge:test", "26.2", serverJar, userdevJar);
+			throw new AssertionError("unaudited synthetic tool should be refused");
+		} catch (IOException expected) {
+			nfrtLogs.add(expected.getMessage());
+		}
+		require(nfrtLogs.stream().anyMatch(l -> l.startsWith("[neoform] 正在构建")),
+				"missing zh [neoform] building line: " + nfrtLogs);
+		require(nfrtLogs.stream().anyMatch(l -> l.startsWith("[neoform] 当前系统无法启动子 Java 进程")
+				&& l.contains("改为进程内构建")), "missing zh [neoform] in-process fallback line: " + nfrtLogs);
+		require(nfrtLogs.stream().anyMatch(l -> l.startsWith("[neoform] 进程内步骤 1/4")),
+				"missing zh [neoform] step 1/4 line: " + nfrtLogs);
+		require(nfrtLogs.stream().anyMatch(l -> l.contains("拒绝在进程内运行未经审计的外部工具")),
+				"missing zh unaudited-tool refusal: " + nfrtLogs);
+		assertNoEnglishProse("NfrtRunner in-process fallback (zh)", nfrtLogs,
+				List.of(work, mcDir, nonExecJava), extraVerbatim);
+		return 2;
+	}
+
+	/**
+	 * Reflectively invokes EVERY static {@code String} and {@code List<String>} method in {@link InstallerText} under
+	 * {@code zh}, so adding a new method with untranslated English prose cannot silently escape this test.
+	 */
+	@SuppressWarnings("unchecked")
+	private static int checkAllInstallerTextMethodsReflectivelyInChinese(Path work) throws Exception {
+		List<Method> methods = Arrays.stream(InstallerText.class.getDeclaredMethods())
+				.filter(m -> Modifier.isStatic(m.getModifiers()))
+				.filter(m -> m.getReturnType() == String.class || m.getReturnType() == List.class)
+				.sorted(Comparator.comparing(Method::getName).thenComparing(Method::getParameterCount))
+				.toList();
+		require(methods.size() >= 60, "expected >= 60 InstallerText methods, found " + methods.size());
+
+		List<String> outputs = new ArrayList<>();
+		for (Method m : methods) {
+			m.setAccessible(true);
+			Object[] sampleArgs = sampleArgsFor(m, work);
+			Object res = m.invoke(null, sampleArgs);
+			if (res instanceof String s) {
+				for (String part : s.replaceAll("<[^>]+>", " ").split("\\R")) {
+					outputs.add(part);
+				}
+			} else if (res instanceof List<?> list) {
+				for (Object item : list) {
+					outputs.add(String.valueOf(item));
+				}
+			}
+			// For boolean-parameterized methods, also test the flipped boolean branch!
+			Class<?>[] types = m.getParameterTypes();
+			for (int i = 0; i < types.length; i++) {
+				if (types[i] == boolean.class) {
+					Object[] flipped = sampleArgs.clone();
+					flipped[i] = !(Boolean) sampleArgs[i];
+					Object res2 = m.invoke(null, flipped);
+					if (res2 instanceof String s) {
+						for (String part : s.replaceAll("<[^>]+>", " ").split("\\R")) outputs.add(part);
+					}
+				}
+			}
+		}
+		assertNoEnglishProse("InstallerText reflective catalog (zh)", outputs, List.of(work));
 		return 1;
+	}
+
+	private static Object[] sampleArgsFor(Method m, Path work) {
+		Class<?>[] types = m.getParameterTypes();
+		Object[] args = new Object[types.length];
+		for (int i = 0; i < types.length; i++) {
+			Class<?> t = types[i];
+			if (t == String.class) {
+				args[i] = sampleStringArg(m.getName(), i);
+			} else if (t == Path.class) {
+				args[i] = work.resolve("sample-path");
+			} else if (t == int.class) {
+				args[i] = i == 0 ? 2 : 4;
+			} else if (t == long.class) {
+				args[i] = 42_000_000L;
+			} else if (t == boolean.class) {
+				args[i] = true;
+			} else if (t == Runtime.Version.class) {
+				args[i] = Runtime.version();
+			} else if (t == List.class) {
+				args[i] = List.of("/sample/java (Java 17)");
+			} else if (t == JdkLocator.ProbeResult.class) {
+				args[i] = new JdkLocator.ProbeResult(-1, "权限不足");
+			} else {
+				throw new AssertionError("unhandled parameter type " + t.getName() + " in InstallerText." + m.getName());
+			}
+		}
+		return args;
+	}
+
+	private static String sampleStringArg(String methodName, int index) {
+		if (methodName.equals("linkCheckSummaryForLog") && index == 0) {
+			return "[link-check] loaded 13394 classes (13394 scanned; 1243939 references judged, 894 unresolvable"
+					+ " through an unread supertype, 363460 out of scope); dangling references: 0";
+		}
+		if (methodName.equals("doctorPins") || methodName.equals("pinsLine")) {
+			return Pins.stamp();
+		}
+		if (methodName.equals("doctorResultNoBuildJvm") || methodName.equals("doctorResultNoLinkCheckJvm")) {
+			return "RESULT: ";
+		}
+		if (methodName.equals("doctorPlatform")) {
+			return index == 0 ? System.getProperty("os.name", "Linux") : System.getProperty("os.arch", "aarch64");
+		}
+		if (methodName.equals("remoteFetchingManifest") || methodName.equals("remoteFallbackAfterError")
+				|| methodName.equals("remoteFallbackWrongBytes")) {
+			if (index == 0) return "https://example.invalid/file.jar";
+		}
+		if (methodName.equals("remoteCached")) {
+			return "net.forbric:forbric-kernel:0.4.0-dev";
+		}
+		if (methodName.equals("unknownOption") || methodName.equals("optionNeedsValue")) {
+			return "--dir";
+		}
+		return "示例";
 	}
 
 	/** Scans InstallerGui.java to ensure Swing widgets take strings from InstallerText rather than literals. */
@@ -310,18 +483,25 @@ public final class InstallerLocaleTest {
 			if (!osName.isEmpty()) s = s.replace(osName, " ");
 			if (!osArch.isEmpty()) s = s.replace(osArch, " ");
 			s = s.replace(pins, " ");
-			// Strip machine-readable tags, prefixes, dividers, URLs, CLI command templates, flags, coordinates and paths.
+			// Strip ONLY machine-readable tags, prefixes, dividers, URLs, CLI command templates, flags,
+			// dot-qualified Maven coordinates, explicit known relative paths, and absolute paths — NOT arbitrary
+			// word:word or word/word English phrases.
 			s = s.replaceAll("^\\s*\\[[a-z0-9-]+\\]", " ");
 			s = s.replaceAll("^\\s*(?:RESULT|ALSO|WARNING):\\s*", " ");
 			s = s.replaceAll("==[^=]+==", " ");
 			s = s.replaceAll("https?://\\S+", " ");
 			s = s.replaceAll("java\\s+-jar\\s+\\S+\\s+(?:--\\S+(?:\\s+[A-Z]+)?\\s*)*", " ");
 			s = s.replaceAll("python3\\s+tools/dev\\.py\\s+prepare", " ");
-			s = s.replaceAll("--?[A-Za-z][A-Za-z0-9._=-]*(?:\\s+[A-Z]{2,})?", " ");
-			s = s.replaceAll("[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*", " ");
-			s = s.replaceAll("(?:[A-Za-z]:)?[\\\\/][^\\s，。（）()\"“”]+", " ");
-			s = s.replaceAll("[A-Za-z0-9_.-]+/[A-Za-z0-9_./<>-]+", " ");
-			s = s.replaceAll("[A-Za-z0-9_.-]+\\.(?:jar|json|zip|cfg|lzma)", " ");
+			s = s.replaceAll("(?:^|\\s)(?:--[a-z][a-z0-9-]*|-D[A-Za-z0-9._-]+=[A-Za-z0-9._-]+)(?:\\s+[A-Z]{2,})?(?=\\s|$|[，。）)])", " ");
+			// Real Maven coordinates require a dot in the groupId (e.g. net.forbric:forbric-kernel:0.4.0-dev).
+			s = s.replaceAll("\\b[a-z][a-z0-9_.-]*\\.[a-z0-9_.-]+:[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*\\b", " ");
+			// Absolute filesystem paths (Unix /... or Windows C:\...).
+			s = s.replaceAll("(?:^|[\\s（(\"])(?:[A-Za-z]:\\\\|/)[A-Za-z0-9_./\\\\-]+", " ");
+			// Known relative Minecraft/Forbric directory paths.
+			s = s.replaceAll("\\b(?:versions|libraries|neoforge-patched|neoforge-runtime|runtime)/[A-Za-z0-9_./<>-]*", " ");
+			s = s.replaceAll("\\.forbric-build/[A-Za-z0-9_./-]+", " ");
+			// Archive/config filenames (e.g. patched-mc-neoforge-26.2.jar).
+			s = s.replaceAll("\\b[A-Za-z0-9_.-]+\\.(?:jar|json|zip|cfg|lzma)\\b", " ");
 
 			Matcher m = THREE_ENGLISH_WORDS.matcher(s);
 			if (m.find()) {

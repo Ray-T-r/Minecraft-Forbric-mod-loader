@@ -50,24 +50,53 @@ import java.util.zip.ZipOutputStream;
  * processes). Every tool coordinate and argument list is read from the pinned NeoForm zip, NeoForge userdev jar and
  * NFRT {@code tools.properties}, all paths passed to the tools are absolute, and the resulting jar's SHA-1 is verified
  * against {@link Pins#BASE_SHA1} before moving it into place.
+ *
+ * <p><strong>Safety against {@code System.exit}:</strong> only entry points in {@link #AUDITED_NO_EXIT_MAIN_CLASSES}
+ * (verified to return normally from {@code main} on valid CLI arguments and leave no non-daemon threads) may run
+ * in-process. Before each tool invocation, {@link #preflightTool} validates every classpath jar, every input file
+ * (exists, regular, readable, non-empty), the output parent directory (writable), and the argument list (no
+ * unresolved {@code {...}} placeholders) so that {@code ProcessMinecraftJar}'s argument-error {@code System.exit} path
+ * cannot be triggered by missing paths or malformed templates. Any unaudited tool class is refused before loading.
  */
 final class NeoFormInProcess {
 
 	private static final String NEOFORGED_MVN = "https://maven.neoforged.net/releases";
 	private static final String CENTRAL_MVN = "https://repo1.maven.org/maven2";
 
+	/**
+	 * External tool entry points audited for in-process execution under pre-validated arguments:
+	 * <ul>
+	 *   <li>{@code net.neoforged.installertools.ConsoleTool} ({@code installertools} 4.0.16 / 4.0.12) — returns
+	 *       normally for valid {@code PROCESS_MINECRAFT_JAR} arguments; only exits on CLI parse errors, which
+	 *       {@link #preflightTool} guards against.</li>
+	 *   <li>{@code net.neoforged.binarypatcher.ConsoleTool} ({@code binarypatcher} 4.0.17) — returns normally on
+	 *       valid arguments and throws exceptions on I/O failures.</li>
+	 * </ul>
+	 */
+	static final Set<String> AUDITED_NO_EXIT_MAIN_CLASSES = Set.of(
+			"net.neoforged.installertools.ConsoleTool",
+			"net.neoforged.binarypatcher.ConsoleTool");
+
 	private final Http http;
 	private final Path artifactsDir;
 	private final Path workDir;
 	private final Path nfrtJar;
 	private final Consumer<String> log;
+	private final Set<String> auditedMainClasses;
 
 	NeoFormInProcess(Http http, Path artifactsDir, Path workDir, Path nfrtJar, Consumer<String> log) {
+		this(http, artifactsDir, workDir, nfrtJar, log, AUDITED_NO_EXIT_MAIN_CLASSES);
+	}
+
+	/** Package-private constructor allowing unit tests to supply a custom allowlist for synthetic tools. */
+	NeoFormInProcess(Http http, Path artifactsDir, Path workDir, Path nfrtJar, Consumer<String> log,
+			Set<String> auditedMainClasses) {
 		this.http = http;
 		this.artifactsDir = artifactsDir;
 		this.workDir = workDir;
 		this.nfrtJar = nfrtJar;
 		this.log = log;
+		this.auditedMainClasses = auditedMainClasses;
 	}
 
 	/**
@@ -84,12 +113,8 @@ final class NeoFormInProcess {
 
 	/** Package-private overload allowing tests to exercise SHA-1 mismatch rejection. */
 	void build(Path clientJar, Path serverJar, Path userdevJar, Path outJar, String expectedSha1) throws IOException {
-		if (!Files.isRegularFile(clientJar)) {
-			throw new IOException("missing vanilla client jar: " + clientJar);
-		}
-		if (!Files.isRegularFile(serverJar)) {
-			throw new IOException("missing vanilla server jar: " + serverJar);
-		}
+		requireReadableFile("preProcessJar", clientJar, "vanilla client jar");
+		requireReadableFile("preProcessJar", serverJar, "vanilla server jar");
 		Path effectiveUserdev = userdevJar != null && Files.isRegularFile(userdevJar)
 				? userdevJar
 				: ensureArtifact(Pins.neoforgeUserdevCoordinate());
@@ -137,7 +162,8 @@ final class NeoFormInProcess {
 					"{inputClientJar}", clientJar.toAbsolutePath().toString(),
 					"{inputServerJar}", serverJar.toAbsolutePath().toString(),
 					"{output}", preJar.toString()));
-			InProcessJavaTool.runMain(preProcessClasspath, preProcessMainClass, preArgs, this::logToolLine);
+			runAuditedTool("preProcessJar", preProcessClasspath, preProcessMainClass, preArgs,
+					List.of(clientJar, serverJar), preJar);
 			requireOutput(preJar, "preProcessJar");
 
 			// Step 2: binaryPatch (apply patches.lzma to joined jar)
@@ -146,7 +172,8 @@ final class NeoFormInProcess {
 					"{clean}", preJar.toString(),
 					"{output}", patchedJar.toString(),
 					"{patch}", patchesLzma.toAbsolutePath().toString()));
-			InProcessJavaTool.runMain(binaryPatcherJar, null, binArgs, this::logToolLine);
+			runAuditedTool("binaryPatch", List.of(binaryPatcherJar), null, binArgs,
+					List.of(preJar, patchesLzma), patchedJar);
 			requireOutput(patchedJar, "binaryPatch");
 
 			// Step 3: copyUnpatchedClasses (all entries from patched + missing .class entries from unpatched)
@@ -161,11 +188,14 @@ final class NeoFormInProcess {
 					"--input", mergedJar.toString(),
 					"--output", devJar.toString(),
 					"--no-mod-manifest"));
+			List<Path> devInputs = new ArrayList<>();
+			devInputs.add(mergedJar);
 			for (Path at : atFiles) {
 				devArgs.add("--access-transformer");
 				devArgs.add(at.toAbsolutePath().toString());
+				devInputs.add(at);
 			}
-			InProcessJavaTool.runMain(devTransformsJar, null, devArgs, this::logToolLine);
+			runAuditedTool("applyDevTransforms", List.of(devTransformsJar), null, devArgs, devInputs, devJar);
 			requireOutput(devJar, "applyDevTransforms");
 
 			// Verify SHA-1 before publishing outJar
@@ -179,6 +209,68 @@ final class NeoFormInProcess {
 			move(devJar, outJar);
 		} finally {
 			deleteTreeQuietly(stepDir);
+		}
+	}
+
+	/**
+	 * Pre-validates classpath jars, inputs, writable output parent, argument integrity, and the tool allowlist before
+	 * invoking {@link InProcessJavaTool#runMain}.
+	 */
+	private void runAuditedTool(String step, List<Path> classpath, String explicitMain, List<String> args,
+			List<Path> inputs, Path output) throws IOException {
+		preflightTool(step, classpath, args, inputs, output);
+		String effectiveMain = explicitMain != null && !explicitMain.isBlank()
+				? explicitMain
+				: InProcessJavaTool.readMainClass(classpath.get(0));
+		boolean knownNoExit = auditedMainClasses.contains(effectiveMain);
+		InProcessJavaTool.runMain(classpath, effectiveMain, args, knownNoExit, artifactsDir, this::logToolLine);
+	}
+
+	/**
+	 * Pre-flight checks run before every external tool invocation so missing files, non-writable output directories, or
+	 * unresolved placeholders fail cleanly with {@link IOException} instead of tripping a tool's {@code System.exit}.
+	 */
+	static void preflightTool(String step, List<Path> classpath, List<String> args, List<Path> inputs, Path output)
+			throws IOException {
+		if (classpath == null || classpath.isEmpty()) {
+			throw new IOException(InstallerText.inProcessPreflightFailed(step, "empty classpath"));
+		}
+		for (Path jar : classpath) {
+			requireReadableFile(step, jar, "tool jar");
+		}
+		for (Path input : inputs) {
+			requireReadableFile(step, input, "input file");
+		}
+		if (output == null) {
+			throw new IOException(InstallerText.inProcessPreflightFailed(step, "null output path"));
+		}
+		Path outParent = output.toAbsolutePath().getParent();
+		if (outParent == null) {
+			throw new IOException(InstallerText.inProcessPreflightFailed(step, "output has no parent directory: " + output));
+		}
+		Files.createDirectories(outParent);
+		if (!Files.isDirectory(outParent) || !Files.isWritable(outParent)) {
+			throw new IOException(InstallerText.inProcessPreflightFailed(
+					step, "output directory is not writable: " + outParent));
+		}
+		if (args == null || args.isEmpty()) {
+			throw new IOException(InstallerText.inProcessPreflightFailed(step, "empty argument list"));
+		}
+		for (String arg : args) {
+			if (arg == null || arg.isBlank()) {
+				throw new IOException(InstallerText.inProcessPreflightFailed(step, "blank argument"));
+			}
+			if (arg.contains("{") && arg.contains("}")) {
+				throw new IOException(InstallerText.inProcessPreflightFailed(
+						step, "unresolved placeholder in argument: " + arg));
+			}
+		}
+	}
+
+	private static void requireReadableFile(String step, Path file, String role) throws IOException {
+		if (file == null || !Files.isRegularFile(file) || !Files.isReadable(file) || Files.size(file) == 0) {
+			throw new IOException(InstallerText.inProcessPreflightFailed(
+					step, role + " missing, unreadable, or empty: " + file));
 		}
 	}
 
@@ -251,6 +343,7 @@ final class NeoFormInProcess {
 		if (http == null) {
 			throw new IOException("missing artifact " + coordinate + " at " + dest);
 		}
+		// Http.ensureWithFallback downloads to a sibling .part file and atomically renames into dest.
 		http.ensureWithFallback(NEOFORGED_MVN + "/" + rel, CENTRAL_MVN + "/" + rel, dest);
 		return dest;
 	}
