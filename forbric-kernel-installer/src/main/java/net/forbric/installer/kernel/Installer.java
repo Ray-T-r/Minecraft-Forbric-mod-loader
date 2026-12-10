@@ -77,7 +77,7 @@ public final class Installer {
 		Path libraries = mcDir.resolve("libraries");
 		String id = mcVersion + "-forbric";
 
-		log.accept("Minecraft directory: " + mcDir);
+		log.accept(InstallerText.minecraftDir(mcDir));
 
 		// A supplied set is judged first, before the base version is downloaded or anything is written: it needs
 		// no vanilla jar (that is an input only when the installer builds), and someone who picked the wrong
@@ -89,7 +89,7 @@ public final class Installer {
 		// vanilla reference is measured against it, and its JSON names the server jar NFRT is handed.
 		Map<String, Object> baseJson = ensureBaseVersion(versions, mcVersion);
 		List<String> mcLibraries = minecraftLibraryPaths(baseJson);
-		log.accept(mcLibraries.size() + " Minecraft libraries the kernel will own");
+		log.accept(InstallerText.minecraftLibraries(mcLibraries.size()));
 
 		if (artifacts == null) artifacts = obtainGameArtifacts(mcDir, mcVersion, null, explicitJdk);
 		// A supplied set has a base but no vanilla reference: that is built from the base and the vanilla jar, which a
@@ -109,7 +109,7 @@ public final class Installer {
 		Files.createDirectories(profile.getParent());
 		Files.writeString(profile, Json.write(profile(id, mcVersion, libraryEntries, mcLibraries)),
 				StandardCharsets.UTF_8);
-		log.accept("wrote " + profile);
+		log.accept(InstallerText.wroteProfile(profile));
 		// After the profile, so the one just written counts among the profiles whose libraries are kept: what an older
 		// Forbric left behind and nothing uses any more goes now (OldInstallCleanup). It never fails the install. The
 		// download cache is judged only by an install that built its game files, the one that knows what it reads there.
@@ -119,7 +119,7 @@ public final class Installer {
 		Path mods = mcDir.resolve("mods");
 		Files.createDirectories(mods);
 		log.accept("");
-		log.accept("Installed. In your launcher, pick the version \"" + id + "\".");
+		log.accept(InstallerText.installed(id));
 		log.accept(InstallerText.modsFolder(mods, id));
 		return id;
 	}
@@ -375,7 +375,7 @@ public final class Installer {
 			}
 			written.add(libraryEntry(lib.coordinate, lib.path, dest));
 		}
-		log.accept("staged " + written.size() + " Forbric and kernel-dependency jar(s) into " + libraries);
+		log.accept(InstallerText.stagedBundledJars(written.size(), libraries));
 		return written;
 	}
 
@@ -396,15 +396,15 @@ public final class Installer {
 	Map<String, Path> obtainGameArtifacts(Path mcDir, String mcVersion, Path artifactDir, Path explicitJdk)
 			throws IOException {
 		if (artifactDir != null) {
-			log.accept("Built artifacts: using the game files in " + artifactDir + " instead of building them");
+			log.accept(InstallerText.usingSuppliedArtifacts(artifactDir));
 			GameArtifacts supplied = GameArtifacts.locate(mcVersion, artifactDir);
 			Map<String, Path> found = supplied.all();
-			for (Map.Entry<String, Path> e : found.entrySet()) log.accept("  using " + e.getValue());
+			for (Map.Entry<String, Path> e : found.entrySet()) log.accept(InstallerText.usingArtifactFile(e.getValue()));
 			// Content before links: the link check cannot tell a real base from any jar that refers to nothing
 			// outside itself, and that is how #13 installed three unrelated jars "successfully".
 			supplied.verifyContents(mcVersion);
-			log.accept("  each file holds what its name says");
-			JdkLocator.Jvm jvm = JdkLocator.locate(mcDir, explicitJdk, line -> log.accept("link-check JVM: " + line));
+			log.accept(InstallerText.suppliedArtifactsVerified());
+			JdkLocator.Jvm jvm = JdkLocator.locate(mcDir, explicitJdk, line -> log.accept(InstallerText.linkCheckJvm(line)));
 			try {
 				new LinkCheckTool(mcDir.resolve(".forbric-build").resolve("tools"), log).linkCheck(jvm,
 						found.get(ArtifactBuilder.BASE), found.get(ArtifactBuilder.NEOFORGE_RUNTIME));
@@ -412,14 +412,12 @@ public final class Installer {
 				// Each file is the right kind of file, or the content check would have said so; together they still
 				// do not make one game — one of them damaged, or the two from different builds. This used to
 				// reach the player as the link checker's own output, a stack trace with no way out in it.
-				throw new IOException("Built artifacts: the files in " + artifactDir + " do not fit together: each"
-						+ " is the right kind of file, but the link check of the two failed (one may be damaged, or"
-						+ " they come from different builds).\n" + GameArtifacts.LEAVE_EMPTY + "\n"
-						+ doNotLink.getMessage(), doNotLink);
+				throw new IOException(InstallerText.suppliedArtifactsDoNotFit(artifactDir, doNotLink.getMessage()),
+						doNotLink);
 			}
 			return found;
 		}
-		JdkLocator.Jvm jvm = JdkLocator.locate(mcDir, explicitJdk, line -> log.accept("build JVM: " + line));
+		JdkLocator.Jvm jvm = JdkLocator.locate(mcDir, explicitJdk, line -> log.accept(InstallerText.buildJvm(line)));
 		return new ArtifactBuilder(log).build(mcDir, mcVersion, jvm);
 	}
 
@@ -438,7 +436,7 @@ public final class Installer {
 			Files.copy(found.getValue(), dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
 			written.add(libraryEntry(coordinate, path, dest));
 		}
-		log.accept("staged " + written.size() + " game artifact(s) built on this machine");
+		log.accept(InstallerText.stagedGameArtifacts(written.size()));
 		return written;
 	}
 
@@ -463,7 +461,7 @@ public final class Installer {
 		Path dir = versions.resolve(mcVersion);
 		Path json = dir.resolve(mcVersion + ".json");
 		if (!Files.isRegularFile(json) || !Files.isRegularFile(dir.resolve(mcVersion + ".jar"))) {
-			log.accept("base version " + mcVersion + " is missing — downloading it from Mojang");
+			log.accept(InstallerText.downloadingBaseVersion(mcVersion));
 			new MojangDownloader(log).downloadClient(mcVersion, dir);
 		}
 		try {

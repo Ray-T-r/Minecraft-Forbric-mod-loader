@@ -94,6 +94,15 @@ final class Pins {
 	 */
 	static final String NFRT_RESULT = "gameJarNoRecomp";
 
+	/**
+	 * Expected SHA-1 of the game base produced by {@link #NFRT} {@link #NFRT_RESULT} for {@link #NEOFORGE}.
+	 *
+	 * <p>The in-process fallback ({@link NeoFormInProcess}) checks its output against this digest and refuses any
+	 * mismatch, so a build that diverges from NFRT's own output can never be staged. Updated together with
+	 * {@code BaseCoordinatePinTest}.
+	 */
+	static final String BASE_SHA1 = "67bbf24f850965e5943a1bfe0295ecb701d4465b";
+
 	/** The NeoForge artifact NFRT is pointed at. The bare coordinate does not exist on the Maven. */
 	static String neoforgeUserdevCoordinate() {
 		return "net.neoforged:neoforge:" + NEOFORGE + ":userdev";

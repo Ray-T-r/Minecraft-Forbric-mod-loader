@@ -89,8 +89,13 @@ final class NfrtRunner {
 	 */
 	ArtifactResult run(JdkLocator.Jvm jvm, Path mcDir, Path outJar, String coordinate, String mcVersion,
 			Path serverJar) throws IOException {
+		return run(jvm, mcDir, outJar, coordinate, mcVersion, serverJar, null);
+	}
+
+	ArtifactResult run(JdkLocator.Jvm jvm, Path mcDir, Path outJar, String coordinate, String mcVersion,
+			Path serverJar, Path userdevJar) throws IOException {
 		if (BuildStamp.isFresh(outJar)) {
-			log.accept("[neoform] up-to-date: " + outJar.getFileName());
+			log.accept(InstallerText.neoformUpToDate(outJar.getFileName().toString()));
 			return new ArtifactResult(coordinate, outJar, Util.sha1(outJar), Files.size(outJar));
 		}
 		Files.createDirectories(outJar.getParent());
@@ -119,8 +124,18 @@ final class NfrtRunner {
 				"--disable-cache-maintenance",
 				"--write-result=" + Pins.NFRT_RESULT + ":" + outJar));
 
-		log.accept("[neoform] building NeoForge's patched Minecraft (" + Pins.NFRT_RESULT + ") …");
-		List<String> tail = runAndCapture(cmd);
+		log.accept(InstallerText.neoformBuilding(Pins.NFRT_RESULT));
+		List<String> tail;
+		try {
+			tail = runAndCapture(cmd);
+		} catch (ToolProcess.StartFailedException cannotFork) {
+			String reason = cannotFork.getMessage() != null ? cannotFork.getMessage() : String.valueOf(cannotFork.getCause());
+			log.accept(InstallerText.neoformInProcess(reason));
+			Path clientJar = mcDir.resolve("versions").resolve(mcVersion).resolve(mcVersion + ".jar");
+			new NeoFormInProcess(http, nfrtHome.resolve("artifacts"), workDir, tool, log)
+					.build(clientJar, serverJar, userdevJar, outJar);
+			tail = List.of();
+		}
 
 		if (!Files.isRegularFile(outJar) || Files.size(outJar) == 0) {
 			String available = tail.stream().filter(l -> l.contains("Available results:")).findFirst().orElse(null);
@@ -141,7 +156,7 @@ final class NfrtRunner {
 		}
 
 		long size = Files.size(outJar);
-		log.accept("[neoform] wrote " + outJar.getFileName() + " (" + (size / (1024 * 1024)) + " MB)");
+		log.accept(InstallerText.neoformWrote(outJar.getFileName().toString(), size / (1024 * 1024)));
 		BuildStamp.write(outJar);
 		return new ArtifactResult(coordinate, outJar, Util.sha1(outJar), size);
 	}
@@ -177,10 +192,9 @@ final class NfrtRunner {
 			if (Files.isRegularFile(target) && Files.size(target) > 0) return;
 			Files.createDirectories(artifacts);
 			Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING);
-			log.accept("[neoform] seeded " + name + " from " + source.getFileName()
-					+ " — NFRT would otherwise download it again");
+			log.accept(InstallerText.neoformSeeded(name, source.getFileName().toString()));
 		} catch (IOException | RuntimeException notSeeded) {
-			log.accept("[neoform] could not seed " + name + " (" + notSeeded + ") — NFRT will fetch it");
+			log.accept(InstallerText.neoformCouldNotSeed(name, String.valueOf(notSeeded)));
 		}
 	}
 
@@ -202,7 +216,12 @@ final class NfrtRunner {
 	 */
 	private List<String> runAndCapture(List<String> cmd) throws IOException {
 		ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
-		Process p = pb.start();
+		Process p;
+		try {
+			p = pb.start();
+		} catch (IOException startFailed) {
+			throw new ToolProcess.StartFailedException(startFailed);
+		}
 		List<String> tail = new ArrayList<>();
 		try (BufferedReader r = new BufferedReader(
 				new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {

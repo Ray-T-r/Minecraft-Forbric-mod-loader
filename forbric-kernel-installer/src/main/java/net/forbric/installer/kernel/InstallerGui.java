@@ -47,13 +47,13 @@ import javax.swing.WindowConstants;
 final class InstallerGui {
 	static final String DEFAULT_VERSION = "26.2";
 
-	private final JFrame frame = new JFrame("Forbric Installer");
+	private final JFrame frame = new JFrame(InstallerText.windowTitle());
 	private final JComboBox<String> gameVersion = new JComboBox<>(new String[] {DEFAULT_VERSION});
 	private final JComboBox<String> loaderVersion = new JComboBox<>(new String[] {loaderVersion()});
 	private final JTextField directory = new JTextField(Util.defaultMinecraftDir().toString());
 	private final JTextField artifacts = new JTextField();
 	private final JTextArea log = new JTextArea(12, 64);
-	private final JButton install = new JButton("Install");
+	private final JButton install = new JButton(InstallerText.installButton());
 
 	private InstallerGui() {
 	}
@@ -101,9 +101,7 @@ final class InstallerGui {
 		// holding them", from before the installer could build them itself. A player read that as "supply three
 		// files", filled Built artifacts with unrelated jars, and got a game that died on its first NeoForge class
 		// (#13). The one thing a player has to choose is the game directory, so that is all this asks for.
-		JTextArea intro = new JTextArea("Installs a version your usual launcher can start. Choose your game "
-				+ "directory and press Install: everything else is downloaded and built on this computer while it "
-				+ "installs. Leave \"Built artifacts\" empty; it is only for developers.");
+		JTextArea intro = new JTextArea(InstallerText.windowIntro());
 		intro.setEditable(false);
 		intro.setLineWrap(true);
 		intro.setWrapStyleWord(true);
@@ -124,14 +122,12 @@ final class InstallerGui {
 		c.anchor = GridBagConstraints.LINE_START;
 
 		int row = 0;
-		addRow(panel, c, row++, "Game version", gameVersion, null);
-		addRow(panel, c, row++, "Loader version", loaderVersion, null);
-		addRow(panel, c, row++, "Game directory", directory, this::chooseDirectory);
+		addRow(panel, c, row++, InstallerText.fieldGameVersion(), gameVersion, null);
+		addRow(panel, c, row++, InstallerText.fieldLoaderVersion(), loaderVersion, null);
+		addRow(panel, c, row++, InstallerText.fieldGameDirectory(), directory, this::chooseDirectory);
 		// Said on the label itself, not only in a tooltip: a tooltip is what nobody hovers over before typing.
-		addRow(panel, c, row, "Built artifacts (leave empty)", artifacts, this::chooseArtifacts,
-				"<html>Leave this empty: the installer downloads and builds the game files it needs.<br>"
-						+ "Only for developers who already built NeoForge's patched game and the NeoForge<br>"
-						+ "runtime for Forbric, to skip that build.</html>");
+		addRow(panel, c, row, InstallerText.fieldBuiltArtifactsLabel(), artifacts, this::chooseArtifacts,
+				InstallerText.fieldBuiltArtifactsTooltip());
 		return panel;
 	}
 
@@ -162,7 +158,7 @@ final class InstallerGui {
 		c.weightx = 0;
 		c.fill = GridBagConstraints.NONE;
 		if (browse != null) {
-			JButton button = new JButton("Browse…");
+			JButton button = new JButton(InstallerText.browseButton());
 			button.addActionListener(e -> browse.run());
 			panel.add(button, c);
 		} else {
@@ -188,11 +184,11 @@ final class InstallerGui {
 	}
 
 	private void chooseDirectory() {
-		choose(directory, "Choose the Minecraft directory");
+		choose(directory, InstallerText.chooseMinecraftDirTitle());
 	}
 
 	private void chooseArtifacts() {
-		choose(artifacts, "Developers only: the directory holding NeoForge's patched game and the NeoForge runtime you built");
+		choose(artifacts, InstallerText.chooseArtifactsDirTitle());
 	}
 
 	private void choose(JTextField field, String title) {
@@ -237,23 +233,22 @@ final class InstallerGui {
 	 */
 	static void installFromFields(String mcVersion, String dirText, String artifactText, Consumer<String> log) {
 		try {
-			Path dir = fieldPath("Game directory", dirText);
+			Path dir = fieldPath(InstallerText.fieldGameDirectory(), dirText);
 			if (dir == null) {
-				throw new IOException("Game directory is empty. Choose the folder your launcher keeps the game in"
-						+ " (usually called .minecraft), then press Install again.");
+				throw new IOException(InstallerText.emptyGameDirectory());
 			}
-			Path artifactDir = fieldPath("Built artifacts", artifactText);
+			Path artifactDir = fieldPath(InstallerText.fieldBuiltArtifacts(), artifactText);
 			// The window needs the release for exactly the reason the CLI does: a slim installer carries no
 			// jars, and without a source for them the only thing the button can do is fail.
 			RemoteSource remote = RemoteSource.create(new Http(log), log, null, null, false);
 			new Installer(log).install(dir, mcVersion, artifactDir, null, remote);
 		} catch (Exception e) {
 			log.accept("");
-			log.accept("Install failed: " + (e.getMessage() == null ? e.toString() : e.getMessage()));
+			log.accept(InstallerText.installFailed(e.getMessage() == null ? e.toString() : e.getMessage()));
 		} catch (Error e) {
 			// Not left to the thread's default handler either: that is stderr too.
 			log.accept("");
-			log.accept("Install failed: " + e);
+			log.accept(InstallerText.installFailed(e.toString()));
 		}
 	}
 
@@ -270,8 +265,7 @@ final class InstallerGui {
 		try {
 			return Util.path(raw).toAbsolutePath();
 		} catch (InvalidPathException e) {
-			throw new IOException(field + ": \"" + raw + "\" is not a folder path this computer accepts ("
-					+ e.getReason() + "). Choose the folder with Browse… instead of typing it.");
+			throw new IOException(InstallerText.invalidFolderPath(field, raw, e.getReason()));
 		}
 	}
 

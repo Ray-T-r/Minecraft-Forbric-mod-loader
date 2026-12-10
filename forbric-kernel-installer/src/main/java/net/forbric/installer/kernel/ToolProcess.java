@@ -50,6 +50,26 @@ final class ToolProcess {
 	}
 
 	/**
+	 * Thrown when {@link ProcessBuilder#start()} itself throws {@link IOException} — no child process started at all
+	 * (e.g. {@code EACCES}/{@code EPERM} or a fork-denying sandbox). Distinct from a child that started and later
+	 * failed or exited non-zero, so callers can trigger an in-process fallback on this structural condition alone.
+	 */
+	static final class StartFailedException extends IOException {
+		StartFailedException(IOException cause) {
+			super(firstLine(cause), cause);
+		}
+	}
+
+	/** First non-blank line of an exception's message, so multi-line JDK 25 {@code posix_spawn} hints stay one line. */
+	static String firstLine(Throwable t) {
+		String msg = t.getMessage();
+		if (msg == null || msg.isBlank()) return t.toString();
+		int nl = msg.indexOf('\n');
+		String line = (nl >= 0 ? msg.substring(0, nl) : msg).trim();
+		return line.isEmpty() ? t.toString() : line;
+	}
+
+	/**
 	 * Runs {@code cmd}, collecting the last 40 output lines into {@code tail}, and RETURNS the exit code instead
 	 * of throwing on it.
 	 *
@@ -59,7 +79,12 @@ final class ToolProcess {
 	int exec(List<String> cmd, String label, List<String> tail) throws IOException {
 		log.accept(prefix + " " + label + " …");
 		ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
-		Process p = pb.start();
+		Process p;
+		try {
+			p = pb.start();
+		} catch (IOException startFailed) {
+			throw new StartFailedException(startFailed);
+		}
 		try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
 			String line;
 			while ((line = r.readLine()) != null) {

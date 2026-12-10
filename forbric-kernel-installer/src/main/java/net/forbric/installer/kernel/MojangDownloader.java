@@ -98,8 +98,7 @@ final class MojangDownloader {
 			long clientSize = client.get("size") instanceof Number ? ((Number) client.get("size")).longValue() : -1L;
 
 			// C) Client jar → stream to a temp, verify size + sha1.
-			log.accept("downloading " + mcVersion + ".jar ("
-					+ (clientSize > 0 ? (clientSize / (1024 * 1024)) + " MB" : "size unknown") + ") …");
+			log.accept(InstallerText.downloadingClientJar(mcVersion, clientSize));
 			http.downloadToFile(clientUrl, jarPart);
 			long got = Files.size(jarPart);
 			if (clientSize >= 0 && got != clientSize) {
@@ -145,7 +144,7 @@ final class MojangDownloader {
 		}
 		Files.createDirectories(dest.getParent());
 		Path part = dest.resolveSibling(dest.getFileName() + ".part");
-		log.accept("[neoform] downloading the " + mcVersion + " server jar …");
+		log.accept(InstallerText.neoformDownloadingServer(mcVersion));
 		try {
 			http.downloadToFile(url, part);
 			if (sha1 != null) verifySha1(part, sha1, mcVersion + " server.jar");

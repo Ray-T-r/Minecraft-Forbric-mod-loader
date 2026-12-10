@@ -70,14 +70,14 @@ final class NeoForgeRuntimeBuilder {
 	ArtifactResult build(List<String> configLibraries) throws IOException {
 		String coordinate = nfa.runtimeCoordinate();
 		if (BuildStamp.isFresh(outJar)) {
-			log.accept("[neoforge-runtime] up-to-date: " + outJar.getFileName());
+			log.accept(InstallerText.neoforgeRuntimeUpToDate(outJar.getFileName().toString()));
 			return new ArtifactResult(coordinate, outJar, Util.sha1(outJar), Files.size(outJar));
 		}
 		Files.createDirectories(dlDir);
 		Files.createDirectories(outJar.getParent());
 
 		Map<String, Path> inputs = inputFiles(nfa, dlDir, configLibraries);
-		log.accept("[neoforge-runtime] fetching " + inputs.size() + " NeoForge runtime artifacts …");
+		log.accept(InstallerText.neoforgeRuntimeFetching(inputs.size()));
 		List<Path> jars = new ArrayList<>();
 		for (Map.Entry<String, Path> input : inputs.entrySet()) {
 			String coord = input.getKey();
@@ -85,12 +85,12 @@ final class NeoForgeRuntimeBuilder {
 			jars.add(input.getValue());
 		}
 
-		log.accept("[neoforge-runtime] merging universal + " + (jars.size() - 1) + " libs → " + outJar.getFileName());
+		log.accept(InstallerText.neoforgeRuntimeMerging(jars.size() - 1, outJar.getFileName().toString()));
 		mergeInto(jars);
 
 		String sha1 = Util.sha1(outJar);
 		long size = Files.size(outJar);
-		log.accept("[neoforge-runtime] wrote " + outJar.getFileName() + " (" + (size / (1024 * 1024)) + " MB)");
+		log.accept(InstallerText.neoforgeRuntimeWrote(outJar.getFileName().toString(), size / (1024 * 1024)));
 		BuildStamp.write(outJar);
 		return new ArtifactResult(coordinate, outJar, sha1, size);
 	}

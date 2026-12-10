@@ -77,34 +77,36 @@ final class Doctor {
 	 * @param artifactDir where prebuilt game artifacts may already be, or null
 	 */
 	Report examine(Path mcDir, Path explicitJdk, Path artifactDir) {
-		log.accept("Forbric installer — toolchain check");
+		log.accept(InstallerText.doctorTitle());
 		log.accept("");
 
-		log.accept("platform      : " + System.getProperty("os.name") + " " + System.getProperty("os.arch"));
-		log.accept("this JVM      : Java " + Runtime.version() + "  (" + System.getProperty("java.home") + ")");
+		log.accept(InstallerText.doctorPlatform(System.getProperty("os.name"), System.getProperty("os.arch")));
+		log.accept(InstallerText.doctorThisJvm(Runtime.version(), System.getProperty("java.home")));
 
 		boolean mcDirExists = Files.isDirectory(mcDir);
-		log.accept("minecraft dir : " + mcDir + (mcDirExists ? "" : "   [not found]"));
+		log.accept(InstallerText.doctorMinecraftDir(mcDir, mcDirExists));
 
 		Path baseJson = mcDir.resolve("versions").resolve(Pins.MINECRAFT).resolve(Pins.MINECRAFT + ".json");
 		boolean baseInstalled = Files.isRegularFile(baseJson);
-		log.accept("base " + Pins.MINECRAFT + "     : "
-				+ (baseInstalled ? "installed" : "not installed — the installer will fetch it from Mojang"));
+		log.accept(InstallerText.doctorBaseVersion(Pins.MINECRAFT, baseInstalled));
 
 		log.accept("");
-		log.accept("pins          : " + Pins.stamp());
+		log.accept(InstallerText.doctorPins(Pins.stamp()));
 
 		// Report every launcher runtime found, not just the JVM chosen: on most machines the installer's own JVM
 		// is new enough and wins outright, so this is the only place the launcher-only path gets exercised.
 		log.accept("");
 		java.util.List<Path> launcherJvms = JdkLocator.launcherRuntimes(mcDir);
 		if (launcherJvms.isEmpty()) {
-			log.accept("launcher JVMs : none found under any runtime/ directory");
+			log.accept(InstallerText.doctorLauncherJvmsNone());
 		} else {
-			log.accept("launcher JVMs : " + launcherJvms.size() + " found");
+			log.accept(InstallerText.doctorLauncherJvmsFound(launcherJvms.size()));
 			for (Path candidate : launcherJvms) {
-				int feature = JdkLocator.probeFeature(candidate);
-				log.accept("    " + (feature < 0 ? "unusable" : "Java " + feature) + "  " + candidate);
+				JdkLocator.ProbeResult probe = JdkLocator.probe(candidate);
+				String state = probe.usable() ? "Java " + probe.feature()
+						: !probe.started() ? InstallerText.doctorProbeCannotStartChild(probe.startFailure())
+						: InstallerText.doctorProbeUnusable();
+				log.accept("    " + state + "  " + candidate);
 			}
 		}
 
@@ -112,10 +114,10 @@ final class Doctor {
 		JdkLocator.Jvm jvm = null;
 		String problem = null;
 		try {
-			jvm = JdkLocator.locate(mcDir, explicitJdk, line -> log.accept("build JVM     : " + line));
+			jvm = JdkLocator.locate(mcDir, explicitJdk, line -> log.accept(InstallerText.doctorBuildJvm(line)));
 		} catch (IOException noJvm) {
 			problem = noJvm.getMessage();
-			log.accept("build JVM     : NONE USABLE");
+			log.accept(InstallerText.doctorBuildJvmNone());
 		}
 
 		// Supplied artifacts replace the whole build, so say plainly which ones are here — and judge them the way an
@@ -139,40 +141,41 @@ final class Doctor {
 			artifacts.put(coordinate, located.containsKey(coordinate));
 		}
 		log.accept("");
-		log.accept("game artifacts: " + (artifactDir == null ? "none supplied (--artifacts), they will be built"
-				: "looking in " + artifactDir));
+		log.accept(InstallerText.doctorGameArtifacts(artifactDir));
 		for (Map.Entry<String, Boolean> e : artifacts.entrySet()) {
-			String state = !e.getValue() ? (artifactDir == null ? "to build" : "missing")
-					: wrong.containsKey(e.getKey()) ? "WRONG FILE" : "present";
+			String state = !e.getValue()
+					? (artifactDir == null ? InstallerText.doctorArtifactStateToBuild()
+							: InstallerText.doctorArtifactStateMissing())
+					: wrong.containsKey(e.getKey()) ? InstallerText.doctorArtifactStateWrong()
+					: InstallerText.doctorArtifactStatePresent();
 			log.accept("    " + state + "  " + e.getKey());
 		}
 
 		boolean allPresent = artifacts.values().stream().allMatch(Boolean::booleanValue);
 		if (artifactDir == null) {
 			log.accept("");
-			log.accept("disk          : about " + PEAK_MB + " MB at peak, about " + RESIDENT_MB
-					+ " MB kept afterwards");
+			log.accept(InstallerText.doctorDiskCold(PEAK_MB, RESIDENT_MB));
 		} else if (allPresent && artifactProblem == null) {
 			log.accept("");
-			log.accept("disk          : nothing to build — both artifacts are already here");
+			log.accept(InstallerText.doctorDiskSupplied());
 		}
 
 		log.accept("");
 		if (artifactProblem != null) {
-			log.accept("RESULT: an install would refuse the supplied game artifacts.");
+			log.accept(InstallerText.doctorResultRefuseArtifacts());
 			log.accept(artifactProblem);
 		}
 		// Said after an artifact refusal too: otherwise fixing the artifacts just uncovers this on the next run.
 		if (problem != null) {
 			if (artifactProblem != null) log.accept("");
-			log.accept((artifactProblem == null ? "RESULT: " : "ALSO: ") + (artifactDir == null
-					? "this machine cannot build the game artifacts yet."
-					: "this machine has no usable Java to link-check the supplied game artifacts with."));
+			String prefix = artifactProblem == null ? "RESULT: " : "ALSO: ";
+			log.accept(artifactDir == null ? InstallerText.doctorResultNoBuildJvm(prefix)
+					: InstallerText.doctorResultNoLinkCheckJvm(prefix));
 			log.accept(problem);
 		}
 		if (artifactProblem == null && problem == null) {
-			log.accept(allPresent ? "RESULT: ready to install, with no build needed."
-					: "RESULT: ready to install; the game artifacts will be built here first.");
+			log.accept(allPresent ? InstallerText.doctorResultReadyNoBuild()
+					: InstallerText.doctorResultReadyToBuild());
 		}
 		if (problem == null) problem = artifactProblem;
 		return new Report(mcDir, mcDirExists, baseInstalled, jvm, problem, artifacts);

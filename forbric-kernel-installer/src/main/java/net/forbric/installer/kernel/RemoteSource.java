@@ -129,11 +129,7 @@ final class RemoteSource {
 
 	/** Human-readable description of where this source points, for the install log. */
 	String describe() {
-		StringBuilder sb = new StringBuilder();
-		sb.append(tag != null ? tag : "latest");
-		sb.append(manifestSha256 != null ? " (manifest pinned)" : " (manifest UNPINNED)");
-		if (mirror != null) sb.append(" via ").append(mirror);
-		return sb.toString();
+		return InstallerText.remoteDescribe(tag, manifestSha256 != null, mirror);
 	}
 
 	/**
@@ -144,7 +140,7 @@ final class RemoteSource {
 	 */
 	String manifestJson() throws IOException {
 		String url = github(assetBase + MANIFEST_ASSET);
-		log.accept("fetching manifest  " + url);
+		log.accept(InstallerText.remoteFetchingManifest(url));
 		byte[] body = http.getBytes(url);
 		String actual = sha256(body);
 		if (manifestSha256 != null) {
@@ -155,8 +151,7 @@ final class RemoteSource {
 						+ " tampered with.");
 			}
 		} else {
-			log.accept("WARNING: this installer carries no manifest digest, so the release is trusted on"
-					+ " HTTPS alone. A release-built installer pins it.");
+			log.accept(InstallerText.remoteUnpinnedWarning());
 		}
 		return new String(body, StandardCharsets.UTF_8);
 	}
@@ -168,7 +163,7 @@ final class RemoteSource {
 	 */
 	void fetchInto(Installer.Lib lib, Path dest) throws IOException {
 		if (lib.sha1 != null && Files.isRegularFile(dest) && lib.sha1.equalsIgnoreCase(Util.sha1(dest))) {
-			log.accept("cached  " + lib.coordinate);
+			log.accept(InstallerText.remoteCached(lib.coordinate));
 			return;
 		}
 
@@ -196,7 +191,7 @@ final class RemoteSource {
 			}
 			if (first != null) {
 				if (fallback == null) throw first;
-				log.accept("  " + primary + " failed (" + first.getMessage() + "), trying the release asset");
+				log.accept(InstallerText.remoteFallbackAfterError(primary, first.getMessage()));
 				http.downloadToFile(fallback, part);
 			}
 
@@ -208,7 +203,7 @@ final class RemoteSource {
 					throw new IOException("sha1 mismatch downloading " + lib.coordinate + " from " + primary
 							+ " (manifest " + lib.sha1 + " vs downloaded " + Util.sha1(part) + ")");
 				}
-				log.accept("  " + primary + " returned the wrong bytes, trying the release asset");
+				log.accept(InstallerText.remoteFallbackWrongBytes(primary));
 				http.downloadToFile(fallback, part);
 				String retried = Util.sha1(part);
 				if (!lib.sha1.equalsIgnoreCase(retried)) {

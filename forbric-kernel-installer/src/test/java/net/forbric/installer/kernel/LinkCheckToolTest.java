@@ -17,6 +17,17 @@ import javax.tools.ToolProvider;
  */
 public final class LinkCheckToolTest {
 	public static void main(String[] args) throws Exception {
+		String savedLang = System.getProperty("forbric.dialogLanguage");
+		System.setProperty("forbric.dialogLanguage", "en");
+		try {
+			run(args);
+		} finally {
+			if (savedLang == null) System.clearProperty("forbric.dialogLanguage");
+			else System.setProperty("forbric.dialogLanguage", savedLang);
+		}
+	}
+
+	private static void run(String[] args) throws Exception {
 		Path work = Path.of(args[0]);
 		Path source = Files.createDirectories(work.resolve("src/game"));
 		Path classes = Files.createDirectories(work.resolve("classes"));

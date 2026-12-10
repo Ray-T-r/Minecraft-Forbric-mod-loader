@@ -61,7 +61,7 @@ public final class Main {
 		// --headless flag, because there is no combination of arguments it could change the meaning of.
 		if (args.length == 0) {
 			if (java.awt.GraphicsEnvironment.isHeadless()) {
-				System.err.println("no display available, and no arguments given");
+				System.err.println(InstallerText.noDisplay());
 				usage(System.err);
 				System.exit(2);
 			}
@@ -93,7 +93,7 @@ public final class Main {
 					return;
 				}
 				default -> {
-					System.err.println("unknown option: " + args[i]);
+					System.err.println(InstallerText.unknownOption(args[i]));
 					usage(System.err);
 					System.exit(2);
 				}
@@ -106,7 +106,7 @@ public final class Main {
 			System.exit(new Doctor(System.out::println).examine(target, jdk, artifacts).ok() ? 0 : 1);
 		}
 		if (dir == null) {
-			System.err.println("--dir is required when running without a window");
+			System.err.println(InstallerText.dirRequired());
 			usage(System.err);
 			System.exit(2);
 		}
@@ -116,19 +116,18 @@ public final class Main {
 				: RemoteSource.create(new Http(System.out::println), System.out::println, releaseTag, mirror,
 						forceRemote);
 		if (remote == null && !Installer.hasBundledManifest()) {
-			System.err.println("this installer carries no jars and --offline forbids fetching them from the"
-					+ " release; drop --offline, or use an installer built with its payload");
+			System.err.println(InstallerText.slimOfflineRefused());
 			System.exit(2);
 		}
-		System.out.println("Forbric installer");
-		System.out.println("  minecraft dir : " + dir);
-		System.out.println("  game version  : " + mcVersion);
-		System.out.println("  Forbric jars  : " + describeSource(remote, forceRemote));
+		System.out.println(InstallerText.cliHeader());
+		System.out.println(InstallerText.cliMinecraftDir(dir));
+		System.out.println(InstallerText.cliGameVersion(mcVersion));
+		System.out.println(InstallerText.cliForbricJars(describeSource(remote, forceRemote)));
 		System.out.println();
 		try {
 			new Installer(System.out::println).install(dir, mcVersion, artifacts, jdk, remote);
 		} catch (Exception e) {
-			System.err.println("install failed: " + e.getMessage());
+			System.err.println(InstallerText.cliInstallFailed(e.getMessage()));
 			System.exit(1);
 		}
 	}
@@ -136,35 +135,20 @@ public final class Main {
 	/** Says where Forbric's own jars will come from, before any of them is fetched. */
 	private static String describeSource(RemoteSource remote, boolean forceRemote) {
 		boolean bundled = Installer.hasBundledManifest();
-		if (remote == null) return "bundled (offline)";
-		if (forceRemote || !bundled) return "GitHub release " + remote.describe();
-		return "bundled (release " + remote.describe() + " as fallback)";
+		if (remote == null) return InstallerText.sourceBundledOffline();
+		if (forceRemote || !bundled) return InstallerText.sourceGitHubRelease(remote.describe());
+		return InstallerText.sourceBundledWithFallback(remote.describe());
 	}
 
 	private static String require(String[] args, int i, String option) {
 		if (i >= args.length) {
-			System.err.println(option + " needs a value");
+			System.err.println(InstallerText.optionNeedsValue(option));
 			System.exit(2);
 		}
 		return args[i];
 	}
 
 	private static void usage(java.io.PrintStream out) {
-		out.println("usage: java -jar forbric-kernel-installer.jar [--dir DIR [options]]");
-		out.println("       java -jar forbric-kernel-installer.jar --doctor [--dir DIR] [--jdk PATH]");
-		out.println("       with no arguments, opens the installer window");
-		out.println();
-		out.println("  --dir DIR        the Minecraft directory to install into");
-		out.println("  --mc " + Pins.MINECRAFT + "        the base version (default " + Pins.MINECRAFT + ")");
-		out.println("  --artifacts DIR  developers only: NeoForge's patched game and the NeoForge runtime you");
-		out.println("                   built, used instead of building them. Leave it out: the installer");
-		out.println("                   downloads and builds everything it needs.");
-		out.println("  --jdk PATH       a JVM (Java " + JdkLocator.MINIMUM_FEATURE
-				+ "+) to build the game artifacts with");
-		out.println("  --doctor         report whether an install would work here, and write nothing");
-		out.println("  --remote         take Forbric's jars from the release even if carried here");
-		out.println("  --release TAG    install a specific release (discards the compiled-in manifest pin)");
-		out.println("  --mirror PREFIX  a relay in front of github.com (e.g. https://ghproxy.example/)");
-		out.println("  --offline        never touch the network for Forbric's own jars");
+		for (String line : InstallerText.cliUsage()) out.println(line);
 	}
 }

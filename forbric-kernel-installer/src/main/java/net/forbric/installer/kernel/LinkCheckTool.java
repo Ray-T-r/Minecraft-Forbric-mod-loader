@@ -89,25 +89,41 @@ final class LinkCheckTool {
 	 */
 	void linkCheck(JdkLocator.Jvm jvm, Path base, Path neoRuntime) throws IOException {
 		Path tools = unpackTools();
-		check(jvm, tools, base, base, neoRuntime, "references into the game base");
-		check(jvm, tools, neoRuntime, base, neoRuntime, "references into the NeoForge runtime");
+		check(jvm, tools, base, base, neoRuntime, true);
+		check(jvm, tools, neoRuntime, base, neoRuntime, false);
 	}
 
 	/** One run of the checker over both jars, judging the references whose owner is a class of {@code judged}. */
-	private void check(JdkLocator.Jvm jvm, Path tools, Path judged, Path base, Path neoRuntime, String what)
+	private void check(JdkLocator.Jvm jvm, Path tools, Path judged, Path base, Path neoRuntime, boolean judgingBase)
 			throws IOException {
+		String what = judgingBase ? "references into the game base" : "references into the NeoForge runtime";
+		List<String> toolArgs = List.of("--judge", judged.toString(), base.toString(), neoRuntime.toString());
+		List<String> cmd = new ArrayList<>();
+		cmd.add(jvm.javaBin().toString());
+		cmd.add("-cp");
+		cmd.add(tools.toString());
+		cmd.add(LINK_CHECK_MAIN);
+		cmd.addAll(toolArgs);
+
 		List<String> tail = new ArrayList<>();
-		int code = exec.exec(List.of(
-				jvm.javaBin().toString(),
-				"-cp", tools.toString(), LINK_CHECK_MAIN,
-				"--judge", judged.toString(), base.toString(), neoRuntime.toString()),
-				"link-checking the game base and the NeoForge runtime: " + what, tail);
+		int code;
+		try {
+			code = exec.exec(cmd, InstallerText.linkCheckLabel(judgingBase), tail);
+		} catch (ToolProcess.StartFailedException cannotFork) {
+			String reason = cannotFork.getMessage() != null ? cannotFork.getMessage() : String.valueOf(cannotFork.getCause());
+			log.accept(InstallerText.linkCheckInProcess(reason));
+			tail.clear();
+			code = InProcessJavaTool.runWithStreams(tools, LINK_CHECK_MAIN, "run", toolArgs, line -> {
+				tail.add(line);
+				if (tail.size() > 40) tail.remove(0);
+			});
+		}
 		String summary = tail.stream()
 				.filter(l -> l.contains("dangling references:"))
 				.reduce((a, b) -> b)
 				.orElse("[link-check] produced no summary line (exit " + code + ")")
 				.strip();
-		log.accept(summary);
+		log.accept(InstallerText.linkCheckSummaryForLog(summary, code));
 		if (!passed(code, summary)) {
 			throw new Failed("the game base and the NeoForge runtime do not link (" + what + ", exit " + code + "):\n"
 					+ String.join("\n", tail));

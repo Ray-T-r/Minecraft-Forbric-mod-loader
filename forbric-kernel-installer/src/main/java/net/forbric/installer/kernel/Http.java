@@ -122,8 +122,7 @@ final class Http {
 				// A server that answered is not going to answer differently; only retry transport failures.
 				if (e.getMessage() != null && e.getMessage().startsWith("HTTP ")) throw e;
 				if (attempt == ATTEMPTS) break;
-				info(PROGRESS + "  " + fileName(url) + "  " + brief(e)
-						+ " - retrying (" + (attempt + 1) + "/" + ATTEMPTS + ")");
+				info(PROGRESS + InstallerText.httpRetrying(fileName(url), brief(e), attempt + 1, ATTEMPTS));
 				sleepBackoff(attempt);
 			}
 		}
@@ -212,8 +211,7 @@ final class Http {
 				last = e;
 				deleteQuietly(dest);
 				if (attempt == ATTEMPTS) break;
-				info(PROGRESS + "  " + fileName(url) + "  " + brief(e)
-						+ " - retrying (" + (attempt + 1) + "/" + ATTEMPTS + ")");
+				info(PROGRESS + InstallerText.httpRetrying(fileName(url), brief(e), attempt + 1, ATTEMPTS));
 				sleepBackoff(attempt);
 			}
 		}
@@ -222,7 +220,7 @@ final class Http {
 
 	private int streamOnce(String url, Path dest) throws IOException {
 		String name = fileName(url);
-		info(PROGRESS + "  " + name + "  connecting...");
+		info(PROGRESS + InstallerText.httpConnecting(name));
 		HttpResponse<InputStream> r = send(request(url).build(),
 				HttpResponse.BodyHandlers.ofInputStream());
 		long done = 0;

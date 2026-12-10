@@ -171,24 +171,21 @@ final class GameArtifacts {
 	IOException refusal(Map<String, String> problems) {
 		List<String> lines = new ArrayList<>();
 		if (!missing.isEmpty()) {
-			lines.add("Built artifacts: cannot find " + String.join(", ", missing) + " in " + dir + ".");
+			lines.add(InstallerText.suppliedMissingFiles(String.join(", ", missing), dir));
 		}
 		if (!problems.isEmpty()) {
-			lines.add("Built artifacts: " + (problems.size() == 1 ? "this file is" : "these files are")
-					+ " not the game files Forbric needs.");
+			lines.add(InstallerText.suppliedWrongFilesHeader(problems.size()));
 			for (Map.Entry<String, String> e : problems.entrySet()) {
 				lines.add("  " + found.get(e.getKey()) + "\n    " + e.getValue());
 			}
 		}
-		lines.add(LEAVE_EMPTY);
+		lines.add(InstallerText.leaveBuiltArtifactsEmpty());
 		if (!missing.isEmpty()) {
 			String oldBase = oldMergedBase();
 			if (oldBase != null) {
 				lines.add(InstallerText.oldMergedBaseInDirectory(oldBase));
 			}
-			lines.add("Developers: the directory must hold what python3 tools/dev.py prepare stages "
-					+ "(neoforge-patched/patched-mc-neoforge-<mc>.jar and neoforge-runtime/neoforge-runtime.jar), or be an "
-					+ "earlier install's .forbric-build/out.");
+			lines.add(InstallerText.suppliedDevelopersHint());
 		}
 		return new IOException(String.join("\n", lines));
 	}

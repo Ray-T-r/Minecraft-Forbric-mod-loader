@@ -21,13 +21,20 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class ServerJarTest {
 	public static void main(String[] args) throws Exception {
-		Path work = Files.createDirectories(Path.of(args[0]));
-		int checks = 0;
-		checks += freshBaseNeedsNoServerJar(work.resolve("fresh"));
-		checks += downloads(work.resolve("download"));
-		System.out.println("PASS server jar: " + checks + " checks (a cached base needs neither the jar nor the version"
-				+ " JSON, a stale one asks for the jar before NFRT; a matching copy is reused, a wrong one replaced, a"
-				+ " mismatched download leaves nothing behind)");
+		String savedLang = System.getProperty("forbric.dialogLanguage");
+		System.setProperty("forbric.dialogLanguage", "en");
+		try {
+			Path work = Files.createDirectories(Path.of(args[0]));
+			int checks = 0;
+			checks += freshBaseNeedsNoServerJar(work.resolve("fresh"));
+			checks += downloads(work.resolve("download"));
+			System.out.println("PASS server jar: " + checks + " checks (a cached base needs neither the jar nor the version"
+					+ " JSON, a stale one asks for the jar before NFRT; a matching copy is reused, a wrong one replaced, a"
+					+ " mismatched download leaves nothing behind)");
+		} finally {
+			if (savedLang == null) System.clearProperty("forbric.dialogLanguage");
+			else System.setProperty("forbric.dialogLanguage", savedLang);
+		}
 	}
 
 	/**

@@ -34,6 +34,9 @@ public final class BaseCoordinatePinTest {
 		require(RECORDED.stream().anyMatch(row -> row.subList(0, 3).equals(current)), "Pins.NFRT/NFRT_RESULT and the base"
 				+ " coordinate are " + current + ", which BaseCoordinatePinTest.RECORDED does not list: ADD a row with the"
 				+ " SHA-1 of the base this NFRT build writes (never edit an existing row), and read the next check");
+		String recordedSha1 = RECORDED.stream().filter(row -> row.subList(0, 3).equals(current)).findFirst().orElseThrow().get(3);
+		require(recordedSha1.equalsIgnoreCase(Pins.BASE_SHA1), "Pins.BASE_SHA1 (" + Pins.BASE_SHA1
+				+ ") does not match the recorded SHA-1 for " + current + " (" + recordedSha1 + ")");
 		for (List<String> row : RECORDED) {
 			require(row.size() == 4 && row.get(3).matches("[0-9a-f]{40}"), "a recorded row has no base SHA-1: " + row);
 			for (List<String> other : RECORDED) {

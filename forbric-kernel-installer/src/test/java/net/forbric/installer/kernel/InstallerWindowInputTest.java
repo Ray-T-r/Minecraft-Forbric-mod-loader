@@ -17,6 +17,17 @@ import java.util.zip.ZipOutputStream;
  */
 public final class InstallerWindowInputTest {
 	public static void main(String[] args) throws Exception {
+		String savedLang = System.getProperty("forbric.dialogLanguage");
+		System.setProperty("forbric.dialogLanguage", "en");
+		try {
+			run(args, savedLang);
+		} finally {
+			if (savedLang == null) System.clearProperty("forbric.dialogLanguage");
+			else System.setProperty("forbric.dialogLanguage", savedLang);
+		}
+	}
+
+	private static void run(String[] args, String previous) throws Exception {
 		Path work = Files.createDirectories(Path.of(args[0]).toAbsolutePath());
 		int checks = 0;
 
@@ -79,7 +90,6 @@ public final class InstallerWindowInputTest {
 		// ---- InstallerText: the window's title and the install's last line name the two ecosystems Forbric loads ----
 		// Since Stage 3 of dropping MinecraftForge the kernel refuses a MinecraftForge-only mod; telling the player
 		// that MinecraftForge mods "all go in" the mods folder would send them straight into that refusal.
-		String previous = System.getProperty("forbric.dialogLanguage");
 		try {
 			Path mods = work.resolve("mods");
 			System.setProperty("forbric.dialogLanguage", "en");

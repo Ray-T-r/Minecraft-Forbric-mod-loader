@@ -88,9 +88,9 @@ final class ArtifactBuilder {
 		}
 
 		log.accept("");
-		log.accept("Building the game artifacts. The first run downloads a few hundred megabytes and takes");
-		log.accept("several minutes; afterwards it is cached in " + build + ".");
-		log.accept("pins: " + Pins.stamp());
+		log.accept(InstallerText.buildingArtifactsIntro1());
+		log.accept(InstallerText.buildingArtifactsIntro2(build));
+		log.accept(InstallerText.pinsLine(Pins.stamp()));
 
 		Http http = new Http(log);
 
@@ -106,10 +106,10 @@ final class ArtifactBuilder {
 		// The server jar is fetched by NfrtRunner itself, and only when NFRT is about to run (see NfrtRunner.run).
 		ArtifactResult base = new NfrtRunner(http, tools, build.resolve("nfrt"), build.resolve("nfrt-work"), log)
 				.run(jvm, mcDir, out.resolve("patched-mc-neoforge-" + mcVersion + ".jar"),
-						nfa.patchedMcCoordinate(), mcVersion, dl.resolve(SERVER_JAR));
+						nfa.patchedMcCoordinate(), mcVersion, dl.resolve(SERVER_JAR), neoUserdev);
 
 		log.accept("");
-		log.accept("== checking ==");
+		log.accept(InstallerText.sectionChecking());
 		new LinkCheckTool(tools, log).linkCheck(jvm, base.file, neoRuntime.file);
 		ArtifactResult reference = vanillaReference(vanilla, base.file, out.resolve(VanillaReference.fileName(mcVersion)),
 				log);
@@ -120,7 +120,7 @@ final class ArtifactBuilder {
 		result.put(VANILLA_REFERENCE, reference.file);
 
 		log.accept("");
-		log.accept("game artifacts ready:");
+		log.accept(InstallerText.gameArtifactsReady());
 		for (Map.Entry<String, Path> e : result.entrySet()) {
 			log.accept("  " + e.getKey() + "  →  " + e.getValue().getFileName()
 					+ " (" + (Files.size(e.getValue()) / (1024 * 1024)) + " MB)");
@@ -159,9 +159,9 @@ final class ArtifactBuilder {
 	 */
 	static ArtifactResult vanillaReference(Path vanilla, Path base, Path out, Consumer<String> log) throws IOException {
 		VanillaReference.Result built = VanillaReference.ensure(vanilla, base, out);
-		log.accept(built.reused() ? "[vanilla-reference] up-to-date: " + out.getFileName()
-				: "[vanilla-reference] wrote " + out.getFileName() + ": " + built.classes() + " vanilla classes, "
-						+ built.differing() + " of them differ from " + base.getFileName() + " and carry their vanilla bytes");
+		log.accept(built.reused() ? InstallerText.vanillaReferenceUpToDate(out.getFileName().toString())
+				: InstallerText.vanillaReferenceWrote(out.getFileName().toString(), built.classes(),
+						built.differing(), base.getFileName().toString()));
 		return new ArtifactResult(VANILLA_REFERENCE + ":" + Installer.artifactVersion(VANILLA_REFERENCE, ""), out,
 				Util.sha1(out), Files.size(out));
 	}

@@ -77,6 +77,17 @@ final class JdkLocator {
 		}
 	}
 
+	/** Outcome of probing a candidate {@code java} launcher: feature version, or why starting it failed. */
+	record ProbeResult(int feature, String startFailure) {
+		boolean started() {
+			return startFailure == null;
+		}
+
+		boolean usable() {
+			return feature >= 0;
+		}
+	}
+
 	/**
 	 * Finds a JVM of at least {@link #MINIMUM_FEATURE}.
 	 *
@@ -90,46 +101,45 @@ final class JdkLocator {
 
 		if (explicit != null) {
 			Path bin = asJavaBin(explicit);
-			int feature = probeFeature(bin);
-			if (feature >= MINIMUM_FEATURE) return found(new Jvm(bin, feature, "--jdk"), log);
-			throw new IOException("--jdk " + explicit + " is not usable: "
-					+ (feature < 0 ? "it did not run" : "it is Java " + feature + ", and Java " + MINIMUM_FEATURE
-					+ " or newer is needed"));
+			ProbeResult probe = probe(bin);
+			if (probe.feature() >= MINIMUM_FEATURE) return found(new Jvm(bin, probe.feature(), "--jdk"), log);
+			if (!probe.started()) {
+				throw new IOException(InstallerText.jdkExplicitCannotStart(explicit, probe.startFailure()));
+			}
+			if (probe.feature() < 0) {
+				throw new IOException(InstallerText.jdkExplicitDidNotRun(explicit));
+			}
+			throw new IOException(InstallerText.jdkExplicitTooOld(explicit, probe.feature(), MINIMUM_FEATURE));
 		}
 
 		// 1) This JVM. Free — no process to start — and on a machine where the launcher started us, it IS the
 		//    launcher's runtime, which keeps every tool on one Java.
 		int own = Runtime.version().feature();
 		if (own >= MINIMUM_FEATURE) {
-			return found(new Jvm(Path.of(ToolProcess.javaBin()), own, "the JVM running this installer"), log);
+			return found(new Jvm(Path.of(ToolProcess.javaBin()), own, InstallerText.jvmSourceCurrent()), log);
 		}
-		rejected.add("this installer's own JVM (Java " + own + ")");
+		rejected.add(InstallerText.jdkRejectedOwn(own));
 
 		// 2) The launcher's runtimes. A Minecraft player has these even when they have no other Java, and 26.2
 		//    declares javaVersion 25, so the launcher has already fetched one new enough.
 		for (Path candidate : launcherRuntimes(mcDir)) {
-			int feature = probeFeature(candidate);
-			if (feature >= MINIMUM_FEATURE) {
-				return found(new Jvm(candidate, feature, "the Minecraft launcher's runtime"), log);
+			ProbeResult probe = probe(candidate);
+			if (probe.feature() >= MINIMUM_FEATURE) {
+				return found(new Jvm(candidate, probe.feature(), InstallerText.jvmSourceLauncher()), log);
 			}
-			rejected.add(candidate + (feature < 0 ? " (did not run)" : " (Java " + feature + ")"));
+			rejected.add(InstallerText.jdkRejectedCandidate(candidate, probe));
 		}
 
 		// 3) Whatever the system has.
 		for (Path candidate : systemJavas()) {
-			int feature = probeFeature(candidate);
-			if (feature >= MINIMUM_FEATURE) return found(new Jvm(candidate, feature, "the system"), log);
-			rejected.add(candidate + (feature < 0 ? " (did not run)" : " (Java " + feature + ")"));
+			ProbeResult probe = probe(candidate);
+			if (probe.feature() >= MINIMUM_FEATURE) {
+				return found(new Jvm(candidate, probe.feature(), InstallerText.jvmSourceSystem()), log);
+			}
+			rejected.add(InstallerText.jdkRejectedCandidate(candidate, probe));
 		}
 
-		StringBuilder message = new StringBuilder("no Java ").append(MINIMUM_FEATURE)
-				.append(" or newer was found, and the install needs one to build the game artifacts.");
-		if (!rejected.isEmpty()) {
-			message.append("\nTried:");
-			for (String r : rejected) message.append("\n  - ").append(r);
-		}
-		message.append("\nStart Minecraft 26.2 once so the launcher downloads its runtime, or pass --jdk <path>.");
-		throw new IOException(message.toString());
+		throw new IOException(InstallerText.jdkNoneFound(MINIMUM_FEATURE, rejected));
 	}
 
 	private static Jvm found(Jvm jvm, Consumer<String> log) {
@@ -144,12 +154,24 @@ final class JdkLocator {
 	 * banner's shape is a vendor's choice while {@code java.specification.version} is the platform's own answer.
 	 */
 	static int probeFeature(Path javaBin) {
-		if (javaBin == null || !Files.isRegularFile(javaBin)) return -1;
+		return probe(javaBin).feature();
+	}
+
+	/**
+	 * Probes a candidate {@code java} launcher, distinguishing a {@link ProcessBuilder#start()} {@link IOException}
+	 * (host forbids starting child processes) from a missing file or a process that failed after starting.
+	 */
+	static ProbeResult probe(Path javaBin) {
+		if (javaBin == null || !Files.isRegularFile(javaBin)) return new ProbeResult(-1, null);
 		Process p = null;
 		try {
-			p = new ProcessBuilder(javaBin.toString(), "-XshowSettings:properties", "-version")
-					.redirectErrorStream(true)
-					.start();
+			try {
+				p = new ProcessBuilder(javaBin.toString(), "-XshowSettings:properties", "-version")
+						.redirectErrorStream(true)
+						.start();
+			} catch (IOException startFailed) {
+				return new ProbeResult(-1, ToolProcess.firstLine(startFailed));
+			}
 			p.getOutputStream().close();
 			String version = null;
 			try (BufferedReader r = new BufferedReader(
@@ -167,11 +189,13 @@ final class JdkLocator {
 			}
 			// Drain-then-wait: a candidate that hangs is a candidate we do not want, and waiting forever on one
 			// turns "pick a JVM" into the installer's own hang.
-			if (!p.waitFor(PROBE_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)) return -1;
-			return version == null ? -1 : featureOf(version);
+			if (!p.waitFor(PROBE_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)) {
+				return new ProbeResult(-1, null);
+			}
+			return new ProbeResult(version == null ? -1 : featureOf(version), null);
 		} catch (IOException | InterruptedException notUsable) {
 			if (notUsable instanceof InterruptedException) Thread.currentThread().interrupt();
-			return -1;
+			return new ProbeResult(-1, null);
 		} finally {
 			if (p != null && p.isAlive()) p.destroyForcibly();
 		}
