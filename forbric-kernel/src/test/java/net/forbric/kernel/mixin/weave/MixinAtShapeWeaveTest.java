@@ -25,23 +25,25 @@ import net.fabricmc.api.EnvType;
 import net.forbric.api.Ecosystem;
 
 /**
- * {@code MixinAtShape}, woven by the real pipeline: a Fabric mod's {@code @Redirect} compiled against another Mixin
- * fork, so its class file carries {@code at=[@At(...)]} (architectury-fabric's MixinNaturalSpawner shape).
+ * {@code MixinAtShape}, woven by the real pipeline: a Fabric mod's {@code @Redirect} compiled against Mixin 0.17.4,
+ * whose {@code at()} and {@code slice()} are arrays, so its class file carries {@code at=[@At(...)]}
+ * (architectury-fabric's MixinNaturalSpawner shape) and {@code slice=[@Slice(...)]}.
  *
- * <p>With the stage on, the one-element array is unwrapped before Mixin reads the mixin, MixinExtras' pre-apply
- * transformer sees the single {@code @At} it casts to, and the redirect runs: {@code spawn()} answers
- * {@code limit=64}. The control, {@code -Dforbric.mixinAtShape=off}, is the crash the stage exists for: MixinExtras'
- * {@code FactoryRedirectWrapperMixinTransformer} casts the list to {@code AnnotationNode}, Mixin turns that into a
- * {@code MixinTransformerError}, and the target class is never defined — on the popular set that was
- * {@code EntityTypes.<clinit>} taking the server down.
+ * <p>With the stage on, a one-element array is unwrapped to the single value older Mixins declare before the kernel's
+ * analyses read it. With {@code -Dforbric.mixinAtShape=off} the shape stays as compiled and still weaves: Mixin
+ * 0.17.4 reads arrays and MixinExtras 0.5.5 fixed the cast ({@code FactoryRedirectWrapperMixinTransformer} used to
+ * cast the list to {@code AnnotationNode} and take the target class down with a {@code MixinTransformerError}, as it
+ * did on 0.5.4 at {@code EntityTypes.<clinit>}). The control is therefore the unwrap itself — the stage's own log
+ * line — not a crash. A two-element {@code at} is left alone by the stage and woven natively.
  */
 class MixinAtShapeWeaveTest {
 	private static final Path SOURCES = Path.of("src/test/resources/weave/atshape");
 	private static final String CONFIG = "atshape.mixins.json";
 	private static final String TARGET = "fixture/atshape/Spawner";
 	private static final String MIXIN = "fixture/atshape/mixin/SpawnerMixin";
-	private static final String FORK_REDIRECT = "org/spongepowered/asm/mixin/injection/Redirect.class";
-	private static final String UNWRAPPED = "[Forbric/Mixin] fixture.atshape.mixin.SpawnerMixin: @Redirect.at was "
+	private static final String UNWRAPPED_AT = "[Forbric/Mixin] fixture.atshape.mixin.SpawnerMixin: @Redirect.at was "
+			+ "compiled as a one-element array";
+	private static final String UNWRAPPED_SLICE = "[Forbric/Mixin] fixture.atshape.mixin.SpawnerMixin: @Redirect.slice was "
 			+ "compiled as a one-element array";
 	private static final String CAST = "java.lang.ClassCastException: class java.util.ArrayList cannot be cast to "
 			+ "class org.objectweb.asm.tree.AnnotationNode";
@@ -50,36 +52,52 @@ class MixinAtShapeWeaveTest {
 	private static Path fixture;
 	private static WeaveHarness.Result shaped;
 	private static WeaveHarness.Result off;
+	private static WeaveHarness.Result shapedPair;
+	private static WeaveHarness.Result offPair;
+	private static WeaveHarness.Result shapedSliced;
+	private static WeaveHarness.Result offSliced;
 
 	@BeforeAll static void weaveWithAndWithoutTheStage() throws Exception {
 		fixture = WeaveHarness.fixture(work, "atshape", List.of(
 				SOURCES.resolve("fixture/atshape/Spawner.java"),
-				SOURCES.resolve("fixture/atshape/mixin/SpawnerMixin.java"),
-				SOURCES.resolve("fork/org/spongepowered/asm/mixin/injection/Redirect.java")),
+				SOURCES.resolve("fixture/atshape/mixin/SpawnerMixin.java")),
 				Map.of(CONFIG, SOURCES.resolve(CONFIG)));
-		dropForkAnnotation(fixture);
-		shaped = run("shaped", "on");
-		off = run("shape-off", "off");
+		dropCompileTimeAnnotations(fixture);
+		shaped = run("shaped", "on", "spawn");
+		off = run("shape-off", "off", "spawn");
+		shapedPair = run("shaped-pair", "on", "pair");
+		offPair = run("shape-off-pair", "off", "pair");
+		shapedSliced = run("shaped-sliced", "on", "sliced");
+		offSliced = run("shape-off-sliced", "off", "sliced");
 	}
 
-	/** Without this the test proves nothing: the jar must hold the fork's shape, and only the mod's classes. */
-	@Test void theFixtureCarriesTheForkShapeAndNotTheForkAnnotation() throws Exception {
+	private static List<?> arrayOf(String method, String key) throws Exception {
 		try (JarFile jar = new JarFile(fixture.toFile())) {
-			assertNull(jar.getEntry(FORK_REDIRECT), "the compile-time stand-in leaked into the mod jar");
+			assertNull(jar.getEntry("org/spongepowered/asm/mixin/injection/Redirect.class"),
+					"a compile-time annotation leaked into the mod jar");
 			ClassNode mixin = new ClassNode();
 			try (InputStream in = jar.getInputStream(jar.getEntry(MIXIN + ".class"))) {
 				new ClassReader(in).accept(mixin, 0);
 			}
-			List<Object> redirect = mixin.methods.stream().filter(m -> m.name.equals("raiseLimit")).findFirst()
+			List<Object> redirect = mixin.methods.stream().filter(m -> m.name.equals(method)).findFirst()
 					.orElseThrow().visibleAnnotations.get(0).values;
-			Object at = redirect.get(redirect.indexOf("at") + 1);
-			assertTrue(at instanceof List<?> list && list.size() == 1 && list.get(0) instanceof AnnotationNode,
-					"SpawnerMixin was compiled against the real Redirect, not the fork's: at=" + at);
+			Object value = redirect.get(redirect.indexOf(key) + 1);
+			assertTrue(value instanceof List<?>, method + "." + key + " was compiled against Mixin 0.17.4's array shape: " + value);
+			return (List<?>) value;
 		}
 	}
 
+	/** Without this the test proves nothing: the jar must hold 0.17.4's array shapes, and only the mod's classes. */
+	@Test void theFixtureCarriesTheArrayShapes() throws Exception {
+		List<?> at = arrayOf("raiseLimit", "at");
+		assertTrue(at.size() == 1 && at.get(0) instanceof AnnotationNode, "at=" + at);
+		assertEquals(2, arrayOf("both", "at").size());
+		List<?> slice = arrayOf("afterMarker", "slice");
+		assertTrue(slice.size() == 1 && slice.get(0) instanceof AnnotationNode, "slice=" + slice);
+	}
+
 	@Test void theUnwrappedRedirectIsWovenAndRuns() throws Exception {
-		assertTrue(shaped.printed(UNWRAPPED), shaped.describe());
+		assertTrue(shaped.printed(UNWRAPPED_AT), shaped.describe());
 		assertTrue(shaped.printed(WeaveHarnessMain.DONE + " limit=64"), shaped.describe());
 		assertFalse(shaped.printed("ClassCastException"), shaped.describe());
 		assertTrue(WeaveHarness.hasMergedMethod(shaped.defined(TARGET)), shaped.describe());
@@ -87,32 +105,62 @@ class MixinAtShapeWeaveTest {
 		assertEquals(List.of(), losses(shaped), shaped.describe());
 	}
 
-	/** RED control: the stage off is the production crash, and the target never reaches the class loader's define. */
-	@Test void withTheStageOffMixinExtrasCastKillsTheTarget() {
-		assertFalse(off.printed(UNWRAPPED), off.describe());
-		assertTrue(off.printed(WeaveHarnessMain.THREW
-				+ "org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError"), off.describe());
-		assertTrue(off.printed(CAST), off.describe());
-		assertTrue(off.printed("com.llamalad7.mixinextras.wrapper.factory.FactoryRedirectWrapperMixinTransformer.transform"),
-				off.describe());
-		assertFalse(off.printed(WeaveHarnessMain.DONE), off.describe());
-		AssertionError undefined = assertThrows(AssertionError.class, () -> off.defined(TARGET));
-		assertTrue(undefined.getMessage().contains("was not defined"), undefined.getMessage());
+	/**
+	 * The crash the stage once existed for no longer exists: with it off, the array stays as compiled and Mixin 0.17.4
+	 * with MixinExtras 0.5.5 weave it all the same (0.5.4 died here). What differs is only that nothing is unwrapped.
+	 */
+	@Test void withTheStageOffTheArrayShapeIsWovenNativelyToo() throws Exception {
+		assertFalse(off.printed(UNWRAPPED_AT), off.describe());
+		assertTrue(off.printed(WeaveHarnessMain.DONE + " limit=64"), off.describe());
+		assertFalse(off.printed(CAST), off.describe());
+		assertFalse(off.printed(WeaveHarnessMain.THREW), off.describe());
+		assertFalse(off.printed("MixinTransformerError"), off.describe());
+		assertTrue(WeaveHarness.hasMergedMethod(off.defined(TARGET)), off.describe());
+		WeaveHarness.assertWovenAndVerified(off, TARGET, fixture);
+		assertEquals(List.of(), losses(off), off.describe());
+	}
+
+	/** A one-element {@code slice} array is unwrapped like {@code at}, and the redirect still cuts only after marker(). */
+	@Test void aOneElementSliceIsUnwrappedAndStillCutsTheMethod() throws Exception {
+		assertTrue(shapedSliced.printed(UNWRAPPED_SLICE), shapedSliced.describe());
+		assertTrue(shapedSliced.printedLine(WeaveHarnessMain.DONE + " s=8,64"), shapedSliced.describe());
+		assertFalse(offSliced.printed(UNWRAPPED_SLICE), offSliced.describe());
+		assertTrue(offSliced.printedLine(WeaveHarnessMain.DONE + " s=8,64"), offSliced.describe());
+		WeaveHarness.assertWovenAndVerified(shapedSliced, TARGET, fixture);
+		WeaveHarness.assertWovenAndVerified(offSliced, TARGET, fixture);
+		assertEquals(List.of(), losses(shapedSliced), shapedSliced.describe());
+	}
+
+	/** Two points in one {@code at} are no single-point shape: the stage leaves it, and 0.17.4 + MixinExtras 0.5.5 redirect both. */
+	@Test void aTwoElementAtIsLeftAloneAndWovenNatively() throws Exception {
+		for (WeaveHarness.Result run : List.of(shapedPair, offPair)) {
+			assertTrue(run.printedLine(WeaveHarnessMain.DONE + " pair=7,7"), run.describe());
+			assertFalse(run.printed(CAST), run.describe());
+			assertFalse(run.printed(WeaveHarnessMain.THREW), run.describe());
+			WeaveHarness.assertWovenAndVerified(run, TARGET, fixture);
+			assertEquals(List.of(), losses(run), run.describe());
+		}
 	}
 
 	/** Each run's predicate must fail on the other run, or the control proves nothing. */
 	@Test void theControlFlipsEveryShapeAssertion() {
 		assertTrue(shapedHolds(shaped) && !shapedHolds(off), "shape predicate does not separate the runs");
 		assertTrue(offHolds(off) && !offHolds(shaped), "control predicate does not separate the runs");
+		assertTrue(shapedHolds(shapedSliced, UNWRAPPED_SLICE) && !shapedHolds(offSliced, UNWRAPPED_SLICE),
+				"slice predicate does not separate the runs");
 	}
 
 	private static boolean shapedHolds(WeaveHarness.Result run) {
-		return run.printed(UNWRAPPED) && run.printed(WeaveHarnessMain.DONE + " limit=64") && !run.printed(CAST);
+		return shapedHolds(run, UNWRAPPED_AT) && run.printed(WeaveHarnessMain.DONE + " limit=64");
+	}
+
+	private static boolean shapedHolds(WeaveHarness.Result run, String unwrapped) {
+		return run.printed(unwrapped) && run.printed(WeaveHarnessMain.DONE) && !run.printed(CAST);
 	}
 
 	private static boolean offHolds(WeaveHarness.Result run) {
-		return !run.printed(UNWRAPPED) && run.printed(WeaveHarnessMain.THREW) && run.printed(CAST)
-				&& !run.printed(WeaveHarnessMain.DONE);
+		return !run.printed(UNWRAPPED_AT) && run.printed(WeaveHarnessMain.DONE + " limit=64") && !run.printed(CAST)
+				&& !run.printed(WeaveHarnessMain.THREW);
 	}
 
 	private static List<WeaveHarness.Finding> losses(WeaveHarness.Result run) {
@@ -120,13 +168,13 @@ class MixinAtShapeWeaveTest {
 				&& f.modId().equals("atshape") && f.confirmedRequired()).toList();
 	}
 
-	private static WeaveHarness.Result run(String label, String shape) throws Exception {
+	private static WeaveHarness.Result run(String label, String shape, String method) throws Exception {
 		return WeaveHarness.run(work, label, fixture, CONFIG, "atshape", Ecosystem.FABRIC, EnvType.SERVER,
-				"fixture.atshape.Spawner", "spawn", Map.of("forbric.mixinAtShape", shape));
+				"fixture.atshape.Spawner", method, Map.of("forbric.mixinAtShape", shape));
 	}
 
-	/** A mod jar does not ship the annotation it was compiled against, so the fixture must not either. */
-	private static void dropForkAnnotation(Path jar) throws IOException {
+	/** A mod jar does not ship the annotations it was compiled against, so the fixture must not either. */
+	private static void dropCompileTimeAnnotations(Path jar) throws IOException {
 		Path copy = jar.resolveSibling(jar.getFileName() + ".stripped");
 		try (JarFile in = new JarFile(jar.toFile()); JarOutputStream out = new JarOutputStream(Files.newOutputStream(copy))) {
 			for (JarEntry entry : Collections.list(in.entries())) {

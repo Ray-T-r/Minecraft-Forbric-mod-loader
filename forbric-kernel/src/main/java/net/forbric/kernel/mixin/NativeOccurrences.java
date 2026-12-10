@@ -116,6 +116,9 @@ public final class NativeOccurrences {
 			}
 			return out.append(')').toString();
 		}
+		// A one-element array of annotations and its element are one value: MixinAtShape unwraps at/slice that way (the
+		// Mixin 0.17.4 array shape to the older single one) before this runs, and the jar's own bytes are not unwrapped.
+		if (value instanceof List<?> one && one.size() == 1 && one.get(0) instanceof AnnotationNode only) return canonical(only);
 		if (value instanceof List<?> list) {
 			StringBuilder out = new StringBuilder("[");
 			for (Object element : list) out.append(canonical(element)).append(',');

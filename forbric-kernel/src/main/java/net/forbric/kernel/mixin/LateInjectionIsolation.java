@@ -45,8 +45,8 @@ import net.forbric.kernel.util.ForbricLog;
  * ({@code TargetClassContext.postApply}), outside the loop. An {@code InvalidMixinException} there leaves
  * {@code TargetClassContext.applyMixins}; {@code MixinProcessor.applyMixins} reports it and answers "not transformed",
  * and {@code MixinTransformer} hands back the class's original bytes. Every mixin of every mod on that class is gone,
- * while the mixin that failed belongs to a config that asked to be optional. Read from sponge-mixin 0.17.3 and
- * MixinExtras 0.5.4, the kernel's pinned versions.
+ * while the mixin that failed belongs to a config that asked to be optional. Read from sponge-mixin 0.17.4 and
+ * MixinExtras 0.5.5, the kernel's pinned versions.
  *
  * <p>Two ways reach it. In a player's game only one does: a late injector's own checks in {@code inject} —
  * {@code @WrapOperation} validating its handler against the call it found, or finding an instruction it cannot wrap —
@@ -106,7 +106,7 @@ import net.forbric.kernel.util.ForbricLog;
  * {@code @ModifyExpressionValue} has one path that inserts an instruction before it validates its handler (a
  * {@code DUP} behind a {@code new} it sees as not yet duplicated). On javac's {@code new} it leaves nothing behind: the
  * weave test puts one whose handler does not fit on the {@code new} inside a conditional, and the method keeps javac's
- * one {@code DUP} and the class is kept. No MixinExtras 0.5.4 injector is known to change code before its check on
+ * one {@code DUP} and the class is kept. No MixinExtras 0.5.5 injector is known to change code before its check on
  * javac-compiled code; other compilers' code and a later MixinExtras may differ. So before a failure is set aside,
  * every method of the class is analysed (ASM's {@code BasicVerifier}: stack heights at every join, the basic kind of
  * every value — not a full verification: a stray value in straight-line code, or a reference of the wrong class, passes
@@ -119,7 +119,7 @@ import net.forbric.kernel.util.ForbricLog;
  * <p>Nothing changes for a class whose late injections all succeed: same steps, same order, same bytes. The queue is
  * MixinExtras' private {@code QUEUED_INJECTIONS} and the suppressed list is {@code TargetClassContext}'s
  * package-private {@code addSuppressed}, both read reflectively, as MixinExtras itself reaches into Mixin's extension
- * lists. Where they are not what MixinExtras 0.5.4 and sponge-mixin 0.17.3 have — either is missing, the queue's
+ * lists. Where they are not what MixinExtras 0.5.5 and sponge-mixin 0.17.4 have — either is missing, the queue's
  * declared type is not {@code Map<ITargetClassContext, Map<String, List<Runnable[]>>>}, a queued injection is not a
  * pair of steps — the isolation stands down and says so once: at install it is not installed, and a queue entry it does
  * not understand is left where it is, for the applicator to run the upstream way.
@@ -186,7 +186,7 @@ public final class LateInjectionIsolation implements IExtension {
 			Field queueField = applicator.getDeclaredField(QUEUE_FIELD);
 			if (!Modifier.isStatic(queueField.getModifiers()) || !queueShapeUnderstood(queueField.getGenericType())) {
 				ForbricLog.warn("[Forbric/Mixin] MixinExtras' %s.%s is declared %s, not the static Map<ITargetClassContext, "
-						+ "Map<String, List<Runnable[]>>> the late-injection isolation reads (MixinExtras 0.5.4) — not "
+						+ "Map<String, List<Runnable[]>>> the late-injection isolation reads (MixinExtras 0.5.5) — not "
 						+ "installed: a late injector that fails costs its target class every mixin, as upstream",
 						applicator.getName(), QUEUE_FIELD, queueField.getGenericType().getTypeName());
 				return false;
@@ -239,8 +239,8 @@ public final class LateInjectionIsolation implements IExtension {
 			// GenericSignatureFormatError: getGenericType on a queue field whose Signature attribute does not parse. It is an
 			// Error, but only of this one field's metadata, so it is answered here like any other unreadable shape.
 			Caught.warn(shapeChanged, "[Forbric/Mixin] could not put the late-injection isolation in front of MixinExtras' "
-					+ "applicator (its queue or Mixin's suppressed list or extension lists are not where MixinExtras 0.5.4 / "
-					+ "sponge-mixin 0.17.3 keep them) — not installed: a late injector that fails costs its target class "
+					+ "applicator (its queue or Mixin's suppressed list or extension lists are not where MixinExtras 0.5.5 / "
+					+ "sponge-mixin 0.17.4 keep them) — not installed: a late injector that fails costs its target class "
 					+ "every mixin, as upstream");
 			return false;
 		}
@@ -297,7 +297,7 @@ public final class LateInjectionIsolation implements IExtension {
 		if (relevant == null) {
 			if (unreadableSaid.compareAndSet(false, true)) {
 				ForbricLog.warn("[Forbric/Mixin] a MixinExtras late-injection queue entry is not the lists of step pairs "
-						+ "the late-injection isolation reads (MixinExtras 0.5.4): %s — such entries are left to MixinExtras' "
+						+ "the late-injection isolation reads (MixinExtras 0.5.5): %s — such entries are left to MixinExtras' "
 						+ "applicator, where a late injector that fails costs its target class every mixin, as upstream",
 						entry.getClass().getName());
 			}

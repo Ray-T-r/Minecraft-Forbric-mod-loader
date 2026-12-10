@@ -23,7 +23,7 @@ import org.objectweb.asm.tree.MethodNode;
 import net.forbric.kernel.TestFixtures;
 
 /**
- * The kernel's own copy of Fabric Loader's API, held to Fabric Loader 0.19.3 itself: every public class of
+ * The kernel's own copy of Fabric Loader's API, held to Fabric Loader 0.19.5 itself: every public class of
  * {@code net.fabricmc.loader.api} and {@code net.fabricmc.api}, its supertypes, and every public or protected member
  * by name and descriptor. A mod compiled against Fabric Loader links against exactly these names. A class that is
  * not here fails the mod when the method naming it links, thrown or not: JEI's Fabric client lifecycle only catches
@@ -104,7 +104,7 @@ class FabricLoaderApiSurfaceTest {
 	/** Compares every public class of Fabric Loader's jar under {@code prefixes}; returns how many there were. */
 	private static int compareWithFabricLoader(List<String> prefixes, Set<String> differences) throws IOException {
 		Path jar = TestFixtures.fabricLoaderJar();
-		TestFixtures.requireFiles(TestFixtures.Fixture.THIRD_PARTY, "Fabric Loader 0.19.3 in a local launcher's libraries", jar);
+		TestFixtures.requireFiles(TestFixtures.Fixture.THIRD_PARTY, "Fabric Loader 0.19.5 in a local launcher's libraries", jar);
 		int classes = 0;
 		try (ZipFile fabric = new ZipFile(jar.toFile())) {
 			for (ZipEntry entry : fabric.stream().toList()) {

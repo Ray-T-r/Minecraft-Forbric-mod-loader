@@ -387,7 +387,7 @@ class NestedCandidateSelectionTest {
 		// mixinextras-neoforge no newer than the kernel's own is what it still closes.
 		Map<String, NestedCandidateInventory.Coordinate> coordinate = Map.of("META-INF/jarjar/mixinextras-neoforge.jar",
 				new NestedCandidateInventory.Coordinate("io.github.llamalad7:mixinextras-neoforge", "[0.3.5,)", "0.3.5"));
-		for (String nested : List.of("0.3.5", "0.5.4", "0.6.0")) for (String kernel : List.of("0.5.4", "")) {
+		for (String nested : List.of("0.3.5", "0.5.5", "0.6.0")) for (String kernel : List.of("0.5.5", "")) {
 			reset(); Files.deleteIfExists(mods().resolve("badpackets.jar"));
 			KernelBundledJars.mixinExtrasVersionForTests(kernel);
 			byte[] wrapper = neo("mixinextras", nested, Map.of(), Map.of(),
@@ -401,7 +401,7 @@ class NestedCandidateSelectionTest {
 		}
 		// The real badpackets-forge is a MinecraftForge-only build: refused, it claims nothing, so neither it nor the
 		// MixinExtras it nests is inventoried at all.
-		reset(); Files.deleteIfExists(mods().resolve("badpackets.jar")); KernelBundledJars.mixinExtrasVersionForTests("0.5.4");
+		reset(); Files.deleteIfExists(mods().resolve("badpackets.jar")); KernelBundledJars.mixinExtrasVersionForTests("0.5.5");
 		byte[] forgeWrapper = forge("mixinextras", "0.3.5", Map.of(), Map.of(),
 				Map.of("com/llamalad7/mixinextras/platform/forge/MixinExtrasMod.class", type("com/llamalad7/mixinextras/platform/forge/MixinExtrasMod")));
 		Path forgeOnly = install("badpackets.jar", forge("badpackets", "0.12.2", Map.of("META-INF/jarjar/mixinextras-forge.jar", forgeWrapper),
@@ -412,9 +412,9 @@ class NestedCandidateSelectionTest {
 		assertTrue(refused.ownerByModId().isEmpty());
 
 		// A Fabric mod's own nested mixinextras-fabric is the Fabric dependency graph's business, not this rule's.
-		reset(); KernelBundledJars.mixinExtrasVersionForTests("0.5.4");
+		reset(); KernelBundledJars.mixinExtrasVersionForTests("0.5.5");
 		assertFalse(NestedCandidateInventory.supersededByKernelMixinExtras(new DuplicateModArbiter.Claim(root, net.forbric.api.Ecosystem.FABRIC,
-				List.of("mixinextras"), Map.of("mixinextras", "0.3.5")), "0.5.4"));
+				List.of("mixinextras"), Map.of("mixinextras", "0.3.5")), "0.5.5"));
 	}
 
 	@Test void twoCopiesOfOneJarJarArtifactKeepTheNewestArtifactVersionWhateverTheirModsTomlSays() throws Exception {

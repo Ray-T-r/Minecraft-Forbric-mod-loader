@@ -70,6 +70,20 @@ class MixinAtShapeTest {
 		assertTrue(atValue(two) instanceof List<?> list && list.size() == 2, "two points cannot be one");
 	}
 
+	/** Mixin 0.17.4 made {@code slice} an array too: one element is unwrapped like {@code at}, two are left. */
+	@Test
+	void aOneElementSliceArrayIsUnwrappedAndATwoElementOneIsNot() {
+		ClassNode one = parse(mixin(REDIRECT, 1, 1));
+		assertEquals(2, MixinAtShape.normalise(one), "at and slice");
+		assertTrue(sliceValue(one) instanceof AnnotationNode single && MixinAtShape.SLICE_DESC.equals(single.desc), String.valueOf(sliceValue(one)));
+		ClassNode two = parse(mixin(REDIRECT, 1, 2));
+		assertEquals(1, MixinAtShape.normalise(two), "only the at");
+		assertTrue(sliceValue(two) instanceof List<?> list && list.size() == 2);
+		ClassNode inject = parse(mixin(INJECT, 1, 1));
+		assertEquals(0, MixinAtShape.normalise(inject), "@Inject keeps both arrays");
+		assertTrue(sliceValue(inject) instanceof List<?>);
+	}
+
 	@Test
 	void switchedOffTheShapeStaysAsCompiled() {
 		System.setProperty(MixinAtShape.PROPERTY, "off");
@@ -100,6 +114,16 @@ class MixinAtShapeTest {
 		}
 	}
 
+	private static Object sliceValue(ClassNode node) {
+		for (MethodNode m : node.methods) {
+			if (m.visibleAnnotations == null) continue;
+			for (AnnotationNode a : m.visibleAnnotations) {
+				for (int i = 0; i + 1 < a.values.size(); i += 2) if ("slice".equals(a.values.get(i))) return a.values.get(i + 1);
+			}
+		}
+		return null;
+	}
+
 	private static Object atValue(ClassNode node) {
 		for (MethodNode m : node.methods) {
 			if (m.visibleAnnotations == null) continue;
@@ -118,6 +142,10 @@ class MixinAtShapeTest {
 
 	/** A mixin-shaped class with one handler whose injector annotation carries `at` as an array of {@code points} @At. */
 	private static byte[] mixin(String injectorDesc, int points) {
+		return mixin(injectorDesc, points, 0);
+	}
+
+	private static byte[] mixin(String injectorDesc, int points, int slices) {
 		ClassWriter cw = new ClassWriter(0);
 		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT, "a/b/SomeMixin", null, "java/lang/Object", null);
 		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PRIVATE, "handler", "()V", null, null);
@@ -133,6 +161,18 @@ class MixinAtShapeTest {
 			point.visitEnd();
 		}
 		at.visitEnd();
+		if (slices > 0) {
+			AnnotationVisitor slice = av.visitArray("slice");
+			for (int i = 0; i < slices; i++) {
+				AnnotationVisitor one = slice.visitAnnotation(null, MixinAtShape.SLICE_DESC);
+				AnnotationVisitor from = one.visitAnnotation("from", MixinAtShape.AT_DESC);
+				from.visit("value", "INVOKE");
+				from.visit("target", "La/b/C;s" + i + "()V");
+				from.visitEnd();
+				one.visitEnd();
+			}
+			slice.visitEnd();
+		}
 		av.visitEnd();
 		mv.visitCode();
 		mv.visitInsn(Opcodes.RETURN);

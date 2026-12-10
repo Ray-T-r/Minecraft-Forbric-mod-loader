@@ -17,6 +17,9 @@
 package net.forbric.kernel.mixin;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -39,10 +42,10 @@ import net.forbric.kernel.fabric.KernelMetadataSupport.SimpleModDependency;
  * Each Fabric mod gets the Mixin compatibility level Fabric Loader gives it.
  *
  * <p>The cases are the shapes mods actually declare for {@code fabricloader}; the second half runs every one of them
- * through Fabric Loader 0.19.3 itself, from the local Minecraft libraries, and asks for the same answer.
+ * through Fabric Loader 0.19.5 itself, from the local Minecraft libraries, and asks for the same answer.
  */
 class FabricMixinCompatTest {
-	/** {@code {depends..., "breaks:" + predicate...}} and the level Fabric Loader 0.19.3 gives. */
+	/** {@code {depends..., "breaks:" + predicate...}} and the level Fabric Loader 0.19.5 gives. */
 	private static final Object[][] CASES = {
 			{List.of(), FabricUtil.COMPATIBILITY_0_9_2},
 			{List.of("*"), FabricUtil.COMPATIBILITY_0_9_2},
@@ -60,6 +63,11 @@ class FabricMixinCompatTest {
 			{List.of(">=0.19.0-beta.1"), FabricUtil.COMPATIBILITY_0_17_0},
 			{List.of(">=0.19.0"), FabricUtil.COMPATIBILITY_0_17_1},
 			{List.of(">=0.19.3"), FabricUtil.COMPATIBILITY_0_17_1},
+			{List.of(">=0.19.4"), FabricUtil.COMPATIBILITY_0_17_4},
+			{List.of(">=0.19.5"), FabricUtil.COMPATIBILITY_0_17_4},
+			{List.of(">0.19.3"), FabricUtil.COMPATIBILITY_0_17_1},
+			{List.of(">=0.19.4-beta.1"), FabricUtil.COMPATIBILITY_0_17_1},
+			{List.of("^0.19.4"), FabricUtil.COMPATIBILITY_0_17_4},
 			{List.of(">=0.19.3+build.7"), FabricUtil.COMPATIBILITY_0_17_1},
 			{List.of("~0.16.10"), FabricUtil.COMPATIBILITY_0_14_0},
 			{List.of("^0.18.4"), FabricUtil.COMPATIBILITY_0_17_0},
@@ -127,11 +135,35 @@ class FabricMixinCompatTest {
 		assertEquals(FabricUtil.COMPATIBILITY_LATEST, FabricMixinCompat.newestLevel());
 	}
 
-	/** Every case through Fabric Loader 0.19.3's own predicate parser, interval algebra and table. */
+	/**
+	 * Ratchet: the MixinExtras the kernel bundles is at least the one the Fabric Loader level the kernel reports
+	 * ships, so a guest's {@code mixinextras >= X} is never served something older than native Fabric Loader.
+	 */
+	@Test
+	void theBundledMixinExtrasIsNotOlderThanTheReportedLoaderLevelShips() throws Exception {
+		String level = net.forbric.kernel.boot.KernelFabricEcosystem.FABRIC_LOADER_API_LEVEL;
+		String required = null;
+		for (String[] row : FabricMixinCompat.MIXIN_EXTRAS_AT_LOADER) {
+			if (FabricMixinCompat.compare(level, row[0]) >= 0) { required = row[1]; break; }
+		}
+		assertNotNull(required, "no MixinExtras row for the reported loader level " + level);
+		assertEquals(level, FabricMixinCompat.MIXIN_EXTRAS_AT_LOADER[0][0], "the table's newest row is the reported level");
+		String jar = System.getProperty("forbric.mixinExtrasForTests", "");
+		assertFalse(jar.isBlank(), "forbric.mixinExtrasForTests is not set: run this through Gradle");
+		try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(jar)) {
+			String json = new String(zip.getInputStream(zip.getEntry("fabric.mod.json")).readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+			java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+			assertTrue(m.find(), json);
+			assertTrue(FabricMixinCompat.compare(m.group(1), required) >= 0,
+					"bundled MixinExtras " + m.group(1) + " is older than " + required + " shipped with Fabric Loader " + level);
+		}
+	}
+
+	/** Every case through Fabric Loader 0.19.5's own predicate parser, interval algebra and table. */
 	@Test
 	void fabricLoaderItselfGivesTheSameLevels() throws Exception {
 		Path jar = TestFixtures.fabricLoaderJar();
-		TestFixtures.requireFiles(TestFixtures.Fixture.THIRD_PARTY, "Fabric Loader 0.19.3 in a local launcher's libraries",
+		TestFixtures.requireFiles(TestFixtures.Fixture.THIRD_PARTY, "Fabric Loader 0.19.5 in a local launcher's libraries",
 				jar);
 
 		try (URLClassLoader real = new URLClassLoader(new URL[] {jar.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {
@@ -140,7 +172,7 @@ class FabricMixinCompatTest {
 				@SuppressWarnings("unchecked")
 				List<String> spec = (List<String>) row[0];
 				assertEquals(fabric.level(spec), FabricMixinCompat.levelFor(dependencies("fabricloader", spec)),
-						"Fabric Loader 0.19.3 and the kernel disagree on " + spec);
+						"Fabric Loader 0.19.5 and the kernel disagree on " + spec);
 			}
 		}
 	}
@@ -151,11 +183,11 @@ class FabricMixinCompatTest {
 			"0.12.0+build.3", "0.12.0-rc.1+build", "0.12.1", "0.16.0-0", "0.16.0", "0.16", "0.16-0.1", "1.0.0-A", "1.0.0-a",
 			"0.19.3", "0.19.10", "0.2.0", "1", "1.0.0.0", "1.0.0.0.1"};
 
-	/** The comparator the level is read with orders versions exactly as Fabric Loader 0.19.3's SemanticVersionImpl. */
+	/** The comparator the level is read with orders versions exactly as Fabric Loader 0.19.5's SemanticVersionImpl. */
 	@Test
 	void versionsAreOrderedAsFabricLoaderOrdersThem() throws Exception {
 		Path jar = TestFixtures.fabricLoaderJar();
-		TestFixtures.requireFiles(TestFixtures.Fixture.THIRD_PARTY, "Fabric Loader 0.19.3 in a local launcher's libraries",
+		TestFixtures.requireFiles(TestFixtures.Fixture.THIRD_PARTY, "Fabric Loader 0.19.5 in a local launcher's libraries",
 				jar);
 
 		try (URLClassLoader real = new URLClassLoader(new URL[] {jar.toUri().toURL()}, ClassLoader.getPlatformClassLoader())) {

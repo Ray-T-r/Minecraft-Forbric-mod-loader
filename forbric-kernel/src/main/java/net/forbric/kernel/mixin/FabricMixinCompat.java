@@ -39,7 +39,7 @@ import net.forbric.kernel.util.Caught;
  * injector of every config it declares. The kernel never told Mixin, so every Fabric mod ran with the newest
  * behaviour, which is not the one it was tested against on Fabric.
  *
- * <p>The table is Fabric Loader 0.19.3's ({@code FabricMixinVersions}), the version the kernel reports itself as, and
+ * <p>The table is Fabric Loader 0.19.5's ({@code FabricMixinVersions}), the version the kernel reports itself as, and
  * it tops out at the bundled Mixin's own latest level — a level that Mixin does not know would be read as its latest
  * anyway. A newer Fabric Loader adds a row with a newer Mixin; both move together.
  *
@@ -49,12 +49,22 @@ import net.forbric.kernel.util.Caught;
  */
 public final class FabricMixinCompat {
 	/** Fabric Loader's table, newest first: the lowest loader version of each era, and that era's Mixin level. */
-	private static final String[] LOADER_VERSIONS = {"0.19.0", "0.18.4", "0.17.3", "0.16.0", "0.12.0-"};
-	private static final int[] LEVELS = {FabricUtil.COMPATIBILITY_0_17_1, FabricUtil.COMPATIBILITY_0_17_0,
+	private static final String[] LOADER_VERSIONS = {"0.19.4", "0.19.0", "0.18.4", "0.17.3", "0.16.0", "0.12.0-"};
+	private static final int[] LEVELS = {FabricUtil.COMPATIBILITY_0_17_4, FabricUtil.COMPATIBILITY_0_17_1,
+			FabricUtil.COMPATIBILITY_0_17_0,
 			FabricUtil.COMPATIBILITY_0_16_5, FabricUtil.COMPATIBILITY_0_14_0, FabricUtil.COMPATIBILITY_0_10_0};
 
 	private FabricMixinCompat() {
 	}
+
+	/**
+	 * The MixinExtras version Fabric Loader ships at each loader level of this table, newest first (read from the
+	 * {@code META-INF/jars/mixinextras-fabric-*.jar} each Fabric Loader nests). The kernel bundles one MixinExtras
+	 * for every guest and bundled-first (KernelOwnedClasspath) lets it win over a mod's nested copy, so it must not
+	 * be older than what the loader level the kernel reports ships: a mod declaring
+	 * {@code mixinextras >= <that version>} would otherwise be served an older one. Checked by FabricMixinCompatTest.
+	 */
+	static final String[][] MIXIN_EXTRAS_AT_LOADER = {{"0.19.5", "0.5.5"}};
 
 	/** The highest level the table gives, for checking it against the bundled Mixin's own latest. */
 	static int newestLevel() {

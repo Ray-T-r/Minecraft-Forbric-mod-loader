@@ -228,15 +228,25 @@ class GuestMixinPluginGuardTest {
 		}
 	}
 
-	/** {@code -Dforbric.mixinPluginDefaults=off} leaves the class as upstream would: the absent method stays absent. */
+	/**
+	 * Sponge-mixin 0.17.4 gives every {@code IMixinConfigPlugin} method a default, so on the Mixin the kernel runs the
+	 * backfill set is empty: nothing is added, and with {@code -Dforbric.mixinPluginDefaults=off} the absent method is
+	 * the interface's own default instead of the {@code AbstractMethodError} 0.17.3 gave (the backfill's reason to exist).
+	 */
 	@Test
-	void theSwitchLeavesTheAbsentMethodsOut() throws Exception {
+	void onMixin0174AnAbsentMethodIsTheInterfacesDefaultWhateverTheSwitchSays() throws Exception {
+		org.objectweb.asm.tree.ClassNode node = new org.objectweb.asm.tree.ClassNode();
+		new org.objectweb.asm.ClassReader(partialPlugin(NAME, "java/lang/Object")).accept(node, 0);
+		assertEquals(java.util.List.of(), GuestMixinPluginGuard.backfillAbsentDefaults(node), "every method has a default");
+		for (java.lang.reflect.Method m : IMixinConfigPlugin.class.getMethods()) {
+			assertTrue(m.isDefault(), "the running Mixin gives " + m.getName() + " a default");
+		}
 		String old = System.getProperty(GuestMixinPluginGuard.DEFAULTS_SWITCH);
 		System.setProperty(GuestMixinPluginGuard.DEFAULTS_SWITCH, "off");
 		try {
 			IMixinConfigPlugin plugin = (IMixinConfigPlugin) defineAll(Map.of(NAME, guard.transform(NAME,
 					partialPlugin(NAME, "java/lang/Object"), ctx())), NAME);
-			org.junit.jupiter.api.Assertions.assertThrows(AbstractMethodError.class, () -> plugin.onLoad("pkg"));
+			plugin.onLoad("pkg");
 		} finally {
 			if (old == null) System.clearProperty(GuestMixinPluginGuard.DEFAULTS_SWITCH);
 			else System.setProperty(GuestMixinPluginGuard.DEFAULTS_SWITCH, old);

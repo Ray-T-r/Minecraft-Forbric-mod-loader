@@ -165,7 +165,7 @@ public final class Installer {
 	 * {@code KernelFabricEcosystem.FABRIC_LOADER_API_LEVEL}, because this module does not compile against the
 	 * kernel — it builds the kernel jar as a subprocess — so nothing else would notice the two drifting apart.
 	 */
-	private static final String DECLARED_LOADER = "net.fabricmc:fabric-loader:0.19.3";
+	private static final String DECLARED_LOADER = "net.fabricmc:fabric-loader:0.19.5";
 
 	/**
 	 * What this profile tells a LAUNCHER it is. Metadata only: no launcher loads anything named here, and the

@@ -26,21 +26,23 @@ import org.objectweb.asm.tree.MethodNode;
 import net.forbric.kernel.util.ForbricLog;
 
 /**
- * Gives a guest mixin's single-point injectors the {@code at} shape the Mixin this instance runs declares.
+ * Gives a guest mixin's single-point injectors one canonical {@code at}/{@code slice} shape before the kernel's own
+ * (early) analyses and Mixin read them.
  *
- * <p>{@code @Redirect}, {@code @ModifyArg}, {@code @ModifyArgs} and {@code @ModifyVariable} declare
- * {@code At at()} — one injection point — in Mixin 0.8.7. A mod compiled against another fork's annotation
- * carries {@code at=[@At(...)]}, an array with one element (architectury-fabric 21.1.10's MixinNaturalSpawner and
- * MixinBaseSpawner). Mixin itself reads either shape; MixinExtras' pre-apply transformer casts the value to one
- * {@code AnnotationNode} and dies with a {@code ClassCastException} on the first target class, which took the
- * whole popular-set server down at {@code EntityTypes.<clinit>}. A one-element array and the element mean the
- * same thing, so the array is unwrapped on the node Mixin receives; an array of two or more is left alone, since
- * no single-point injector can mean that. {@code -Dforbric.mixinAtShape=off} leaves every shape as compiled.
+ * <p>{@code @Redirect}, {@code @ModifyArg}, {@code @ModifyArgs} and {@code @ModifyVariable} declared {@code At at()}
+ * and {@code Slice slice()} — one value each — up to sponge-mixin 0.17.3; from 0.17.4 (Fabric Loader 0.19.4+) both are
+ * arrays. A class file therefore carries either {@code at=@At(...)} or {@code at=[@At(...)]} (and the same for
+ * {@code slice}), depending on the Mixin the mod was compiled against. Mixin reads both, and MixinExtras 0.5.5
+ * reads both (0.5.4 cast the array to one {@code AnnotationNode} and killed the target class). A one-element array
+ * and its element mean the same thing, so a one-element array is unwrapped to the element — the single shape every
+ * older mod already has; an array of two or more is left alone: Mixin 0.17.4 + MixinExtras 0.5.5 run it natively.
+ * {@code -Dforbric.mixinAtShape=off} leaves every shape as compiled.
  */
 public final class MixinAtShape {
 	public static final String PROPERTY = "forbric.mixinAtShape";
 	static final String AT_DESC = "Lorg/spongepowered/asm/mixin/injection/At;";
-	/** The injectors whose {@code at} is a single {@code @At} in Mixin 0.8.7. */
+	static final String SLICE_DESC = "Lorg/spongepowered/asm/mixin/injection/Slice;";
+	/** The injectors whose {@code at} (and {@code slice}) is one value up to Mixin 0.17.3 and an array from 0.17.4. */
 	static final Set<String> SINGLE_AT = Set.of(
 			"Lorg/spongepowered/asm/mixin/injection/Redirect;",
 			"Lorg/spongepowered/asm/mixin/injection/ModifyArg;",
@@ -54,7 +56,7 @@ public final class MixinAtShape {
 		return !"off".equalsIgnoreCase(System.getProperty(PROPERTY, "on"));
 	}
 
-	/** Unwraps every one-element {@code at} array on a single-point injector of {@code mixin}; returns how many. */
+	/** Unwraps every one-element {@code at}/{@code slice} array on a single-point injector of {@code mixin}; returns how many. */
 	public static int normalise(ClassNode mixin) {
 		if (!enabled() || mixin == null || mixin.methods == null) return 0;
 		int unwrapped = 0;
@@ -71,15 +73,17 @@ public final class MixinAtShape {
 		for (AnnotationNode injector : annotations) {
 			if (!SINGLE_AT.contains(injector.desc) || injector.values == null) continue;
 			for (int i = 0; i + 1 < injector.values.size(); i += 2) {
-				if (!"at".equals(injector.values.get(i))) continue;
+				Object key = injector.values.get(i);
+				String element = "at".equals(key) ? AT_DESC : "slice".equals(key) ? SLICE_DESC : null;
+				if (element == null) continue;
 				if (injector.values.get(i + 1) instanceof List<?> list && list.size() == 1
-						&& list.get(0) instanceof AnnotationNode single && AT_DESC.equals(single.desc)) {
+						&& list.get(0) instanceof AnnotationNode single && element.equals(single.desc)) {
 					injector.values.set(i + 1, single);
 					unwrapped++;
-					ForbricLog.info("[Forbric/Mixin] %s: @%s.at was compiled as a one-element array (another Mixin fork's "
-							+ "shape); unwrapped to the single injection point the Mixin this instance runs declares, before "
-							+ "MixinExtras reads it", mixinName.replace('/', '.'),
-							injector.desc.substring(injector.desc.lastIndexOf('/') + 1, injector.desc.length() - 1));
+					ForbricLog.info("[Forbric/Mixin] %s: @%s.%s was compiled as a one-element array (the Mixin 0.17.4 "
+							+ "shape); unwrapped to the single value older Mixins declare, before the kernel's analyses read it",
+							mixinName.replace('/', '.'),
+							injector.desc.substring(injector.desc.lastIndexOf('/') + 1, injector.desc.length() - 1), key);
 				}
 			}
 		}

@@ -53,7 +53,7 @@ final class KernelOwnedClasspath {
 	/**
 	 * Keep the base/carriers and Minecraft libraries ahead of mods, and give the kernel's supplied game-side
 	 * libraries the same protection from guest copies. Badpackets' recursive JiJ supplied MixinExtras 0.3.5;
-	 * when the kernel's 0.5.4 was appended last, that old copy won and could not parse Fabric API's EXPRESSION
+	 * when the kernel's 0.5.5 was appended last, that old copy won and could not parse Fabric API's EXPRESSION
 	 * injection point. All jars remain game-owned: changing parent delegation would break generated LocalRefs.
 	 */
 	static List<URL> compose(List<URL> baseAndCarriers, List<Path> minecraftLibraries,

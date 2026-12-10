@@ -66,7 +66,7 @@ class KernelBundledMixinExtrasStagedTest {
 		Files.createDirectories(bundle.getParent());
 		Files.write(bundle, bytes(boot, "META-INF/jars/mixinextras-fabric.jar"));
 		String metadata = new String(bytes(bundle, "fabric.mod.json"), StandardCharsets.UTF_8);
-		assertTrue(metadata.contains("\"version\": \"0.5.4\""), "expected the actual kernel 0.5.4 fixture: " + metadata);
+		assertTrue(metadata.contains("\"version\": \"0.5.5\""), "expected the actual kernel 0.5.5 fixture: " + metadata);
 		assertFalse(Arrays.equals(bytes(bundle, VERSION), bytes(common, VERSION)),
 				"the version class, unlike Bootstrap.class, must distinguish these two actual releases");
 
@@ -86,7 +86,7 @@ class KernelBundledMixinExtrasStagedTest {
 			assertEquals(classProvider.toUri().toURL(), bootstrap.getProtectionDomain().getCodeSource().getLocation());
 			// getVersion only initializes the version enum; init() is deliberately not called, so this is not a
 			// Mixin/game launch and has no global Mixin service state to contaminate other tests.
-			assertEquals(suppliedFirst ? "0.5.4" : "0.3.5", bootstrap.getMethod("getVersion").invoke(null));
+			assertEquals(suppliedFirst ? "0.5.5" : "0.3.5", bootstrap.getMethod("getVersion").invoke(null));
 			Class<?> version = Class.forName(VERSION.substring(0, VERSION.length() - 6).replace('/', '.'), false, loader);
 			assertEquals(classProvider.toUri().toURL(), version.getProtectionDomain().getCodeSource().getLocation());
 			Class<?> localRef = Class.forName("com.llamalad7.mixinextras.sugar.ref.LocalRef", false, loader);

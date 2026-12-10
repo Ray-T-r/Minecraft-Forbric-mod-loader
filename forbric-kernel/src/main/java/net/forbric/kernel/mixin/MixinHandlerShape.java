@@ -29,7 +29,7 @@ import net.forbric.kernel.util.Caught;
  * never a property of the extra list one mod happened to declare.
  *
  * <p>Where the operands end is the injector's own rule (Mixin 0.8.7's {@code Injector.validateParams}, MixinExtras
- * 0.5.4's injectors): after the {@code CallbackInfo} of an {@code @Inject} and the {@code Operation} of a
+ * 0.5.5's injectors): after the {@code CallbackInfo} of an {@code @Inject} and the {@code Operation} of a
  * {@code @WrapOperation}; after the one value a {@code @ModifyConstant}, {@code @ModifyVariable},
  * {@code @ModifyExpressionValue} or {@code @ModifyReturnValue} modifies and the {@code Args} of a {@code @ModifyArgs};
  * after the instruction's operands for a {@code @Redirect}, {@code @WrapWithCondition} or {@code @ModifyReceiver} (the

@@ -1491,6 +1491,8 @@ public final class MixinStubRebind {
 		/** The cut {@code slice} makes in {@code method}: {@link #WHOLE} without one, {@link #ABSENT}, or null when unreadable. */
 		static Cut of(Object slice, MethodNode method) {
 			if (slice == null) return WHOLE;
+			// Mixin 0.17.4 declares slice as an array: one element is the slice, as the single value older Mixins declare.
+			if (slice instanceof List<?> one && one.size() == 1) slice = one.get(0);
 			if (!(slice instanceof AnnotationNode node) || MixinFit.value(node, "id") != null) return null;
 			Object from = MixinFit.value(node, "from"), to = MixinFit.value(node, "to");
 			if (from == null && to == null) return WHOLE;

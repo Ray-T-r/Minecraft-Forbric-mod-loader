@@ -1334,7 +1334,8 @@ public final class MixinFit {
 	 */
 	static boolean findsAPoint(AnnotationNode injector, MethodNode bound) {
 		if (bound == null || bound.instructions == null || bound.instructions.size() == 0) return false;
-		if (value(injector, "slice") instanceof List<?> slices && !slices.isEmpty()) return false;
+		Object slice = value(injector, "slice");
+		if (slice != null && !(slice instanceof List<?> none && none.isEmpty())) return false;
 		for (AnnotationNode at : atNodes(injector)) {
 			String kind = asString(value(at, "value"));
 			if (kind == null || value(at, "slice") != null) continue;

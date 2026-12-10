@@ -75,12 +75,12 @@ import net.forbric.api.ModCatalog;
  */
 public final class KernelFabricEcosystem {
 	/**
-	 * The Fabric Loader API level the kernel implements. Vendored from the fabric-loader 0.19.3 API sources; the
+	 * The Fabric Loader API level the kernel implements. Vendored from the fabric-loader 0.19.5 API sources (byte-identical to 0.19.3's); the
 	 * shipped ecosystem requires {@code >=0.18.4}. This is NOT a claim that Fabric Loader is present — the only
 	 * {@code net.fabricmc.loader.impl} classes in this process are the slivers mods link against (see
 	 * {@code FabricLoaderInternals}), in front of the kernel's own loader.
 	 */
-	public static final String FABRIC_LOADER_API_LEVEL = "0.19.3";
+	public static final String FABRIC_LOADER_API_LEVEL = "0.19.5";
 
 	private static final AtomicBoolean MAINS_RAN = new AtomicBoolean();
 	private static final AtomicBoolean CLIENTS_RAN = new AtomicBoolean();

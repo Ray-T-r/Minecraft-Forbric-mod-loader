@@ -62,7 +62,7 @@ public final class SharedFinalSourceCertifier {
         List<AbstractInsnNode> uc=code(u);List<MethodInsnNode> anchors=uc.stream().filter(MethodInsnNode.class::isInstance).map(MethodInsnNode.class::cast).filter(c->sameCall(c,under)).toList();
         if(anchors.size()!=1)return null;int at=uc.indexOf(anchors.getFirst());
         if(at+4>=uc.size()||!load(uc.get(at+1),0)||uc.get(at+2).getOpcode()!=Opcodes.SWAP||!load(uc.get(at+3),1)
-                ||!(uc.get(at+4)instanceof MethodInsnNode invoke)||invoke.getOpcode()!=Opcodes.INVOKESPECIAL||invoke.itf
+                ||!(uc.get(at+4)instanceof MethodInsnNode invoke)||!handlerCall(invoke)
                 ||!invoke.owner.equals(plan.owner)||!invoke.name.equals(expected.get(0).name)||!invoke.desc.equals(expected.get(0).desc))return null;
         for(int i=1;i<=4;i++)u.instructions.remove(uc.get(at+i));if(!same(u,expected.get(2)))return null;
         MethodNode relay=ground(target,plan,normalized.get(3),expected.get(3),expected.get(1));if(relay==null)return null;
@@ -82,7 +82,7 @@ public final class SharedFinalSourceCertifier {
                 ||!(after.get(3)instanceof VarInsnNode stateStore)||stateStore.getOpcode()!=Opcodes.ASTORE
                 ||tagStore.var<3||stateStore.var<3||tagStore.var==stateStore.var||!load(after.get(4),0)||!load(after.get(5),stateStore.var)||!load(after.get(6),tagStore.var)
                 ||!(after.get(7)instanceof InvokeDynamicInsnNode dynamic)||!load(after.get(8),1)
-                ||!(after.get(9)instanceof MethodInsnNode invoke)||invoke.getOpcode()!=Opcodes.INVOKESPECIAL||invoke.itf||!invoke.owner.equals(plan.owner)||!invoke.name.equals(handler.name)||!invoke.desc.equals(handler.desc)
+                ||!(after.get(9)instanceof MethodInsnNode invoke)||!handlerCall(invoke)||!invoke.owner.equals(plan.owner)||!invoke.name.equals(handler.name)||!invoke.desc.equals(handler.desc)
                 ||after.get(10).getOpcode()!=Opcodes.IRETURN)return null;
         String relayDesc="([Ljava/lang/Object;)Ljava/lang/Boolean;";
         if(!dynamic.name.equals("call")||!dynamic.desc.equals("()L"+OP+";")
@@ -151,4 +151,12 @@ public final class SharedFinalSourceCertifier {
     private static MethodNode copy(MethodNode method){MethodNode result=new MethodNode(method.access,method.name,method.desc,method.signature,method.exceptions==null?null:method.exceptions.toArray(String[]::new));method.accept(result);
         for(AbstractInsnNode node:result.instructions)if(node instanceof InvokeDynamicInsnNode dynamic)dynamic.bsmArgs=dynamic.bsmArgs.clone();return result;}
     public static void resetForTests(){PLANS.clear();}
+    /**
+     * A woven private instance handler's call on a class target. Mixin 0.17.3 emitted {@code INVOKESPECIAL}; 0.17.4's
+     * {@code Bytecode.invokeMethod} emits {@code INVOKEVIRTUAL} for a Java 11+ class (nestmate private calls), so both
+     * are the same call. An interface target (itf) was never certified and is still not.
+     */
+    private static boolean handlerCall(MethodInsnNode invoke){
+        return !invoke.itf&&(invoke.getOpcode()==Opcodes.INVOKESPECIAL||invoke.getOpcode()==Opcodes.INVOKEVIRTUAL);
+    }
 }
