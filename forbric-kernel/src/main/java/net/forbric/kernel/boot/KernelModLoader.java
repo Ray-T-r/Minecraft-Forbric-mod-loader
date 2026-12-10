@@ -1167,6 +1167,9 @@ public final class KernelModLoader {
 		if (minecraft != null) described.add(minecraft);
 		described.addAll(containers);
 		publishModInfos(cl, modListCls, modList, described);
+		// Expose Fabric-owned jars lazily through ModList.getAllScanData() (FML lifecycle annotations stripped,
+		// Layer 2 entrypoint annotations synthesized) without putting Fabric containers into sortedList/mods.
+		ForeignScanData.install(cl, modListCls, modList);
 		// Natively gatherAndInitializeMods fills the list and THEN hands it to ModLoader, before constructMods.
 		bindModLoaderModList(cl);
 		return containers.size();

@@ -655,7 +655,7 @@ public final class PassiveSeeder {
 				fileById.putIfAbsent(mod.getId(), fileInfo);
 			}
 			fillModFileInfo(gameLoader, fileInfoCls, fileInfo, Path.of(jar.getKey()), jar.getValue().get(0),
-					List.copyOf(ownMods), indexedForNeoForge(jar.getValue()));
+					List.copyOf(ownMods), scanModeForNeoForge(jar.getValue()));
 			fileInfos.add(fileInfo);
 		}
 
@@ -913,7 +913,7 @@ public final class PassiveSeeder {
 	 * Lithium looks for Unlit Campfire's {@code ["lithium:options"]}.
 	 */
 	private static void fillModFileInfo(ClassLoader gameLoader, Class<?> fileInfoCls, Object fileInfo, Path jar,
-			DiscoveredMod first, List<Object> ownMods, boolean indexed) throws Exception {
+			DiscoveredMod first, List<Object> ownMods, ScanMode scanMode) throws Exception {
 		setInstanceField(fileInfoCls, "config", fileInfo, fileConfigurable(gameLoader, Ecosystem.NEOFORGE, first));
 		setInstanceField(fileInfoCls, "mods", fileInfo, ownMods);
 		setInstanceField(fileInfoCls, "languageSpecs", fileInfo, List.of());
@@ -924,25 +924,38 @@ public final class PassiveSeeder {
 		setInstanceField(fileInfoCls, "license", fileInfo, FmlDeclaredValues.license(declared));
 		setInstanceField(fileInfoCls, "issueURL", fileInfo, FmlDeclaredValues.url(declared, "issueTrackerURL").orElse(null));
 		setInstanceField(fileInfoCls, "modFile", fileInfo,
-				buildModFile(gameLoader, fileInfo, jar, first.getId(), version(first), indexed));
+				buildModFile(gameLoader, fileInfo, jar, first.getId(), version(first), scanMode));
+	}
+
+	/** How a seeded NeoForge {@code ModFile} populates {@code getScanResult()}. */
+	enum ScanMode {
+		/** Empty index (neither NeoForge nor enabled cross-ecosystem Fabric). */
+		NONE,
+		/** Native NeoForge jar: full {@link ModFileScanner#scanShared} index. */
+		NATIVE,
+		/** Fabric presence jar: filtered + synthesized {@link ForeignScanData#scanFabricJarShared} index. */
+		FOREIGN
 	}
 
 	/**
-	 * Whether a seeded file is given its jar's REAL annotation index: only when the jar is here as a NeoForge mod.
-	 *
-	 * <p>The other two kinds of entry get an empty index, and that is the truthful answer rather than a shortcut.
-	 * Natively neither is in a NeoForge {@code LoadingModList} at all — the Fabric ones are listed for presence
-	 * only, and a MinecraftForge jar belongs to the other FML. What an index would add is a mod walking every
-	 * file's annotations and loading whatever it finds out of a jar the arbiter handed to another ecosystem: the
-	 * NeoForge half of a universal jar that Fabric is already running, or a MinecraftForge {@code @JeiPlugin}
-	 * handed to the NeoForge build of JEI. It is also exactly what {@code KernelModFile} answers for a mod with no
-	 * jar behind it.
+	 * How a seeded file builds its annotation index: native NeoForge jars get their full index; Fabric presence jars
+	 * get the filtered cross-ecosystem index ({@link ForeignScanData#scanFabricJarShared}, FML lifecycle annotations
+	 * stripped and Layer 2 entrypoint annotations synthesized) so {@code LoadingModList} and {@code ModList} hand out
+	 * the very same {@code ModFileScanData} object; everything else (or Fabric when {@code -Dforbric.crossEcoPlugins=off})
+	 * gets an empty index.
 	 */
-	static boolean indexedForNeoForge(List<DiscoveredMod> modsOfJar) {
+	static ScanMode scanModeForNeoForge(List<DiscoveredMod> modsOfJar) {
+		boolean hasFabric = false;
 		for (DiscoveredMod mod : modsOfJar) {
-			if (mod.getEcosystem() == Ecosystem.NEOFORGE) return true;
+			if (mod.getEcosystem() == Ecosystem.NEOFORGE) return ScanMode.NATIVE;
+			if (mod.getEcosystem() == Ecosystem.FABRIC) hasFabric = true;
 		}
-		return false;
+		return hasFabric && ForeignScanData.enabled() ? ScanMode.FOREIGN : ScanMode.NONE;
+	}
+
+	/** Whether a seeded file is given a real annotation index rather than an empty one. */
+	static boolean indexedForNeoForge(List<DiscoveredMod> modsOfJar) {
+		return scanModeForNeoForge(modsOfJar) != ScanMode.NONE;
 	}
 
 	/**
@@ -969,7 +982,7 @@ public final class PassiveSeeder {
 	 *                {@link #indexedForNeoForge}) rather than an empty one
 	 */
 	private static Object buildModFile(ClassLoader gameLoader, Object fileInfo, Path jar, String id, String version,
-			boolean indexed) {
+			ScanMode scanMode) {
 		try {
 			Class<?> modFileCls = Class.forName(ForeignType.MOD_FILE.binary(Ecosystem.NEOFORGE), false, gameLoader);
 			Class<?> contentsCls = Class.forName("net.neoforged.fml.jarcontents.JarContents", false, gameLoader);
@@ -997,7 +1010,7 @@ public final class PassiveSeeder {
 				Caught.warn(unsettable, "[Forbric/Seed] could not set ModFileDiscoveryAttributes.DEFAULT on the "
 						+ "synthetic ModFile for '%s' — leaving it null", id);
 			}
-			seedScanResult(modFileCls, modFile, gameLoader, jar, indexed, fileInfo);
+			seedScanResult(modFileCls, modFile, gameLoader, jar, scanMode, fileInfo);
 			return modFile;
 		} catch (Throwable t) {
 			rethrowFatal(t);
@@ -1036,10 +1049,10 @@ public final class PassiveSeeder {
 	 * <p>{@code -Dforbric.seededScanData=off} leaves the field null, which is the behaviour before this.
 	 */
 	private static void seedScanResult(Class<?> modFileCls, Object modFile, ClassLoader gameLoader, Path jar,
-			boolean indexed, Object fileInfo) {
+			ScanMode scanMode, Object fileInfo) {
 		if (!ModFileScanner.seededIndexEnabled()) return;
 		try {
-			setInstanceField(modFileCls, "futureScanResult", modFile, seededScan(gameLoader, jar, indexed, fileInfo));
+			setInstanceField(modFileCls, "futureScanResult", modFile, seededScan(gameLoader, jar, scanMode, fileInfo));
 		} catch (Throwable t) {
 			rethrowFatal(t);
 			Caught.warn(t, "[Forbric/Seed] could not give the seeded NeoForge ModFile for %s a scan result — "
@@ -1050,19 +1063,21 @@ public final class PassiveSeeder {
 	}
 
 	/**
-	 * The lazy future {@link #seedScanResult} installs: the jar's shared index, or an empty one, owned by
-	 * {@code fileInfo} unless the shared index already names an owner.
+	 * The lazy future {@link #seedScanResult} installs: the jar's shared index (native or filtered foreign), or an
+	 * empty one, owned by {@code fileInfo} unless the shared index already names an owner.
 	 */
-	private static CompletableFuture<Object> seededScan(ClassLoader gameLoader, Path jar, boolean indexed,
+	private static CompletableFuture<Object> seededScan(ClassLoader gameLoader, Path jar, ScanMode scanMode,
 			Object fileInfo) {
 		Supplier<Object> index = () -> {
-			if (indexed) {
+			if (scanMode == ScanMode.NATIVE || (scanMode == ScanMode.FOREIGN && ForeignScanData.enabled())) {
 				Object real = null;
 				// The switch, when it is the reason, rather than a scan that failed: ModFileScanner names it once too.
 				String why = ModFileScanner.neoIndexEnabled() ? "the scan produced no index"
 						: "-D" + ModFileScanner.NEO_INDEX_PROPERTY + "=off";
 				try {
-					real = ModFileScanner.scanShared(jar, gameLoader);
+					real = scanMode == ScanMode.NATIVE
+							? ModFileScanner.scanShared(jar, gameLoader)
+							: ForeignScanData.scanFabricJarShared(jar, gameLoader);
 				} catch (Throwable t) {
 					Caught.warn(t, "[Forbric/Seed] could not index %s for the seeded NeoForge LoadingModList — "
 							+ "it answers getScanResult() with an EMPTY index, so a mod that finds its own members by "

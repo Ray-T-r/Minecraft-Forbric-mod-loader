@@ -127,6 +127,19 @@ public final class ModFileScanner {
 	}
 
 	/**
+	 * Raw ASM scan output for one jar: every annotation occurrence and every class triple. Cached by file stamp
+	 * ({@link #collectShared}) so NeoForge scanning, foreign Fabric scanning, and cross-ecosystem plugin lookup share
+	 * one bytecode pass per jar.
+	 */
+	public record RawScan(List<Found> found, List<ClassEntry> classes) {
+	}
+
+	private record FileStamp(Path key, long lastModifiedMillis, long size) {
+	}
+
+	private static final Map<FileStamp, RawScan> RAW_SCAN_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+	/**
 	 * Scans {@code jar} and returns a populated {@code ModFileScanData}, or null if one cannot be built.
 	 *
 	 * <p>Two halves with a clean line between them. The ASM pass ({@link #collect}) names no game type and stays
@@ -251,18 +264,73 @@ public final class ModFileScanner {
 		}
 	}
 
-	private static Object materialise(Path jar, ClassLoader gameLoader, String gameSide, String ecosystem) {
-		try {
-			List<Found> found = new ArrayList<>();
-			List<ClassEntry> classes = new ArrayList<>();
-			collect(jar, found, classes);
+	/**
+	 * {@link #collect} cached per jar file stamp ({@link #cacheKey}, mtime, size). Built lazily on first request;
+	 * returns unmodifiable snapshots so callers that filter or append annotations never mutate the shared raw scan.
+	 */
+	public static RawScan collectShared(Path jar) throws Exception {
+		FileStamp stamp = fileStamp(jar);
+		if (stamp != null) {
+			RawScan cached = RAW_SCAN_CACHE.get(stamp);
+			if (cached != null) return cached;
+		}
+		List<Found> found = new ArrayList<>();
+		List<ClassEntry> classes = new ArrayList<>();
+		collect(jar, found, classes);
+		RawScan built = new RawScan(List.copyOf(found), List.copyOf(classes));
+		if (stamp != null) {
+			RawScan previous = RAW_SCAN_CACHE.putIfAbsent(stamp, built);
+			if (previous != null) return previous;
+		}
+		return built;
+	}
 
-			Object scanData = Class.forName(gameSide, true, gameLoader)
+	private static FileStamp fileStamp(Path jar) {
+		try {
+			Path key = cacheKey(jar);
+			java.nio.file.attribute.BasicFileAttributes attrs =
+					java.nio.file.Files.readAttributes(jar, java.nio.file.attribute.BasicFileAttributes.class);
+			return new FileStamp(key, attrs.lastModifiedTime().toMillis(), attrs.size());
+		} catch (java.io.IOException | SecurityException unreadable) {
+			Caught.expected(unreadable);
+			return null;
+		}
+	}
+
+	/**
+	 * Materialises a NeoForge {@code ModFileScanData} from caller-supplied {@code found} and {@code classes} lists,
+	 * honouring {@link #neoIndexEnabled()}. Returns null if the index is switched off or cannot be built.
+	 */
+	public static Object materialise(List<Found> found, List<ClassEntry> classes, Path jar, ClassLoader gameLoader,
+			String ecosystem) {
+		if (!neoIndexEnabled()) {
+			reportNeoIndexOff();
+			return null;
+		}
+		try {
+			Object scanData = Class.forName(GAME_SIDE, true, gameLoader)
 					.getMethod("build", List.class, List.class)
 					.invoke(null, found, classes);
 
 			ForbricLog.debug("[Forbric/Scan] %s (%s): %d annotation(s) over %d class(es)", jar.getFileName(),
 					ecosystem, found.size(), classes.size());
+			return scanData;
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/Scan] could not scan %s for %s; its mods get no scan data", jar.getFileName(),
+					ecosystem);
+			return null;
+		}
+	}
+
+	private static Object materialise(Path jar, ClassLoader gameLoader, String gameSide, String ecosystem) {
+		try {
+			RawScan raw = collectShared(jar);
+			Object scanData = Class.forName(gameSide, true, gameLoader)
+					.getMethod("build", List.class, List.class)
+					.invoke(null, raw.found(), raw.classes());
+
+			ForbricLog.debug("[Forbric/Scan] %s (%s): %d annotation(s) over %d class(es)", jar.getFileName(),
+					ecosystem, raw.found().size(), raw.classes().size());
 			return scanData;
 		} catch (Throwable t) {
 			Caught.warn(t, "[Forbric/Scan] could not scan %s for %s; its mods get no scan data", jar.getFileName(),

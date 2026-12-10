@@ -43,6 +43,7 @@ import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.objectweb.asm.AnnotationVisitor;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
@@ -73,8 +74,12 @@ import net.forbric.kernel.discovery.ModFileScanner;
  * a jar that cannot be indexed answers empty instead of throwing; and {@code -Dforbric.seededScanData=off} is the old
  * throw.
  */
+@ResourceLock("mod-presence")
+@ResourceLock("system-properties")
 class PassiveSeederScanResultTest {
 	private static final String RULES = "Lprobe/Rules;";
+	private static final String NEO_MOD = "Lnet/neoforged/fml/common/Mod;";
+	private static final String NEO_EBS = "Lnet/neoforged/fml/common/EventBusSubscriber;";
 
 	@TempDir
 	Path tmp;
@@ -82,6 +87,8 @@ class PassiveSeederScanResultTest {
 	@AfterEach
 	void clearGlobals() {
 		System.clearProperty(ModFileScanner.SEEDED_INDEX_PROPERTY);
+		System.clearProperty(ForeignScanData.SWITCH);
+		ForeignScanData.resetForTests();
 		ModPresence.publishFabric(List.of());
 		ModPresence.publishForgeFamily(List.of());
 		MultiLoaderArbiter.reset();
@@ -89,26 +96,26 @@ class PassiveSeederScanResultTest {
 	}
 
 	@Test
-	void aSeededNeoForgeFileAnswersWithItsJarsIndexAndOtherEcosystemsAnswerEmpty() throws Exception {
+	void aSeededNeoForgeFileAndFabricPresenceFilesAnswerWithFilteredSharedIndexes() throws Exception {
 		try (URLClassLoader game = runtimeLoader()) {
 			Path mods = Files.createDirectories(tmp.resolve("mods"));
 			Path neoJar = mods.resolve("neoprobe.jar");
 			writeJar(neoJar, "META-INF/neoforge.mods.toml", toml("neoprobe"), "probe/neo/RuleContainer");
-			// A MinecraftForge-only jar, annotated the same way. It used to be listed for presence with an empty
-			// index; Stage 3 refuses it, so it has no entry at all (Stage 4 deletes the Forge seeding with the rest).
+			// A MinecraftForge-only jar, annotated the same way. Stage 3 refuses it, so it has no entry at all.
 			Path forgeJar = mods.resolve("forgeprobe.jar");
 			writeJar(forgeJar, "META-INF/mods.toml", toml("forgeprobe"), "probe/forge/RuleContainer");
-			// A Fabric jar, listed for presence only; outside mods/ as the Fabric side's own jars are.
+			// A Fabric jar, listed for presence; outside mods/ as the Fabric side's own jars are.
 			Path fabricJar = Files.createDirectories(tmp.resolve("fabric")).resolve("fabricprobe.jar");
 			writeJar(fabricJar, "fabric.mod.json",
 					"{\"schemaVersion\":1,\"id\":\"fabricprobe\",\"version\":\"1.0.0\"}", "probe/fabric/RuleContainer");
-			// A universal jar in mods/: a MinecraftForge half carrying the annotated class beside a library Fabric
-			// half. Its Forge half is set aside and it runs as Fabric, so it too is listed for presence only.
+			// A universal jar in mods/: a Forge/NeoForge half carrying @Mod + @EventBusSubscriber beside a Fabric
+			// half. Arbitrated to Fabric, so its non-FML plugin annotations are exposed while FML lifecycle annotations
+			// on its shelved Forge/NeoForge half are stripped.
 			Path universalJar = mods.resolve("uniprobe.jar");
 			Map<String, String> manifests = new LinkedHashMap<>();
 			manifests.put("META-INF/mods.toml", toml("uniprobe"));
 			manifests.put("fabric.mod.json", "{\"schemaVersion\":1,\"id\":\"uniprobe\",\"version\":\"1.0.0\"}");
-			writeJar(universalJar, manifests, "probe/uni/RuleContainer");
+			writeJarWithExtraAnns(universalJar, manifests, "probe/uni/RuleContainer", List.of(NEO_MOD, NEO_EBS));
 			List<DiscoveredMod> fabricSide = new ArrayList<>(new ForbricModDiscoverer().discoverJar(fabricJar));
 			// What the Fabric side runs of the universal jar: its Fabric mod, not the Forge one discovery also reports.
 			new ForbricModDiscoverer().discoverJar(universalJar).stream()
@@ -128,12 +135,21 @@ class PassiveSeederScanResultTest {
 			assertSame(neoScan, call(kernelFile, "getScanResult"),
 					"ModList's file for the same jar must read the same index, as one native ModFile would");
 
-			assertTrue(((Set<?>) call(scanOf(list, "fabricprobe"), "getAnnotations")).isEmpty(),
-					"a Fabric presence entry must not expose the annotations of a jar Fabric is running");
+			Object fabricScan = scanOf(list, "fabricprobe");
+			assertEquals(List.of("probe.fabric.RuleContainer"),
+					membersAnnotatedWith((Set<?>) call(fabricScan, "getAnnotations"), RULES),
+					"a Fabric presence entry exposes its jar's plugin annotations to NeoForge scan readers");
+			assertSame(fabricScan, ForeignScanData.scanFabricJarShared(fabricJar, game),
+					"LoadingModList and ModList share the exact same filtered ModFileScanData for a Fabric jar");
+
 			assertEquals(Ecosystem.FABRIC, MultiLoaderArbiter.ownerOf(universalJar));
-			assertTrue(((Set<?>) call(scanOf(list, "uniprobe"), "getAnnotations")).isEmpty(),
-					"a universal jar Fabric runs must not expose its set-aside MinecraftForge half to NeoForge "
-							+ "annotation walkers");
+			Set<?> uniAnnotations = (Set<?>) call(scanOf(list, "uniprobe"), "getAnnotations");
+			assertEquals(List.of("probe.uni.RuleContainer"), membersAnnotatedWith(uniAnnotations, RULES),
+					"a Fabric-owned universal jar still exposes non-FML plugin annotations");
+			assertTrue(membersAnnotatedWith(uniAnnotations, NEO_MOD).isEmpty(),
+					"FML @Mod on a Fabric-owned universal jar's shelved half must be stripped");
+			assertTrue(membersAnnotatedWith(uniAnnotations, NEO_EBS).isEmpty(),
+					"FML @EventBusSubscriber on a Fabric-owned universal jar's shelved half must be stripped");
 
 			assertTrue(MultiLoaderArbiter.refused(forgeJar));
 			assertNull(call(list, "getModFileById", String.class, "forgeprobe"),
@@ -142,6 +158,28 @@ class PassiveSeederScanResultTest {
 			for (Object mod : (List<?>) call(list, "getMods")) ids.add(call(mod, "getModId"));
 			assertEquals(Set.of("neoprobe", "fabricprobe", "uniprobe"), Set.copyOf(ids));
 			assertEquals(3, ids.size(), "each mod once: " + ids);
+		}
+	}
+
+	@Test
+	void crossEcoPluginsOffRestoresEmptyScanDataForFabricPresenceEntries() throws Exception {
+		try (URLClassLoader game = runtimeLoader()) {
+			Path mods = Files.createDirectories(tmp.resolve("mods"));
+			Path neoJar = mods.resolve("neoprobe.jar");
+			writeJar(neoJar, "META-INF/neoforge.mods.toml", toml("neoprobe"), "probe/neo/RuleContainer");
+			Path fabricJar = Files.createDirectories(tmp.resolve("fabric")).resolve("fabricprobe.jar");
+			writeJar(fabricJar, "fabric.mod.json",
+					"{\"schemaVersion\":1,\"id\":\"fabricprobe\",\"version\":\"1.0.0\"}", "probe/fabric/RuleContainer");
+			ModPresence.publishFabric(new ForbricModDiscoverer().discoverJar(fabricJar));
+
+			System.setProperty(ForeignScanData.SWITCH, "off");
+			Object list = seed(game, mods);
+
+			assertEquals(List.of("probe.neo.RuleContainer"),
+					membersAnnotatedWith((Set<?>) call(scanOf(list, "neoprobe"), "getAnnotations"), RULES),
+					"NeoForge jars keep their scan data when cross-eco plugins are switched off");
+			assertTrue(((Set<?>) call(scanOf(list, "fabricprobe"), "getAnnotations")).isEmpty(),
+					"with -Dforbric.crossEcoPlugins=off, Fabric presence entries return empty scan data again");
 		}
 	}
 
@@ -350,25 +388,33 @@ class PassiveSeederScanResultTest {
 
 	/** The same, with one metadata file per loader half. */
 	private static void writeJar(Path jar, Map<String, String> metadata, String annotatedClass) throws Exception {
+		writeJarWithExtraAnns(jar, metadata, annotatedClass, List.of());
+	}
+
+	private static void writeJarWithExtraAnns(Path jar, Map<String, String> metadata, String annotatedClass,
+			List<String> extraAnns) throws Exception {
 		try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(jar))) {
 			for (Map.Entry<String, String> file : metadata.entrySet()) {
 				PassiveSeederLoadingModListTest.put(zip, file.getKey(), file.getValue());
 			}
 			if (annotatedClass != null) {
 				zip.putNextEntry(new ZipEntry(annotatedClass + ".class"));
-				zip.write(annotated(annotatedClass));
+				zip.write(annotated(annotatedClass, extraAnns));
 				zip.closeEntry();
 			}
 		}
 	}
 
-	private static byte[] annotated(String internalName) {
+	private static byte[] annotated(String internalName, List<String> extraAnns) {
 		ClassWriter cw = new ClassWriter(0);
 		cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
 		// Invisible, as RollingGate's container annotation and @JeiPlugin are: the index reads bytecode.
 		AnnotationVisitor rules = cw.visitAnnotation(RULES, false);
 		rules.visit("value", "probe_rules");
 		rules.visitEnd();
+		for (String extra : extraAnns) {
+			cw.visitAnnotation(extra, true).visitEnd();
+		}
 		cw.visitEnd();
 		return cw.toByteArray();
 	}
