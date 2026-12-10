@@ -228,6 +228,55 @@ class GuestMixinPluginGuardTest {
 		}
 	}
 
+	/** What a Mixin that declares every plugin method abstract (0.17.3, or a later one that reverts) would report. */
+	private static java.util.Set<String> allPluginMethodsAbstract() {
+		java.util.Set<String> keys = new java.util.HashSet<>();
+		for (java.lang.reflect.Method m : IMixinConfigPlugin.class.getMethods()) {
+			keys.add(m.getName() + org.objectweb.asm.Type.getMethodDescriptor(m));
+		}
+		return keys;
+	}
+
+	private static byte[] backfilled(byte[] plugin, java.util.Set<String> abstractMethods) {
+		org.objectweb.asm.tree.ClassNode node = new org.objectweb.asm.tree.ClassNode();
+		new org.objectweb.asm.ClassReader(plugin).accept(node, 0);
+		assertEquals(abstractMethods.size() - 1,
+				GuestMixinPluginGuard.backfillAbsentDefaults(node, abstractMethods).size(), "every absent method but the declared one");
+		ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		node.accept(writer);
+		return writer.toByteArray();
+	}
+
+	/**
+	 * The backfill path itself, driven with the set a Mixin declaring every method abstract would give — on 0.17.4 the
+	 * running set is empty, so nothing else runs it. The class is defined and called through the interface, so the
+	 * hand-written frames of the generated bodies are verified as well.
+	 */
+	@Test
+	void theBackfillGivesEveryAbsentMethodItsDefaultWhenTheMixinDeclaresThemAbstract() throws Exception {
+		byte[] out = backfilled(partialPlugin(NAME, "java/lang/Object"), allPluginMethodsAbstract());
+		IMixinConfigPlugin plugin = (IMixinConfigPlugin) defineAll(Map.of(NAME, out), NAME);
+
+		plugin.onLoad("pkg");
+		assertNull(plugin.getRefMapperConfig());
+		plugin.acceptTargets(java.util.Set.of(), java.util.Set.of());
+		assertNull(plugin.getMixins());
+		plugin.preApply("a.Target", new org.objectweb.asm.tree.ClassNode(), "a.Mixin", null);
+		plugin.postApply("a.Target", new org.objectweb.asm.tree.ClassNode(), "a.Mixin", null);
+		assertFalse(plugin.shouldApplyMixin("a.Target", "a.Mixin"), "the method it does implement keeps its own answer");
+	}
+
+	/** Driven the same way, a method the superclass implements is the superclass's, not the default. */
+	@Test
+	void theBackfillLeavesWhatTheSuperclassImplements() throws Exception {
+		String base = "com.example.GuestPluginBase";
+		byte[] out = backfilled(partialPlugin(NAME, base.replace('.', '/')), allPluginMethodsAbstract());
+		IMixinConfigPlugin plugin = (IMixinConfigPlugin) defineAll(Map.of(base, baseWithMixins(base), NAME, out), NAME);
+
+		assertEquals(java.util.List.of("from.base"), plugin.getMixins());
+		plugin.onLoad("pkg");
+	}
+
 	/**
 	 * Sponge-mixin 0.17.4 gives every {@code IMixinConfigPlugin} method a default, so on the Mixin the kernel runs the
 	 * backfill set is empty: nothing is added, and with {@code -Dforbric.mixinPluginDefaults=off} the absent method is

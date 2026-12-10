@@ -159,9 +159,10 @@ public final class GuestMixinPluginGuard implements ClassTransformer {
 	 * The plugin interface's methods that the Mixin running here declares abstract, as {@code name + descriptor}.
 	 *
 	 * <p>Read from the interface itself rather than from a version number, so the backfill follows whichever Mixin is
-	 * bundled: sponge-mixin 0.17.3 (the kernel's) declares all seven abstract; 0.17.4 — what Fabric Loader 0.19.5 and
-	 * NeoForge 26.2.0.93 ship natively — gives every one of them a default ({@code return}, {@code null},
-	 * {@code true}), and on that Mixin this set is empty and the backfill never fires.
+	 * bundled: sponge-mixin 0.17.3 declared all seven abstract; 0.17.4 — the kernel's since the Fabric Loader 0.19.5
+	 * level, and what Fabric Loader and NeoForge 26.2.0.93 ship natively — gives every one of them a default
+	 * ({@code return}, {@code null}, {@code true}), so on it this set is empty and the backfill never fires. It stays
+	 * as a forward-compatibility guard for a Mixin that makes one abstract again.
 	 */
 	private static final Set<String> ABSTRACT_IN_RUNNING_MIXIN = abstractPluginMethods();
 
@@ -208,8 +209,18 @@ public final class GuestMixinPluginGuard implements ClassTransformer {
 	 * @return the methods that were added, in the order they were added
 	 */
 	static java.util.List<MethodNode> backfillAbsentDefaults(ClassNode node) {
+		return backfillAbsentDefaults(node, ABSTRACT_IN_RUNNING_MIXIN);
+	}
+
+	/**
+	 * {@link #backfillAbsentDefaults(ClassNode)} for a given set of abstract interface methods ({@code name +
+	 * descriptor}). On sponge-mixin 0.17.4 the running Mixin's set is empty — every {@code IMixinConfigPlugin} method
+	 * is a default — and the backfill is a forward-compatibility guard for a Mixin that declares one abstract again;
+	 * a test drives it with the set such a Mixin would give.
+	 */
+	static java.util.List<MethodNode> backfillAbsentDefaults(ClassNode node, Set<String> abstractMethods) {
 		java.util.List<MethodNode> added = new java.util.ArrayList<>();
-		if (ABSTRACT_IN_RUNNING_MIXIN.isEmpty() || !defaultsEnabled()) return added;
+		if (abstractMethods.isEmpty() || !defaultsEnabled()) return added;
 		Set<String> declared = new java.util.HashSet<>();
 		for (MethodNode method : node.methods) declared.add(method.name + method.desc);
 
@@ -222,7 +233,7 @@ public final class GuestMixinPluginGuard implements ClassTransformer {
 			if (!PLUGIN_INTERFACE.equals(iface)) inherited.add(new String[] {iface, "true"});
 		}
 
-		for (String key : new java.util.TreeSet<>(ABSTRACT_IN_RUNNING_MIXIN)) {
+		for (String key : new java.util.TreeSet<>(abstractMethods)) {
 			if (declared.contains(key)) continue;
 			int split = key.indexOf('(');
 			MethodNode method = backfill(key.substring(0, split), key.substring(split), inherited);

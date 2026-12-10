@@ -1075,8 +1075,11 @@ public final class DuplicateModArbiter {
 	 * throws ClassCastException at the first chunk of water once shaders are on; this is the line that says why.
 	 *
 	 * <p>CONFIRMED when one of the uses is an unconditional required contract (a required mixin's target, a call on an
-	 * entrypoint's unconditional path), a suspicion otherwise. Never required: native Mixin only warns about a missing
-	 * target, and no build installed here could have been chosen instead.
+	 * entrypoint's unconditional path), a suspicion otherwise. Never required by this finding itself. Native Mixin
+	 * only warns about a missing target below compatibility level 17004 (fabricloader below 0.19.4, or NeoForge) or in
+	 * a config that is not {@code required}; at level 17004 or above in a required config it ends the launch with an
+	 * {@code InvalidMixinException}. The kernel serves guest configs relaxed ({@code required} false), so it only warns
+	 * at every level; {@code -Dforbric.relaxGuestMixins=off} restores the native stop. No build installed here could have been chosen instead.
 	 */
 	private static void recordMissingBuilds(List<Claim> claims, Map<Path, Claim> byPath, List<JointCandidateSelector.Rule> rules) {
 		Map<Path, Map<String, List<CandidateContractScanner.MissingBuild>>> grouped = new LinkedHashMap<>();

@@ -342,7 +342,29 @@ public final class TestFixtures {
 		for (Path candidate : candidates) {
 			if (java.nio.file.Files.isRegularFile(candidate)) return candidate;
 		}
+		// The native-controls libraries the project keeps beside its sweeps (build/native-controls/native/fabric/libraries):
+		// this checkout's own, then the main checkout's that a second working tree of it points at through
+		// MAIN_KERNEL or FORBRIC_OLD (the staged artifacts: an ancestor of it is the main kernel directory).
+		for (Path kernel : kernelDirectories()) {
+			Path found = kernel.resolve("build/native-controls/native/fabric").resolve(relative);
+			if (java.nio.file.Files.isRegularFile(found)) return found;
+		}
 		return candidates.get(0);
+	}
+
+	/** This checkout's kernel directory, then the main checkout's when {@code MAIN_KERNEL}/{@code FORBRIC_OLD} name it. */
+	private static List<Path> kernelDirectories() {
+		List<Path> kernels = new ArrayList<>();
+		kernels.add(Path.of(System.getProperty("user.dir")));
+		String main = System.getenv("MAIN_KERNEL");
+		if (main != null && !main.isBlank()) kernels.add(Path.of(main));
+		String old = System.getenv("FORBRIC_OLD");
+		if (old != null && !old.isBlank()) {
+			for (Path up = Path.of(old).toAbsolutePath(); up != null; up = up.getParent()) {
+				if (java.nio.file.Files.isDirectory(up.resolve("build/native-controls"))) kernels.add(up);
+			}
+		}
+		return kernels;
 	}
 
 	private static String ids() {

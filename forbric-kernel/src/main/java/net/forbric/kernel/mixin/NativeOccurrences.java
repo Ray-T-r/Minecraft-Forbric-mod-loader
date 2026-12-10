@@ -108,7 +108,7 @@ public final class NativeOccurrences {
 		return false;
 	}
 
-	private static String canonical(Object value) {
+	static String canonical(Object value) {
 		if (value instanceof AnnotationNode annotation) {
 			StringBuilder out = new StringBuilder("@").append(annotation.desc).append('(');
 			if (annotation.values != null) for (int i = 0; i + 1 < annotation.values.size(); i += 2) {

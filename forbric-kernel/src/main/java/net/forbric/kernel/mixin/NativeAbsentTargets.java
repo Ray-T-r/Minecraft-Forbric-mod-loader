@@ -53,7 +53,7 @@ import net.forbric.kernel.util.ForbricLog;
  *
  * <h2>What native Mixin does with an injector whose selector matches nothing</h2>
  *
- * <p>Read from sponge-mixin 0.17.3 (the kernel's, and native NeoForge 26.2.0.88's), 0.17.4 (Fabric Loader 0.19.5's)
+ * <p>Read from sponge-mixin 0.17.3 (native NeoForge 26.2.0.88's) and 0.17.4 (the kernel's, Fabric Loader 0.19.5's and NeoForge 26.2.0.93's)
  * and upstream Mixin 0.8.7, which agree here. {@code InjectionInfo.parseRequirements}
  * takes the injector's own {@code require} when it is 0 or more, else — for an injector in no {@code @Group} — the
  * config's {@code injectors.defaultRequire}, which is 0 unless the config says otherwise.

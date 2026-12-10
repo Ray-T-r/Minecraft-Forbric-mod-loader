@@ -378,6 +378,12 @@ test {
 		inputs.files(file(fabricLoaderFixture)).withPropertyName('fabricLoaderFixture').optional()
 		systemProperty 'forbric.fabricLoaderJar', file(fabricLoaderFixture).absolutePath
 	}
+	// ...and the native-controls copy (this checkout's, or the main checkout's that MAIN_KERNEL / FORBRIC_OLD name), as
+	// TestFixtures.fabricLoaderJar looks for it.
+	def nativeControlsLoader = 'build/native-controls/native/fabric/libraries/' + fabricLoaderRelative
+	fabricLoaderCandidates << file(nativeControlsLoader)
+	[System.getenv('MAIN_KERNEL'), System.getenv('FORBRIC_OLD') ? file(System.getenv('FORBRIC_OLD')).parentFile?.parentFile?.absolutePath : null]
+			.findAll { it }.each { fabricLoaderCandidates << new File(it, nativeControlsLoader) }
 	inputs.files(fabricLoaderCandidates).withPropertyName('fabricLoaderCandidates').optional()
 	// Only the loaders of the tests that run the real event buses get log4j (KernelModLoaderClasslessTest,
 	// FmlTransformerViewTest); the test classpath keeps none, because several tests assert ForbricLog's fallback when

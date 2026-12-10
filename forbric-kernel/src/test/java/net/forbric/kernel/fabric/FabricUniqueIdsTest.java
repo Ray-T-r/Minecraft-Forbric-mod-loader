@@ -9,7 +9,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
- * The port of Fabric Loader 0.19.3's {@code ModPrioSorter} order and its mod-version comparison, which decide who wins
+ * The port of Fabric Loader 0.19.3's (unchanged in 0.19.5) {@code ModPrioSorter} order and its mod-version comparison, which decide who wins
  * a shared id (FabricUniqueIds). Whole-instance shapes are in {@code NestedFabricRequirementsTest}.
  */
 class FabricUniqueIdsTest {

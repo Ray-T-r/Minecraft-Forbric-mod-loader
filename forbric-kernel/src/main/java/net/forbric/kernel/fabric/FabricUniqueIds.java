@@ -25,7 +25,7 @@ import net.forbric.kernel.util.Caught;
 /**
  * Fabric Loader's one mod per id, {@code provides} included, among the mods that load.
  *
- * <p>Read off fabric-loader 0.19.3. {@code ModPrioSorter.sort} indexes every candidate under its id and each id it
+ * <p>Read off fabric-loader 0.19.3 (ModPrioSorter, SemanticVersionImpl and VersionParser are unchanged in 0.19.5). {@code ModPrioSorter.sort} indexes every candidate under its id and each id it
  * provides, and {@code ModSolver} lets at most one of each index load ({@code UNIQUE_ID}). A jar in {@code mods/} that
  * alone answers to one of its ids is forced ({@code ROOT_FORCELOAD_SINGLE}); every other candidate is weighted
  * {@code -2^(n - priority)}, so the choice is the lexicographic optimum over {@code ModPrioSorter}'s order: each mod in

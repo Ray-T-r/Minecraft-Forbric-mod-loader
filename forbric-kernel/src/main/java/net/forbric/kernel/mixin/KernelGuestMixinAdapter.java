@@ -1088,9 +1088,14 @@ public final class KernelGuestMixinAdapter {
 	 * NeoForge build, so a resource check was silent on the one case this was written for. The registry already
 	 * means "only the build that was NOT loaded has this", which is exactly the condition.
 	 *
-	 * <p>CONFIRMED, since the target never loads, but not a necessary loss by the mod's own contract: native Mixin
-	 * only warns about a missing target class, whatever the config's {@code required} says. Whether the build
-	 * choice itself was acceptable is the arbitration's finding, not this one.
+	 * <p>CONFIRMED, since the target never loads. The finding is not {@code required}. Native Mixin only warns about a
+	 * missing target class below compatibility level 17004 (fabricloader below 0.19.4, or NeoForge) or in a config
+	 * that is not {@code required}; at level 17004 or above in a {@code required} config it ends the launch with an
+	 * {@code InvalidMixinException}, as native Fabric Loader 0.19.5 does. The kernel serves every guest config
+	 * relaxed ({@code required} false, {@link ForbricMixinService#isRelaxedConfig}), so here the mixin only warns and
+	 * stays inert at every level — a documented difference from native at 17004;
+	 * {@code -Dforbric.relaxGuestMixins=off} restores the native stop. Whether the build choice itself was
+	 * acceptable is the arbitration's finding, not this one.
 	 *
 	 * @return true when this mixin was reported, so the caller skips the anchor scan that cannot say anything
 	 */
@@ -1106,7 +1111,8 @@ public final class KernelGuestMixinAdapter {
 				// Not the same mod's platform glue: the jar that was not loaded is a different mod that only shares the
 				// id, so this mixin was written for a mod that is not running, and no build of its own author fixes that.
 				ForbricLog.warn("[Forbric/Mixin] %s:%s cannot apply: %s. It was written for that other mod, which is not "
-						+ "running, so it is silently inert. Only one of two mods sharing an id can run: pick that one with "
+						+ "running, so it does nothing (native Fabric Loader 0.19.5 would stop the launch for a required config of a "
+						+ "mod declaring fabricloader>=0.19.4; Forbric relaxes guest configs and only warns). Only one of two mods sharing an id can run: pick that one with "
 						+ "`%s = %s` in forbric-mods.txt, or use a version of %s made for the one that loaded.",
 						MixinConfigOwners.describe(configName), mixin, loss.describe(target.replace('/', '.')),
 						loss.modId(), loss.loser().toString().toLowerCase(java.util.Locale.ROOT),
@@ -1120,9 +1126,10 @@ public final class KernelGuestMixinAdapter {
 								"two independent mods share the id " + loss.modId() + "; " + loss.loserJar() + " is not loaded"));
 				return true;
 			}
-			ForbricLog.warn("[Forbric/Mixin] %s:%s cannot apply: %s. Nothing reports a mixin whose target never "
-					+ "loads, so this one is silently inert — and if it implants an interface, whatever casts to "
-					+ "that interface throws ClassCastException the first time it runs. Pick the other build with "
+			ForbricLog.warn("[Forbric/Mixin] %s:%s cannot apply: %s. A mixin whose target never loads does nothing, and "
+					+ "if it implants an interface, whatever casts to that interface throws ClassCastException the first time "
+					+ "it runs (native Fabric Loader 0.19.5 would stop the launch for a required config of a mod declaring "
+					+ "fabricloader>=0.19.4; Forbric relaxes guest configs and only warns). Pick the other build with "
 					+ "`%s = %s` in forbric-mods.txt, or install %s's %s build.",
 					MixinConfigOwners.describe(configName), mixin, loss.describe(target.replace('/', '.')),
 					loss.modId(), loss.loser().toString().toLowerCase(java.util.Locale.ROOT),
