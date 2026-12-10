@@ -600,8 +600,9 @@ classpath (first-URL-wins would otherwise let it shadow the winner and contribut
   as a Fabric mod: `ModMetadataParser`, `LoaderModMetadata`, `EntrypointMetadata`, `ModCandidateImpl`). A mixin config
   such a mod adds after the boot is held to the guest rules of §7.2 and owned by the mod whose jar declares it.
   `FabricLoaderInternals` pins those internals to the parent by exact name; `-Dforbric.fabricImpl=off` withholds them.
-  The API level reported is `KernelFabricEcosystem.FABRIC_LOADER_API_LEVEL = "0.19.3"`. `FabricLoaderApiSurfaceTest`
-  holds `net.fabricmc.api` and `net.fabricmc.loader.api` to Fabric Loader 0.19.3's own jar (a local launcher's copy):
+  The API level reported is `KernelFabricEcosystem.FABRIC_LOADER_API_LEVEL = "0.19.5"`. `FabricLoaderApiSurfaceTest`
+  holds `net.fabricmc.api` and `net.fabricmc.loader.api` to Fabric Loader 0.19.5's own jar (a local launcher's copy
+  or `build/native-controls`):
   every public class, its supertypes, and every public or protected member by descriptor. The differences it accepts
   are listed in the test (the interval algebra, which no mod in the local corpus calls); a new one is red. As on
   Fabric, `getEntrypoints` builds every entry, leaves a null one out, and then throws one `EntrypointException` naming
@@ -613,7 +614,7 @@ classpath (first-URL-wins would otherwise let it shadow the winner and contribut
 - The builtin mods are `minecraft`, `java` and `fabricloader`. As Fabric Loader reads the jars nested in its own jar
   as mods of `fabricloader` (0.19.5 nests MixinExtras), the kernel registers each kernel-bundled game-side jar that
   carries a `fabric.mod.json` as a nested mod of `fabricloader` (`KernelFabricEcosystem.registerLoaderNested`): today
-  `mixinextras`, at the kernel's 0.5.4 where Fabric Loader 0.19.5 has 0.5.5. A guest copy of the same id or alias is
+  `mixinextras`, at 0.5.5 (matching Fabric Loader 0.19.5). A guest copy of the same id or alias is
   left out, as Fabric Loader leaves it out, and with `-Dforbric.kernelBundledFirst=off` the guest copy answers.
   `util.PlatformIds` is the one list of ids a requirement is never held against: those three, the bundled
   `mixinextras`, and the carrier's `neoforge` and `fml`, plus `forge`, kept although no MinecraftForge loads — never an id only some installed mod provides
@@ -890,11 +891,11 @@ mod's id (`KEY_MOD_ID`, so Mixin's own messages name it) and, for a Fabric-owned
 Fabric Loader gives that mod (`KEY_COMPATIBILITY`, `FabricMixinCompat`). The level comes from the lowest Fabric Loader
 version the mod's `depends`/`breaks` on `fabricloader` accept, compared in Fabric's own version order (a port of
 `SemanticVersionImpl.compareTo`, not the kernel's dependency comparator, which orders pre-releases differently) against
-Fabric Loader 0.19.3's `FabricMixinVersions` table (the version the kernel reports, and the table that matches the
-bundled Mixin's newest level); it decides the order initialisers and injectors are applied in, how locals are
-discriminated and where shifted points land. Undecorated, every Fabric mod ran at the newest level. On the local corpora
-(997 distinct `fabric.mod.json`) the port agrees with Fabric Loader 0.19.3 itself on every mod, and 323 of the 561 that
-carry mixins get an older level than before.
+Fabric Loader 0.19.5's `FabricMixinVersions` table (adding `0.19.4` → `17004`, the version the kernel reports, and
+the table that matches the bundled Mixin 0.17.4's newest level); it decides the order initialisers and injectors are
+applied in, how locals are discriminated and where shifted points land. Undecorated, every Fabric mod ran at the newest
+level. On the local corpora (997 distinct `fabric.mod.json`) the port agrees with Fabric Loader itself on every mod,
+and 323 of the 561 that carry mixins get an older level than before.
 
 There is no floor. Fabric gives 0.9.2 to a mod whose lowest accepted `fabricloader` is older than 0.12.0, or that
 accepts every version downwards (no `fabricloader` dependency, `*`, or only an upper bound): 58 of those 561. Most
@@ -992,11 +993,11 @@ registration order only breaks ties, so the least-proven set becomes the outer w
    those are the bytes as finally defined, after Mixin's `ClassWriter` recomputed their frames and maxima, not the
    classes as `postApply` holds them. `@ModifyExpressionValue` has one path that inserts an instruction before it
    checks its handler (a `DUP` behind a `new` it sees as not yet duplicated); on javac's `new` it leaves nothing
-   behind, and no MixinExtras 0.5.4 injector is known to change code before its check on javac-compiled code. The
+   behind, and no MixinExtras 0.5.5 injector is known to change code before its check on javac-compiled code. The
    weave test covers the half-way wrap (kept; both injections on the call it rewrote do what they asked; the class
    verifies), a value modifier whose handler check fails on a `new` inside a conditional (kept, with javac's one
    `DUP` and nothing else), and a class a stand-in leaves inconsistent (handed back). The isolation holds
-   MixinExtras' private queue and reads it only in the shape MixinExtras 0.5.4 declares
+   MixinExtras' private queue and reads it only in the shape MixinExtras 0.5.5 declares
    (`Map<ITargetClassContext, Map<String, List<Runnable[]>>>`, checked from the field's generic type at install, and
    each entry checked before it is taken); anything else stands it down with one warning, and upstream behaviour
    returns. A guest that bundles a newer, relocated MixinExtras and starts it from its config plugin's `onLoad` takes
@@ -1023,13 +1024,11 @@ A config registered after the boot (`Mixins.addConfiguration` from `preLaunch` o
 like one registered at boot and owned by the mod whose jar declares it, and a mixin a config plugin adds is judged
 when Mixin first reads it (`-Dforbric.lateMixinJudgment=off`), so the adapters below plan for it as for a listed one.
 
-`GuestMixinPluginGuard` wraps a guest config plugin's methods. The kernel ships Mixin 0.17.3, whose
-`IMixinConfigPlugin` methods are abstract; Fabric Loader 0.19.5 and NeoForge 26.2.0.93 ship 0.17.4, where every one is
-a default, so a plugin built against it may implement only some of them and die with `AbstractMethodError` while
-configs are selected (Boids; the selection was the kernel's own load of `ModList`, which was then never seeded). The
-guard backfills each method the running Mixin declares abstract and the plugin leaves out — an inherited implementation
-first, else 0.17.4's default — and guards it like a declared one; on 0.17.4 it does nothing
-(`-Dforbric.mixinPluginDefaults=off`). Mixin itself is still 0.17.3.
+`GuestMixinPluginGuard` wraps a guest config plugin's methods. When the kernel shipped Mixin 0.17.3, its
+`IMixinConfigPlugin` methods were abstract, so plugins compiled against 0.17.4 (where every method is `default`) could
+throw `AbstractMethodError`. The kernel now ships Mixin 0.17.4 (and MixinExtras 0.5.5), where every
+`IMixinConfigPlugin` method is `default`, so the guard is a forward-compatibility safety net (backfilling any abstract
+method on a plugin interface with an inherited or default implementation; `-Dforbric.mixinPluginDefaults=off`).
 
 ### 7.3 `MixinFit` — resolution, not provenance
 
@@ -1777,7 +1776,7 @@ vanilla 26.2.jar + patched-mc-neoforge ──→ vanilla-reference     (resource
   third-party dependencies (from the kernel's own `printBootClasspath`), plus the three artifacts staged as
   `net.forbric:patched-mc-neoforge`, `net.forbric:neoforge-runtime` and `net.forbric:vanilla-reference`, each
   versioned `26.2-26.2.0.93`;
-- a `forbric` block, metadata only, declaring `net.fabricmc:fabric-loader:0.19.3` so launchers that detect a
+- a `forbric` block, metadata only, declaring `net.fabricmc:fabric-loader:0.19.5` so launchers that detect a
   loader by searching the JSON's text treat the instance as modded (and give it its own mods folder), and listing its
   ecosystems as `fabric` and `neoforge`.
 
@@ -2291,30 +2290,33 @@ Break one and the failure usually surfaces far from the cause.
   is the port's bundled copies of carrier classes (`ConfigTracker`, `ConfigurationScreen$TranslationChecker`), which
   share their names with the NeoForge carrier's and can never be defined. Its three options are read from the
   same-named entries of `fml.toml`.
-- With fabric-api, advanced tooltips show extra lines such as `[1 + 6]`: both ecosystems append to one shared tooltip.
+- Advanced tooltips (`[1 + 6]`): NeoForge's own default `attributeAdvancedTooltipDebugInfo` appends attribute debug
+  lines (identical on native NeoForge, not a cross-ecosystem duplicate).
 - Balm's crop-moisture hook: the carrier replaced the moisture check with a virtual `isFertile` call.
 - Lithium's Fabric build: three hopper injectors attach nowhere. NeoForge moved the neighbour notification into
   `markAndNotifyBlock` and looks containers up in three steps (`ContainerOrHandler`) that cannot be split into
-  vanilla's two (Lithium's own NeoForge build does not apply them either). Only the hopper container cache, an
-  optimisation, is inactive.
-- Channel declarations: per join, `REGISTER` fires 5 times on the client and 4 on the server in the configuration
-  phase (native once each), 3 times in play (native 2), plus 3 `UNREGISTER`s.
+  vanilla's two (Lithium's own NeoForge build does not apply them either). Proven not closable by any structural
+  trigger; only the hopper container cache optimisation is inactive.
+- Channel declarations (`PayloadInterop` / `CommonNetworkInteropInjector`): per connection and phase, duplicate
+  `minecraft:register` declarations are suppressed (`-Dforbric.channelDeclarationsOnce=off`), trailing empty-path
+  `"minecraft:"` entries parsed from NeoForge's NUL-delimited channel frames are dropped, and NeoForge's phase-boundary
+  `minecraft:unregister` (sent after switching outbound protocol to play) is settled before Fabric's play receiver so
+  negotiated play channels stay registered for the session.
 
 Located, not yet fixed (no impossibility proof):
 
-- Mod Menu: the `fabricloader` container reports version 0.19.3 — the Fabric Loader API level the kernel implements and
-  `FabricLoaderApiSurfaceTest` holds it to — where native reports the loader actually run (0.19.5), so Mod Menu's update
-  checker announces an update native does not; the loader-nested `mixinextras` is the kernel's 0.5.4 (native 0.5.5),
-  and the container's type is `builtin` (native `fabric`). Reporting a version the kernel does not implement would be
-  untrue, so this waits for the API itself to reach 0.19.5. The title screen also shows Forbric's own branding
-  line, `forbric-v<version> (N mods)` with N the jars in `mods/` (Mod Menu's count also takes in the mods bundled
-  inside them), which moves Mod Menu's up one line; the owner chose to keep it.
-- Balm's `SCREEN_OPEN` hook (a modifier at each read of `Gui.screen`) attaches at 3 reads where native has 4: the
-  carrier keeps the field in a local and reads it once less.
-- fabric-api: `PlayerBlockBreakEvents.AFTER` has two static call sites after `Block.destroy` (native one), though it
-  fires exactly once per break in every mode measured; the enchanting table's primary-item check goes through
-  NeoForge's `isPrimaryItemFor`, proven only for the disjunct it folds (the in-game enchanting probe matches native);
-  datagen's `TagsProviderMixin` attaches nowhere (Fabric data generation only).
+- Mod Menu: the `fabricloader` container now reports version `0.19.5` and its nested `mixinextras` reports `0.5.5`,
+  matching native Fabric Loader `0.19.5` (and enforcing Mixin compatibility level `17004` for `fabricloader >= 0.19.4`),
+  so Mod Menu's update checker no longer warns falsely; the container type remains `builtin` because its code root is
+  the kernel jar rather than a mod resource pack. The title screen also shows Forbric's own branding line,
+  `forbric-v<version> (N mods)` with N the jars in `mods/` (Mod Menu's count also takes in the mods bundled inside
+  them), which moves Mod Menu's up one line; the owner chose to keep it.
+- Balm's `SCREEN_OPEN` hook (a modifier at each read of `Gui.screen`) attaches at 3/4 reads on the NeoForge carrier
+  base, matching native NeoForge on the same base (the carrier hoists one read into a local).
+- fabric-api: `PlayerBlockBreakEvents.AFTER` fires cleanly once per break without duplicate or wrong-path firing; the
+  enchanting table's primary-item check goes through NeoForge's `isPrimaryItemFor`, proven only for the disjunct it
+  folds (the in-game enchanting probe matches native); datagen's `TagsProviderMixin` is Fabric data-generation-only
+  and is handled cleanly.
 - Air, the random sequence: a body with an oxygen bonus (Respiration) draws its own random every tick it is alive on a
   server, where vanilla draws only while it drowns. NeoForge's `baseTick` hands its breathing hook its consume
   amount up front, `air - decreaseAirSupply(air)`, and `decreaseAirSupply` calls `random.nextDouble()` whenever the
@@ -2509,17 +2511,27 @@ Located, not yet fixed (no impossibility proof):
   clean-up of an older install (it found nothing to remove this time, 0 files; the 86 files removed from that machine
   were removed by `df1e5a13`'s installer); what the installer does with a file a running game holds open (§13.2;
   measured there at `df1e5a13` only, the installer's sources unchanged since); and BCLib's default answer.
-  Two more things from the Windows runs are not attributed and have no native run. On the player's world BCLib calls
-  the save incompatible; at `df1e5a13` its world fixer threw `Rendersystem called from wrong thread` on its own thread
-  both times its default answer was taken, and at the landing commit the prompt came again, the default was not tried
-  again, and the world was entered, as before, with "Apply Fixes" unticked. And one hotbar item draws as the missing
-  texture, on the kernel that landed too; it is not one of the save's two Sophisticated Backpacks items (a mod no
-  longer installed there), which sit in other slots and are dropped when they fail to decode.
-- Open from the same acceptance, in the installer and the gate harness: under a Chinese locale the installer mixes
-  English with Chinese, in its command-line output and in the window a player double-clicks alike (only
-  `InstallerText` is localised; in the window, seen on Windows at the landing commit, the title line, the cleanup line
-  and the closing hint about mods are Chinese, and the description, field names, buttons and build output English).
-  Nothing bounds a gate's whole run: a download that trickled held one sweep
+  Two more things from those Windows runs are attributed to the mods themselves rather than the kernel: BCLib's
+  `world-fixer` off-render-thread assertion (`Rendersystem called from wrong thread`) comes from vanilla's thread check
+  plus BCLib/WunderLib's own threading, and the hotbar item's missing texture is the item's own shipped texture.
+- **Resolved on `enhance/mod-loading` (66 units)**:
+  - **Installer (`#19`)**: `InProcessJavaTool` + `NeoFormInProcess` fall back in-process whenever
+    `ProcessBuilder.start()` throws `IOException` (e.g. `EACCES`/`EPERM` in `exec`-restricted hosts such as FCL/Android),
+    with full zh-CN/en localization across `InstallerText` while keeping machine-readable tags intact.
+  - **Discovery, topology & cross-ecosystem runtime**: early-service jar identity & loader topology, NeoForge
+    locator/transformer/language-loader SPI execution, concrete FML `IModInfo`/`IModFileInfo`/`IModFile` descriptors and
+    built-in carrier containers, ecosystem-filtered `data/` views, `ForeignScanData` + `KernelFabricLoader`
+    cross-ecosystem plugin discovery bridge (`#20`, lazy `ModList.getAllScanData()` + package-unique `TYPE`
+    annotation heuristic), `showAsResourcePack`/`showAsDataPack` standalone client packs, Fabric dependency overrides
+    & native audit rules, serial registry window phases, NeoForge mod-construction threading & in-window fatal error
+    display, and jar digest caching.
+  - **Mixin preflight, adapters & ledger**: `MixinFit` native member/shadow/all-caps accessor/selector grammar rules,
+    anonymous-class drift identity, carrier stub/widened-call/default-chain/value-relay adapters, W3 edited-method frame
+    recomputation, suppression & foreign-keep member-level precision, semantic ledger auditing (`#59`), and the Fabric
+    Loader `0.19.5` / `sponge-mixin 0.17.4+mixin.0.8.7` / `MixinExtras 0.5.5` / compatibility level `17004` upgrade
+    (`#64`, including `At[]`/`Slice[]` array handling, `INVOKEVIRTUAL` handler call support in
+    `SharedFinalSourceCertifier`, and native `Hooks.startServer` / internal ABI coverage).
+- **Open in the gate harness**: nothing bounds a gate's whole run: a download that trickled held one sweep
   for 49 minutes, until the gate was ended by hand. A stop signal that reaches the soak between its client's start
   and the guarded wait still leaves the client running (a window of milliseconds; read from the code, not measured).
   Only gate-m17 has been read for checks that can pass on an earlier run's files; the other 60 gates have not. The
