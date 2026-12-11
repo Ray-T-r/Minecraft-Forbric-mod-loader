@@ -115,7 +115,7 @@ public final class InstallerLocaleTest {
 		Path nonExecJava = work.resolve("fake-java");
 		Files.createDirectories(work);
 		Files.writeString(nonExecJava, "not executable");
-		Files.setPosixFilePermissions(nonExecJava, PosixFilePermissions.fromString("rw-r--r--"));
+		setNonExecutable(nonExecJava);
 		Path emptyArtifacts = Files.createDirectories(work.resolve("empty-artifacts"));
 		List<String> failLines = new ArrayList<>();
 		Doctor.Report failReport = new Doctor(failLines::add).examine(emptyMc, nonExecJava, emptyArtifacts);
@@ -219,7 +219,7 @@ public final class InstallerLocaleTest {
 		Path nonExecJava = work.resolve("non-exec-java");
 		Files.createDirectories(work);
 		Files.writeString(nonExecJava, "#!/bin/sh\nexit 0\n");
-		Files.setPosixFilePermissions(nonExecJava, PosixFilePermissions.fromString("rw-r--r--"));
+		setNonExecutable(nonExecJava);
 		JdkLocator.Jvm nonExecJvm = new JdkLocator.Jvm(nonExecJava, Runtime.version().feature(), "0644");
 		String osStartError = JdkLocator.probe(nonExecJava).startFailure();
 		List<String> extraVerbatim = osStartError != null ? List.of(osStartError) : List.of();
@@ -508,6 +508,12 @@ public final class InstallerLocaleTest {
 				throw new AssertionError(label + " contains untranslated English prose (\"" + m.group()
 						+ "\") in line:\n  raw: " + raw + "\n  cleaned: " + s);
 			}
+		}
+	}
+
+	private static void setNonExecutable(Path file) throws IOException {
+		if (Files.getFileStore(file).supportsFileAttributeView("posix")) {
+			Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-r--r--"));
 		}
 	}
 

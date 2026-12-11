@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import javax.tools.ToolProvider;
@@ -70,10 +71,12 @@ public final class LinkCheckToolInProcessTest {
 		Path game = work.resolve("game.jar");
 		jar(gameClasses, game);
 
-		// A 0644 non-executable file causes ProcessBuilder.start() to throw IOException (error=13, Permission denied).
+		// A 0644 non-executable file (or plain script without .exe/.cmd on Windows) causes ProcessBuilder.start() to throw IOException.
 		Path nonExecJava = work.resolve("non-exec-java");
 		Files.writeString(nonExecJava, "#!/bin/sh\nexit 0\n");
-		Files.setPosixFilePermissions(nonExecJava, PosixFilePermissions.fromString("rw-r--r--"));
+		if (Files.getFileStore(nonExecJava).supportsFileAttributeView("posix")) {
+			Files.setPosixFilePermissions(nonExecJava, PosixFilePermissions.fromString("rw-r--r--"));
+		}
 		JdkLocator.Jvm nonExecJvm = new JdkLocator.Jvm(nonExecJava, Runtime.version().feature(), "0644 test");
 
 		// 1) Valid pair runs in-process on both passes and logs dangling references: 0.
@@ -117,9 +120,14 @@ public final class LinkCheckToolInProcessTest {
 		Files.writeString(targetSrc, "package game; public class Target { public static int value = 7; }");
 		compile(gameClasses, null, targetSrc);
 		jar(gameClasses, game);
-		Path failingJava = work.resolve("failing-java");
-		Files.writeString(failingJava, "#!/bin/sh\necho \"child started and failed\"\nexit 7\n");
-		Files.setPosixFilePermissions(failingJava, PosixFilePermissions.fromString("rwxr-xr-x"));
+		boolean isWindows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+		Path failingJava = work.resolve(isWindows ? "failing-java.cmd" : "failing-java");
+		if (isWindows) {
+			Files.writeString(failingJava, "@echo off\r\necho child started and failed\r\nexit /b 7\r\n");
+		} else {
+			Files.writeString(failingJava, "#!/bin/sh\necho \"child started and failed\"\nexit 7\n");
+			Files.setPosixFilePermissions(failingJava, PosixFilePermissions.fromString("rwxr-xr-x"));
+		}
 		JdkLocator.Jvm failingJvm = new JdkLocator.Jvm(failingJava, Runtime.version().feature(), "exit-7 test");
 		logs.clear();
 		try {

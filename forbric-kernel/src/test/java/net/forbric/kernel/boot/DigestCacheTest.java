@@ -250,7 +250,7 @@ class DigestCacheTest {
 
 	/** Bytes the JVM read from files under the test's directory while {@code launch} ran. */
 	private long bytesRead(Launch launch) throws Exception {
-		Set<String> prefixes = Set.of(root.toAbsolutePath().toString(), root.toRealPath().toString());
+		Set<String> prefixes = new LinkedHashSet<>(List.of(root.toAbsolutePath().toString(), root.toRealPath().toString()));
 		Path dump = Files.createTempFile("digest-cache-test", ".jfr");
 		try (Recording recording = new Recording()) {
 			recording.enable("jdk.FileRead").withThreshold(Duration.ZERO).withoutStackTrace();
