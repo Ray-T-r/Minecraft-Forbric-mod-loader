@@ -53,6 +53,8 @@ import net.forbric.kernel.util.ForbricLog;
  */
 public final class MixinRenamedBodyEdges {
 	public static final String PROPERTY = "forbric.renamedBodyEdges";
+	/** {@code off}: do not route {@code RETURN} {@code @Inject}s from a 1-return wrapper into an extracted {@code PIECE} body. */
+	public static final String PIECE_RETURNS_PROPERTY = "forbric.renamedBodyEdges.pieceReturns";
 	private static final Set<String> EDGES = Set.of("HEAD", "TAIL", "RETURN");
 	private static final String INJECT = "Lorg/spongepowered/asm/mixin/injection/Inject;";
 	private static final String CALLBACK_INFO = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
@@ -77,7 +79,9 @@ public final class MixinRenamedBodyEdges {
 			if (injector == null || MixinFit.value(injector, "slice") != null || MixinFit.value(injector, "locals") != null
 					|| MixinFit.groupOf(handler) != null || handler.name.endsWith(INNER_SUFFIX) || handler.name.contains(EDGE_SUFFIX)) continue;
 			List<AnnotationNode> points = MixinFit.atNodes(injector);
-			if (points.isEmpty() || !points.stream().allMatch(MixinRenamedBodyEdges::edge)) continue;
+			boolean allEdges = !points.isEmpty() && points.stream().allMatch(MixinRenamedBodyEdges::edge);
+			boolean allReturns = !points.isEmpty() && points.stream().allMatch(MixinRenamedBodyEdges::returnPoint);
+			if (!allEdges && !allReturns) continue;
 			List<String> selectors = MixinFit.stringList(MixinFit.value(injector, "method"));
 			if (selectors.size() != 1) continue;
 			if (target == null) {
@@ -86,6 +90,19 @@ public final class MixinRenamedBodyEdges {
 			}
 			MethodNode named = MixinTargetSelectors.one(handler, target);
 			if (named == null) continue;
+			if (allReturns && pieceReturnsEnabled() && INJECT.equals(injector.desc)) {
+				MethodNode piece = multiReturnPieceBody(mixin, handler, injector, target, named, ecosystem);
+				if (piece != null) {
+					MixinPlayerWorldCallbackAdapter.set(injector, "method", new ArrayList<>(List.of(piece.name + piece.desc)));
+					added++;
+					ForbricLog.info("[Forbric/Mixin] %s: %s's RETURN injection on %s.%s%s moves into extracted body %s%s "
+							+ "(wrapper collapsed multi-return body; -D%s=off to keep)",
+							mixin.name.replace('/', '.'), handler.name, target.name.replace('/', '.'),
+							named.name, named.desc, piece.name, piece.desc, PIECE_RETURNS_PROPERTY);
+					continue;
+				}
+			}
+			if (!allEdges) continue;
 			MethodNode renamed = renamedBody(target, named, ecosystem);
 			if (renamed == null || !forwardsTo(target, named, renamed) || !runsWithoutPassingThrough(target, renamed, named)) continue;
 			List<MethodNode> forwarders = new ArrayList<>();
@@ -287,6 +304,78 @@ public final class MixinRenamedBodyEdges {
 				for (Object argument : dynamic.bsmArgs) {
 					if (argument instanceof Handle handle && handle.getOwner().equals(target.name) && handle.getName().equals(renamed.name)
 							&& handle.getDesc().equals(renamed.desc)) return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private static boolean pieceReturnsEnabled() {
+		return !"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(PIECE_RETURNS_PROPERTY, "on"));
+	}
+
+	private static boolean returnPoint(AnnotationNode at) {
+		String value = MixinFit.asString(MixinFit.value(at, "value"));
+		return "RETURN".equals(value) && MixinFit.value(at, "slice") == null;
+	}
+
+	/**
+	 * When {@code named} is a wrapper around a single extracted {@link CarrierRenames.Kind#PIECE} body that carries
+	 * multiple returns while {@code named} collapsed them (e.g. {@code AnvilMenu.createResult -> createResultInternal},
+	 * {@code ServerPlayer.startSleepInBed -> lambda$startSleepInBed$0}), returns that extracted body if the handler's
+	 * signature and cancel semantics are valid there.
+	 */
+	private static MethodNode multiReturnPieceBody(ClassNode mixin, MethodNode handler, AnnotationNode injector,
+			ClassNode target, MethodNode named, Ecosystem ecosystem) {
+		int wrapperReturns = countReturns(named);
+		if (wrapperReturns > 2) return null;
+		MethodNode found = null;
+		List<CarrierRenames.Row> foundRows = null;
+		for (MethodNode candidate : target.methods) {
+			if (candidate == named || !candidate.desc.equals(named.desc)
+					|| ((candidate.access ^ named.access) & Opcodes.ACC_STATIC) != 0) continue;
+			List<CarrierRenames.Row> rows = CarrierRenames.find(target.name, named.name + named.desc,
+					candidate.name + candidate.desc, ecosystem);
+			if (rows.isEmpty() || CarrierRenames.kind(rows) != CarrierRenames.Kind.PIECE
+					|| !CarrierRenames.called(rows) || !CarrierRenames.called(target, candidate)) continue;
+			if (countReturns(candidate) <= wrapperReturns) continue;
+			if (!forwardsToOrBinds(target, named, candidate)) continue;
+			if (found != null) return null;
+			found = candidate;
+			foundRows = rows;
+		}
+		if (found == null || !takesExactly(handler, found)) return null;
+		boolean cancellable = Boolean.TRUE.equals(MixinFit.value(injector, "cancellable"));
+		if (cancellable) {
+			boolean voidMethod = Type.getReturnType(found.desc).getSort() == Type.VOID;
+			boolean leftExit = CarrierRenames.exit(foundRows) == CarrierRenames.Exit.LEFT
+					&& CarrierRenames.returnsLefts(target, named, found)
+					&& MixinRetarget.cancelsOnlyWithLefts(mixin, handler, injector);
+			if (!voidMethod && !leftExit) return null;
+		}
+		return found;
+	}
+
+	private static int countReturns(MethodNode method) {
+		if (method == null || method.instructions == null) return 0;
+		int count = 0;
+		for (AbstractInsnNode insn : method.instructions) {
+			int op = insn.getOpcode();
+			if (op >= Opcodes.IRETURN && op <= Opcodes.RETURN) count++;
+		}
+		return count;
+	}
+
+	private static boolean forwardsToOrBinds(ClassNode target, MethodNode named, MethodNode candidate) {
+		if (forwardsTo(target, named, candidate)) return true;
+		if (named.instructions == null) return false;
+		for (AbstractInsnNode insn : named.instructions) {
+			if (insn instanceof InvokeDynamicInsnNode indy && indy.bsmArgs != null) {
+				for (Object arg : indy.bsmArgs) {
+					if (arg instanceof Handle h && h.getOwner().equals(target.name)
+							&& h.getName().equals(candidate.name) && h.getDesc().equals(candidate.desc)) {
+						return true;
+					}
 				}
 			}
 		}

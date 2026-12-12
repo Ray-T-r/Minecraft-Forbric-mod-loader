@@ -33,11 +33,16 @@ import net.forbric.kernel.transform.VanillaMemberTwinInjector;
  */
 @ResourceLock("ModCatalog")
 class NativeOnlyMemberAuditTest {
-	/** Vanilla's six-argument item-group constructor: NeoForge declares a thirteen-argument one and a builder's instead. */
+	/** Vanilla's six-argument item-group constructor: now given back by VanillaMemberTwinInjector's builder-ctor twin. */
 	private static final String TAB = "net/minecraft/world/item/CreativeModeTab";
 	private static final String TAB_VANILLA = "(Lnet/minecraft/world/item/CreativeModeTab$Row;ILnet/minecraft/world/item/CreativeModeTab$Type;"
 			+ "Lnet/minecraft/network/chat/Component;Ljava/util/function/Supplier;"
 			+ "Lnet/minecraft/world/item/CreativeModeTab$DisplayItemsGenerator;)V";
+	/** An un-twinned vanilla constructor absent from NeoForge's base. */
+	private static final String UNTWINNED = "com/mojang/blaze3d/vulkan/VulkanRenderPass";
+	private static final String UNTWINNED_DESC = "(Lcom/mojang/blaze3d/vulkan/VulkanDevice;Lcom/mojang/blaze3d/vulkan/VulkanCommandEncoder;"
+			+ "Lorg/lwjgl/vulkan/VkCommandBuffer;Lcom/mojang/blaze3d/vulkan/checkpoints/CheckpointExtension$CheckpointStorage;"
+			+ "Lcom/mojang/blaze3d/systems/RenderPass$RenderArea;IIZLjava/util/function/Supplier;)V";
 	/** Vanilla's five-argument loot-pool constructor: NeoForge appended an Optional, so a census twin gives it back. */
 	private static final String POOL = "net/minecraft/world/level/storage/loot/LootPool";
 	private static final String POOL_VANILLA = "(Ljava/util/List;Ljava/util/List;Ljava/util/List;"
@@ -60,7 +65,9 @@ class NativeOnlyMemberAuditTest {
 	@Test
 	void premisesTheShippedCensusesHold() {
 		assertTrue(NativeAbsentTargets.vanillaOnly(TAB, "<init>", TAB_VANILLA), "the base lacks vanilla's item-group constructor");
-		assertFalse(VanillaMemberTwinInjector.twinsMethod(TAB, "<init>", TAB_VANILLA), "and no twin gives it back");
+		assertTrue(VanillaMemberTwinInjector.twinsMethod(TAB, "<init>", TAB_VANILLA), "builder-backed census twin gives it back");
+		assertTrue(NativeAbsentTargets.vanillaOnly(UNTWINNED, "<init>", UNTWINNED_DESC), "the base lacks this vanilla constructor");
+		assertFalse(VanillaMemberTwinInjector.twinsMethod(UNTWINNED, "<init>", UNTWINNED_DESC), "and no twin gives it back");
 		assertTrue(NativeAbsentTargets.vanillaOnly(POOL, "<init>", POOL_VANILLA), "the base lacks vanilla's loot-pool constructor");
 		assertTrue(VanillaMemberTwinInjector.twinsMethod(POOL, "<init>", POOL_VANILLA), "a census twin gives it back");
 		assertTrue(NativeAbsentTargets.vanillaOnly(CODEC[0], CODEC[1], CODEC[2]));
@@ -69,19 +76,20 @@ class NativeOnlyMemberAuditTest {
 
 	@Test
 	void aCallNoTwinServesIsNamedWithWhatTheBaseDeclaresInstead(@TempDir Path dir) throws Exception {
-		Path base = jar(dir, "base.jar", TAB, declaring(TAB, "<init>", "(I)V"));
-		NativeOnlyMemberAudit.scan(List.of(jar(dir, "itemgroups.jar", "com/example/Calls", caller(TAB, "<init>", TAB_VANILLA, false))), base, "SERVER");
-		assertEquals(Map.of("itemgroups.jar", Set.of(TAB + "#<init>" + TAB_VANILLA)), NativeOnlyMemberAudit.hits());
+		Path base = jar(dir, "base.jar", UNTWINNED, declaring(UNTWINNED, "<init>", "(I)V"));
+		NativeOnlyMemberAudit.scan(List.of(jar(dir, "itemgroups.jar", "com/example/Calls", caller(UNTWINNED, "<init>", UNTWINNED_DESC, false))), base, "SERVER");
+		assertEquals(Map.of("itemgroups.jar", Set.of(UNTWINNED + "#<init>" + UNTWINNED_DESC)), NativeOnlyMemberAudit.hits());
 	}
 
 	@Test
 	void callsATwinServesOrTheCensusDoesNotListOrTheBaseDeclaresAreNotFindings(@TempDir Path dir) throws Exception {
-		Path base = jar(dir, "base.jar", TAB, declaring(TAB, "<init>", TAB_VANILLA));
+		Path base = jar(dir, "base.jar", UNTWINNED, declaring(UNTWINNED, "<init>", UNTWINNED_DESC));
 		NativeOnlyMemberAudit.scan(List.of(
 				jar(dir, "pool.jar", "com/example/Calls", caller(POOL, "<init>", POOL_VANILLA, false)),
+				jar(dir, "tab.jar", "com/example/Calls", caller(TAB, "<init>", TAB_VANILLA, false)),
 				jar(dir, "codec.jar", "com/example/Calls", caller(CODEC[0], CODEC[1], CODEC[2], true)),
 				jar(dir, "plain.jar", "com/example/Calls", caller("net/minecraft/world/item/Item", "toString", "()Ljava/lang/String;", false)),
-				jar(dir, "declared.jar", "com/example/Calls", caller(TAB, "<init>", TAB_VANILLA, false))), base, "SERVER");
+				jar(dir, "declared.jar", "com/example/Calls", caller(UNTWINNED, "<init>", UNTWINNED_DESC, false))), base, "SERVER");
 		assertEquals(Map.of(), NativeOnlyMemberAudit.hits(), "a census twin, a hand-written twin, a method the census does not "
 				+ "list, and one this launch's base declares");
 	}
@@ -92,8 +100,8 @@ class NativeOnlyMemberAuditTest {
 	 */
 	@Test
 	void aCallOnlyTheOtherSidesCodeMakesIsNotAFindingOnThisSide(@TempDir Path dir) throws Exception {
-		byte[] clientClass = environment(caller(TAB, "<init>", TAB_VANILLA, false), true);
-		byte[] clientMethod = environment(caller(TAB, "<init>", TAB_VANILLA, false), false);
+		byte[] clientClass = environment(caller(UNTWINNED, "<init>", UNTWINNED_DESC, false), true);
+		byte[] clientMethod = environment(caller(UNTWINNED, "<init>", UNTWINNED_DESC, false), false);
 		List<Path> jars = List.of(jar(dir, "clientclass.jar", "com/example/Calls", clientClass),
 				jar(dir, "clientmethod.jar", "com/example/Calls", clientMethod));
 		NativeOnlyMemberAudit.scan(jars, null, "SERVER");
@@ -104,7 +112,7 @@ class NativeOnlyMemberAuditTest {
 
 	@Test
 	void withoutABaseTheCensusIsTakenAsItIs(@TempDir Path dir) throws Exception {
-		NativeOnlyMemberAudit.scan(List.of(jar(dir, "itemgroups.jar", "com/example/Calls", caller(TAB, "<init>", TAB_VANILLA, false))), null, "SERVER");
+		NativeOnlyMemberAudit.scan(List.of(jar(dir, "itemgroups.jar", "com/example/Calls", caller(UNTWINNED, "<init>", UNTWINNED_DESC, false))), null, "SERVER");
 		assertEquals(Set.of("itemgroups.jar"), NativeOnlyMemberAudit.hits().keySet());
 	}
 
@@ -124,17 +132,17 @@ class NativeOnlyMemberAuditTest {
 				new ModCatalog.Entry(Ecosystem.FABRIC, "other", "Other", "1", "", List.of(), "other.jar", "", ""),
 				new ModCatalog.Entry(Ecosystem.FABRIC, "broken", "Broken", "1", "", List.of(), "broken.jar", "", "")));
 		ModCatalog.mark("broken", ModCatalog.Status.FAILED, "its entrypoint threw");
-		Path base = jar(dir, "base.jar", TAB, declaring(TAB, "<init>", "(I)V"));
-		byte[] calls = caller(TAB, "<init>", TAB_VANILLA, false);
+		Path base = jar(dir, "base.jar", UNTWINNED, declaring(UNTWINNED, "<init>", "(I)V"));
+		byte[] calls = caller(UNTWINNED, "<init>", UNTWINNED_DESC, false);
 		NativeOnlyMemberAudit.scan(List.of(jar(dir, "itemgroups.jar", "com/example/Calls", calls),
 				jar(dir, "other.jar", "com/example/Calls", caller(POOL, "<init>", POOL_VANILLA, false)),
 				jar(dir, "broken.jar", "com/example/Calls", calls)), base, "SERVER");
 		NativeOnlyMemberAudit.report();
 		List<ModCatalog.Entry> failures = ModCatalog.failures();
 		ModCatalog.Entry hit = failures.stream().filter(e -> e.modId().equals("itemgroups")).findFirst().orElse(null);
-		assertTrue(hit != null && hit.status() == ModCatalog.Status.DEGRADED && hit.statusDetail().startsWith("calls vanilla's "
-				+ "CreativeModeTab.<init>(CreativeModeTab$Row, int, CreativeModeTab$Type, Component, Supplier, "
-				+ "CreativeModeTab$DisplayItemsGenerator), which NeoForge's game has only as CreativeModeTab.<init>(int)"),
+		assertTrue(hit != null && hit.status() == ModCatalog.Status.DEGRADED
+				&& hit.statusDetail().startsWith("calls vanilla's VulkanRenderPass.<init>(")
+				&& hit.statusDetail().contains("which NeoForge's game has only as VulkanRenderPass.<init>(int)"),
 				String.valueOf(hit));
 		assertTrue(failures.stream().noneMatch(e -> e.modId().equals("other")), "a call a twin serves marks nobody");
 		ModCatalog.Entry broken = failures.stream().filter(e -> e.modId().equals("broken")).findFirst().orElse(null);

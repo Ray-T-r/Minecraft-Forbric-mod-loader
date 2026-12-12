@@ -16,11 +16,23 @@
 
 package net.forbric.kernel.runtime;
 
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
+
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.RegistryAccess;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.neoforge.common.conditions.ICondition;
 import net.neoforged.neoforge.event.AddServerReloadListenersEvent;
 import net.neoforged.neoforge.event.TagsUpdatedEvent;
 import net.neoforged.neoforge.registries.datamaps.DataMapsUpdatedEvent;
+import net.neoforged.neoforge.resource.ContextAwareReloadListener;
 import net.neoforged.neoforge.resource.NeoForgeReloadListeners;
 
 import net.forbric.kernel.util.Caught;
@@ -37,6 +49,11 @@ public final class KernelNeoDataMapWatch {
 
 	private static final java.util.concurrent.atomic.AtomicInteger GENERATION = new java.util.concurrent.atomic.AtomicInteger();
 	private static final java.util.concurrent.atomic.AtomicInteger APPLIED_THIS_GENERATION = new java.util.concurrent.atomic.AtomicInteger();
+	public static final String LATE_RELOAD_CONTEXT_PROPERTY = "forbric.lateReloadContext";
+	private static final Map<List<?>, List<ContextAwareReloadListener>> LATE_INJECTED =
+			Collections.synchronizedMap(new WeakHashMap<>());
+	private static volatile Method getContextMethod;
+	private static volatile Method getRegistryLookupMethod;
 
 	/**
 	 * Watches NeoForge's OWN data-map path: the carrier's {@code NeoForgeEventHandler.onResourceReload} registers a
@@ -76,6 +93,85 @@ public final class KernelNeoDataMapWatch {
 						+ "every mod's own data map are empty", GENERATION.get());
 			}
 		});
+	}
+
+	/**
+	 * Propagates NeoForge's reload context ({@code ICondition.IContext} + {@code HolderLookup.Provider}) from any
+	 * already-injected {@link ContextAwareReloadListener} in {@code listeners} to sibling
+	 * {@link ContextAwareReloadListener}s appended inside {@code SimpleReloadInstance.create} (after
+	 * {@code ReloadableServerResources}'s own {@code injectContext} loop).
+	 */
+	public static void injectLateReloadContext(List<?> listeners) {
+		if ("off".equalsIgnoreCase(System.getProperty(LATE_RELOAD_CONTEXT_PROPERTY, "on"))) return;
+		if (listeners == null || listeners.isEmpty()) return;
+		try {
+			ICondition.IContext donorContext = null;
+			HolderLookup.Provider donorLookup = null;
+			for (Object listener : listeners) {
+				if (!(listener instanceof ContextAwareReloadListener aware)) continue;
+				HolderLookup.Provider lookup = readRegistryLookup(aware);
+				if (lookup != null && lookup != RegistryAccess.EMPTY) {
+					donorContext = readContext(aware);
+					donorLookup = lookup;
+					break;
+				}
+			}
+			if (donorLookup == null) return;
+			if (donorContext == null) donorContext = ICondition.IContext.EMPTY;
+			List<ContextAwareReloadListener> injected = new ArrayList<>();
+			for (Object listener : listeners) {
+				if (!(listener instanceof ContextAwareReloadListener aware)) continue;
+				HolderLookup.Provider lookup = readRegistryLookup(aware);
+				if (lookup == null || lookup == RegistryAccess.EMPTY) {
+					aware.injectContext(donorContext, donorLookup);
+					injected.add(aware);
+				}
+			}
+			if (!injected.isEmpty()) {
+				LATE_INJECTED.put(listeners, injected);
+				ForbricLog.debug("[Forbric/Worldgen] propagated live reload context to %d late-added "
+						+ "ContextAwareReloadListener(s) (-D%s=off to disable)", injected.size(),
+						LATE_RELOAD_CONTEXT_PROPERTY);
+			}
+		} catch (Throwable t) {
+			Caught.warn(t, "[Forbric/Worldgen] could not propagate reload context to late-added reload listeners");
+		}
+	}
+
+	/** Clears reload context on listeners injected by {@link #injectLateReloadContext(List)} when the reload ends. */
+	public static void scheduleLateReloadContextClear(List<?> listeners, CompletableFuture<?> allDone) {
+		if (listeners == null) return;
+		List<ContextAwareReloadListener> injected = LATE_INJECTED.remove(listeners);
+		if (injected == null || injected.isEmpty() || allDone == null) return;
+		allDone.whenComplete((r, e) -> {
+			for (ContextAwareReloadListener aware : injected) {
+				try {
+					aware.injectContext(ICondition.IContext.EMPTY, RegistryAccess.EMPTY);
+				} catch (Throwable t) {
+					Caught.expected(t);
+				}
+			}
+		});
+	}
+
+	private static ICondition.IContext readContext(ContextAwareReloadListener listener) throws Exception {
+		Method m = getContextMethod;
+		if (m == null) {
+			m = ContextAwareReloadListener.class.getDeclaredMethod("getContext");
+			m.setAccessible(true);
+			getContextMethod = m;
+		}
+		return (ICondition.IContext) m.invoke(listener);
+	}
+
+	private static HolderLookup.Provider readRegistryLookup(ContextAwareReloadListener listener) throws Exception {
+		Method m = getRegistryLookupMethod;
+		if (m == null) {
+			m = ContextAwareReloadListener.class.getDeclaredMethod("getRegistryLookup");
+			m.setAccessible(true);
+			getRegistryLookupMethod = m;
+		}
+		return (HolderLookup.Provider) m.invoke(listener);
 	}
 
 }

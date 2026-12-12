@@ -8,6 +8,7 @@ import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -15,6 +16,7 @@ import org.objectweb.asm.tree.VarInsnNode;
 
 import net.forbric.kernel.boot.FabricRegistryWindow;
 import net.forbric.kernel.util.ForbricLog;
+import net.forbric.kernel.util.ForbricSwitches;
 
 /**
  * Lets the built-in registries be written before Fabric's registry freeze point, as a Fabric game with fabric-api has
@@ -43,6 +45,9 @@ import net.forbric.kernel.util.ForbricLog;
  */
 public final class FabricRegistryWindowInjector implements ClassTransformer {
 	public static final String TARGET = "net.minecraft.core.MappedRegistry";
+	public static final String DEFERRED_REGISTER = "net.neoforged.neoforge.registries.DeferredRegister";
+	public static final String DEFERRED_HOLDER = "net.neoforged.neoforge.registries.DeferredHolder";
+	public static final String ON_DEMAND_PROPERTY = "forbric.foreignShimRegistries.onDemandBind";
 	static final String OWNER = "net/minecraft/core/MappedRegistry";
 	static final String METHOD = "validateWrite";
 	static final String METHOD_DESC = "(Lnet/minecraft/resources/ResourceKey;)V";
@@ -53,6 +58,16 @@ public final class FabricRegistryWindowInjector implements ClassTransformer {
 	static final String FREEZE_DESC = "()Lnet/minecraft/core/Registry;";
 	static final String INTRUSIVE = "unregisteredIntrusiveHolders";
 	static final String CARRY_HOOK = "carryIntrusiveHolders";
+	static final String SHIM_HOOK_OWNER = "net/forbric/kernel/runtime/KernelForeignShimRegistries";
+	private static final String DEFERRED_REGISTER_OWNER = "net/neoforged/neoforge/registries/DeferredRegister";
+	private static final String DEFERRED_HOLDER_OWNER = "net/neoforged/neoforge/registries/DeferredHolder";
+	private static final String REGISTER_EVENT_OWNER = "net/neoforged/neoforge/registries/RegisterEvent";
+
+	public static boolean onDemandBindEnabled() {
+		return FabricRegistryWindow.enabled()
+				&& !"off".equalsIgnoreCase(ForbricSwitches.get("forbric.foreignShimRegistries", "on"))
+				&& !"off".equalsIgnoreCase(ForbricSwitches.get(ON_DEMAND_PROPERTY, "on"));
+	}
 
 	@Override
 	public String name() {
@@ -62,15 +77,28 @@ public final class FabricRegistryWindowInjector implements ClassTransformer {
 	@Override
 	public AnchorSet anchors() {
 		if (!FabricRegistryWindow.enabled()) return AnchorSet.scanned("switched off by -D" + FabricRegistryWindow.PROPERTY);
-		return AnchorSet.of(new AnchorSet.Anchor(TARGET, AnchorSet.Severity.REQUIRED,
+		AnchorSet.Anchor mapped = new AnchorSet.Anchor(TARGET, AnchorSet.Severity.REQUIRED,
 				"a Fabric mod registering before the Fabric entrypoints (woken early by another mod) writes into a frozen "
 						+ "registry; a new registry's key is left in NeoForge's registration order without a registry and "
-						+ "GameData.postRegisterEvents stops the boot"));
+						+ "GameData.postRegisterEvents stops the boot");
+		if (!onDemandBindEnabled()) return AnchorSet.of(mapped);
+		return AnchorSet.of(mapped,
+				new AnchorSet.Anchor(DEFERRED_REGISTER, AnchorSet.Severity.REQUIRED,
+						"tracks pending DeferredHolders and skips duplicate RegisterEvent registration for entries bound on demand during Fabric's open window"),
+				new AnchorSet.Anchor(DEFERRED_HOLDER, AnchorSet.Severity.REQUIRED,
+						"binds pending DeferredHolders on demand when dereferenced during Fabric's open window before their DeferredRegister attached to a bus"));
 	}
 
 	@Override
 	public byte[] transform(String className, byte[] bytes, TransformContext context) {
-		if (!FabricRegistryWindow.enabled() || bytes == null || bytes.length == 0 || !TARGET.equals(className)) return bytes;
+		if (!FabricRegistryWindow.enabled() || bytes == null || bytes.length == 0) return bytes;
+		if (DEFERRED_REGISTER.equals(className)) {
+			return onDemandBindEnabled() ? transformDeferredRegister(bytes) : bytes;
+		}
+		if (DEFERRED_HOLDER.equals(className)) {
+			return onDemandBindEnabled() ? transformDeferredHolder(bytes) : bytes;
+		}
+		if (!TARGET.equals(className)) return bytes;
 		ClassNode node = new ClassNode();
 		new ClassReader(bytes).accept(node, 0);
 		MethodNode validate = node.methods.stream()
@@ -153,5 +181,110 @@ public final class FabricRegistryWindowInjector implements ClassTransformer {
 			found = jump;
 		}
 		return found;
+	}
+
+	/**
+	 * Hooks {@code DeferredRegister.register(String, Function)} to remember which {@code DeferredRegister} owns each
+	 * pending {@code DeferredHolder}, and routes {@code DeferredRegister.addEntries(RegisterEvent)}'s
+	 * {@code RegisterEvent.register(...)} call through {@code KernelForeignShimRegistries.registerEntryIfUnbound} so an
+	 * entry already bound on demand during Fabric's open window is not registered twice while {@code getEntries()}
+	 * remains intact.
+	 */
+	private static byte[] transformDeferredRegister(byte[] bytes) {
+		ClassNode node = new ClassNode();
+		new ClassReader(bytes).accept(node, 0);
+		MethodNode register = node.methods.stream()
+				.filter(m -> "register".equals(m.name)
+						&& "(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredHolder;".equals(m.desc)
+						&& (m.access & Opcodes.ACC_STATIC) == 0)
+				.findFirst().orElse(null);
+		MethodNode addEntries = node.methods.stream()
+				.filter(m -> "addEntries".equals(m.name)
+						&& "(Lnet/neoforged/neoforge/registries/RegisterEvent;)V".equals(m.desc)
+						&& (m.access & Opcodes.ACC_STATIC) == 0)
+				.findFirst().orElse(null);
+		if (register == null || addEntries == null) return bytes;
+
+		MethodInsnNode eventRegisterCall = null;
+		for (AbstractInsnNode insn = addEntries.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+			if (insn instanceof MethodInsnNode call && SHIM_HOOK_OWNER.equals(call.owner)) return bytes;
+			if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKEVIRTUAL
+					&& REGISTER_EVENT_OWNER.equals(call.owner) && "register".equals(call.name)
+					&& "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;Ljava/util/function/Supplier;)V".equals(call.desc)) {
+				if (eventRegisterCall != null) return bytes;
+				eventRegisterCall = call;
+			}
+		}
+		if (eventRegisterCall == null) return bytes;
+
+		int trackedReturns = 0;
+		for (AbstractInsnNode insn : register.instructions.toArray()) {
+			if (insn instanceof MethodInsnNode call && SHIM_HOOK_OWNER.equals(call.owner)) return bytes;
+			if (insn.getOpcode() == Opcodes.ARETURN) {
+				InsnList track = new InsnList();
+				track.add(new InsnNode(Opcodes.DUP));
+				track.add(new VarInsnNode(Opcodes.ALOAD, 0));
+				track.add(new MethodInsnNode(Opcodes.INVOKESTATIC, SHIM_HOOK_OWNER, "trackPendingHolder",
+						"(Ljava/lang/Object;Ljava/lang/Object;)V", false));
+				register.instructions.insertBefore(insn, track);
+				trackedReturns++;
+			}
+		}
+		if (trackedReturns == 0) return bytes;
+
+		addEntries.instructions.set(eventRegisterCall, new MethodInsnNode(Opcodes.INVOKESTATIC, SHIM_HOOK_OWNER,
+				"registerEntryIfUnbound",
+				"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V", false));
+
+		ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		node.accept(writer);
+		ForbricLog.debug("[Forbric/RegistrySync] DeferredRegister tracks pending DeferredHolders for on-demand binding "
+				+ "during Fabric's open window");
+		return writer.toByteArray();
+	}
+
+	/**
+	 * Hooks the cold {@code this.holder == null} branch of {@code DeferredHolder.value()} right before it throws
+	 * {@code NullPointerException("Trying to access unbound value: ...")}: asks
+	 * {@code KernelForeignShimRegistries.tryBindOnDemand(this)}, and if it bound during Fabric's open window jumps to
+	 * the existing {@code IFNONNULL} bound target. Zero extra instructions run on the already-bound fast path.
+	 */
+	private static byte[] transformDeferredHolder(byte[] bytes) {
+		ClassNode node = new ClassNode();
+		new ClassReader(bytes).accept(node, 0);
+		MethodNode value = node.methods.stream()
+				.filter(m -> "value".equals(m.name) && "()Ljava/lang/Object;".equals(m.desc)
+						&& (m.access & Opcodes.ACC_STATIC) == 0)
+				.findFirst().orElse(null);
+		if (value == null) return bytes;
+
+		JumpInsnNode boundJump = null;
+		for (AbstractInsnNode insn = value.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+			if (insn instanceof MethodInsnNode call && SHIM_HOOK_OWNER.equals(call.owner)) return bytes;
+			if (insn instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETFIELD
+					&& DEFERRED_HOLDER_OWNER.equals(field.owner) && "holder".equals(field.name)
+					&& "Lnet/minecraft/core/Holder;".equals(field.desc)) {
+				AbstractInsnNode next = field.getNext();
+				while (next != null && next.getOpcode() < 0) next = next.getNext();
+				if (next instanceof JumpInsnNode jump && jump.getOpcode() == Opcodes.IFNONNULL) {
+					if (boundJump != null) return bytes;
+					boundJump = jump;
+				}
+			}
+		}
+		if (boundJump == null) return bytes;
+
+		InsnList tryBind = new InsnList();
+		tryBind.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		tryBind.add(new MethodInsnNode(Opcodes.INVOKESTATIC, SHIM_HOOK_OWNER, "tryBindOnDemand",
+				"(Ljava/lang/Object;)Z", false));
+		tryBind.add(new JumpInsnNode(Opcodes.IFNE, boundJump.label));
+		value.instructions.insert(boundJump, tryBind);
+
+		ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		node.accept(writer);
+		ForbricLog.debug("[Forbric/RegistrySync] DeferredHolder.value() asks Fabric's registry window for on-demand "
+				+ "binding before throwing unbound NPE");
+		return writer.toByteArray();
 	}
 }

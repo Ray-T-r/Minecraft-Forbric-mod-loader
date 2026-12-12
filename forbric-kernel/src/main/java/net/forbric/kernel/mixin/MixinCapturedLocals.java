@@ -90,15 +90,29 @@ public final class MixinCapturedLocals {
 				original = references.apply(ecosystem, owners.getFirst());
 				if (current == null || original == null) return converted;
 			}
-			MethodNode before = MixinTargetSelectors.one(handler, original), after = MixinTargetSelectors.one(handler, current);
-			if (before == null || after == null || !before.name.equals(after.name) || !before.desc.equals(after.desc)) continue;
-			Map<Integer, Integer> locals = convert(handler, points.getFirst(), original, before, current, after);
+			MethodNode before = MixinTargetSelectors.one(handler, original), boundAfter = MixinTargetSelectors.one(handler, current);
+			if (before == null || boundAfter == null || !before.name.equals(boundAfter.name) || !before.desc.equals(boundAfter.desc)) continue;
+			MethodNode after = boundAfter;
+			boolean viaStub = false;
+			if (MixinStubRebind.enabled()) {
+				MixinStubRebind.Delegation delegation = MixinStubRebind.delegation(current, boundAfter);
+				if (delegation != null) {
+					MixinStubRebind.Row row = MixinStubRebind.carrierStubs().get(
+							MixinStubRebind.stubRowKey(current.name, boundAfter, delegation.delegate()));
+					if (row != null && row.ranOnCode(ecosystem)) {
+						after = delegation.delegate();
+						viaStub = true;
+					}
+				}
+			}
+			Map<Integer, Integer> locals = convert(handler, points.getFirst(), original, before, current, after, viaStub);
 			if (locals == null) continue;
 			apply(handler, injector, locals);
 			converted++;
 			ForbricLog.info("[Forbric/Mixin] %s: %s's locals capture in %s.%s%s now reads each captured local where the current body "
-					+ "keeps it (handler parameter → slot %s): the carrier declares other locals there, and the capture's list no longer "
-					+ "matched", mixin.name.replace('/', '.'), handler.name, current.name.replace('/', '.'), after.name, after.desc, locals);
+					+ "keeps it (handler parameter → slot %s): the carrier %s, and the capture's list no longer matched",
+					mixin.name.replace('/', '.'), handler.name, current.name.replace('/', '.'), after.name, after.desc, locals,
+					viaStub ? "moved the body behind a forwarding stub" : "declares other locals there");
 		}
 		return converted;
 	}
@@ -112,6 +126,16 @@ public final class MixinCapturedLocals {
 	/** Handler parameter → current slot for every captured parameter; null when any is not proved. */
 	static Map<Integer, Integer> convert(MethodNode handler, AnnotationNode at, ClassNode originalOwner, MethodNode before,
 			ClassNode currentOwner, MethodNode after) {
+		return convert(handler, at, originalOwner, before, currentOwner, after, false);
+	}
+
+	/**
+	 * Handler parameter → current slot for every captured parameter; null when any is not proved. When {@code forceConvert}
+	 * is true (the current method is a widened stub delegate), converts {@code CAPTURE_*} to {@code @Local(index)} even if
+	 * the delegate's front locals happen to align, so {@link MixinStubRebind} can move the injector off the stub.
+	 */
+	static Map<Integer, Integer> convert(MethodNode handler, AnnotationNode at, ClassNode originalOwner, MethodNode before,
+			ClassNode currentOwner, MethodNode after, boolean forceConvert) {
 		List<AbstractInsnNode[]> pairs = pairs(at, originalOwner, before, currentOwner, after);
 		if (pairs == null) return null;
 		Type[] params = Type.getArgumentTypes(handler.desc);
@@ -120,7 +144,7 @@ public final class MixinCapturedLocals {
 		Frame<SourceValue>[] nativeFrames = sources(originalOwner.name, before), mergedFrames = sources(currentOwner.name, after);
 		if (nativeFrames == null || mergedFrames == null) return null;
 		// One index reads one slot at every point: each pair must prove the same slots. Where the current body lists the
-		// same locals in front at every point, the capture still matches as written: nothing to change.
+		// same locals in front at every point, the capture still matches as written: nothing to change (unless forced via stub).
 		Map<Integer, Integer> result = null;
 		boolean asWritten = true;
 		for (AbstractInsnNode[] pair : pairs) {
@@ -129,7 +153,7 @@ public final class MixinCapturedLocals {
 			result = proved;
 			asWritten &= listedAsWritten(after, mergedFrames, pair[1], proved);
 		}
-		return asWritten ? null : result;
+		return (!forceConvert && asWritten) ? null : result;
 	}
 
 	/**

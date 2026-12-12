@@ -948,6 +948,20 @@ public final class KernelBoot {
 		// carrier's copy wins, and the port's own compiled call sites then meet an API it was not built against.
 		// PortingLayerAudit reports every such skew; this adapts the one that is fatal.
 		chain.register(TransformPhase.COREMOD, new ConfigApiAbiInjector(name -> readDeclaration(loader, name)));
+		if (net.forbric.kernel.transform.PortingLayerMethodMerger.enabled()) {
+			var portCandidates = PortingLayerAudit.collectedMethodCandidates();
+			if (!portCandidates.isEmpty()) {
+				chain.register(TransformPhase.COREMOD,
+						new net.forbric.kernel.transform.PortingLayerMethodMerger(portCandidates, internal -> {
+							try (var in = loader.getGameResourceAsStream(internal + ".class")) {
+								return in == null ? null : in.readAllBytes();
+							} catch (java.io.IOException unreadable) {
+								Caught.expected(unreadable);
+								return null;
+							}
+						}));
+			}
+		}
 
 		// Both sides: route ReloadableServerRegistries' two loot seams through the kernel so fabric-loot-api-v3's
 		// LootTableEvents fire from NeoForge's own LootTableLoadEvent point — its mixin cannot fit NeoForge's base.
@@ -1143,9 +1157,11 @@ public final class KernelBoot {
 				topLevelForgeFamilyJars, jar -> MultiLoaderArbiter.claimOf(jar).ownedBy(Ecosystem.NEOFORGE),
 				gameArgs.toArray(new String[0]));
 		java.util.Set<Path> failedBootstrapJars = NeoGraphicsBootstrappers.failedJars(bootstrapOutcomes);
+		List<Path> activeModJars = modJars;
 		if (!failedBootstrapJars.isEmpty()) {
 			forgeMixinDecls = NeoGraphicsBootstrappers.filterFailedMixins(forgeMixinDecls, failedBootstrapJars);
-			KernelLifecycle.setModJars(NeoGraphicsBootstrappers.filterFailedModJars(modJars, failedBootstrapJars));
+			activeModJars = NeoGraphicsBootstrappers.filterFailedModJars(modJars, failedBootstrapJars);
+			KernelLifecycle.setModJars(activeModJars);
 		}
 		// NeoForge's FMLEnvironment is stateless, so nothing else needs seeding before Mixin: seeding it late could
 		// only THROW, which is loud.
@@ -1247,6 +1263,9 @@ public final class KernelBoot {
 		// BlockableEventLoop mixin and the boot died. On Fabric nothing loads a game class before preLaunch has run.
 		// It only reports, so running it later costs nothing but its place in the log. See KernelRuntimeClasses.
 		KernelRuntimeClasses.verify(loader);
+		// Pre-seed ModList with real NeoForge mod containers before Main.main -> Bootstrap.bootStrap() so mixins on
+		// MappedRegistry.register inside BuiltInRegistries.<clinit> find ModList.get().getModContainerById(id).
+		KernelModLoader.preSeedModList(loader, activeModJars);
 
 		Class<?> mainClass = Class.forName(side.entryClass, false, loader);
 		if (lifecycleHook.missedRequiredExcision()) {
@@ -1784,6 +1803,8 @@ public final class KernelBoot {
 			List<Path> jars, List<KernelForgeFamilyMixins.ForgeMixinConfig> configs) throws IOException {
 		boolean forgeFamily = false;
 		java.util.Map<Ecosystem, net.forbric.kernel.metadata.forge.ForgeModsToml> tomls = new java.util.HashMap<>();
+		List<String> gameLibraryMixins = List.of();
+		String gameLibraryId = null;
 		try (java.util.jar.JarFile zip = new java.util.jar.JarFile(jar.toFile())) {
 			var entry = zip.getJarEntry(ForbricModDiscoverer.NEOFORGE_MANIFEST);
 			if (entry != null) try (var in = zip.getInputStream(entry)) {
@@ -1791,6 +1812,32 @@ public final class KernelBoot {
 			} catch (RuntimeException unreadable) {
 				// Discovery below records this manifest's failure and yields no mods for its family.
 				Caught.expected(unreadable);
+			}
+			if (entry == null
+					&& zip.getJarEntry(ForbricModDiscoverer.FORGE_MANIFEST) == null
+					&& zip.getJarEntry(ForbricModDiscoverer.FABRIC_MANIFEST) == null
+					&& !"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get("forbric.gameLibraryManifestMixins", "on"))) {
+				java.util.jar.Manifest mf = zip.getManifest();
+				if (mf != null) {
+					String modType = mf.getMainAttributes().getValue("FMLModType");
+					if (modType != null && (modType.strip().equalsIgnoreCase("GAMELIBRARY")
+							|| modType.strip().equalsIgnoreCase("LIBRARY"))) {
+						String attr = mf.getMainAttributes().getValue("MixinConfigs");
+						if (attr != null && !attr.isBlank()) {
+							List<String> found = new ArrayList<>();
+							for (String raw : attr.split(",")) {
+								String cfg = raw.strip();
+								if (!cfg.isEmpty() && zip.getJarEntry(cfg) != null) found.add(cfg);
+							}
+							if (!found.isEmpty()) {
+								gameLibraryMixins = List.copyOf(found);
+								String auto = mf.getMainAttributes().getValue("Automatic-Module-Name");
+								gameLibraryId = (auto != null && !auto.isBlank()) ? auto.strip()
+										: jar.getFileName().toString().replaceFirst("\\.jar$", "");
+							}
+						}
+					}
+				}
 			}
 		}
 		java.util.Set<String> seen = new java.util.LinkedHashSet<>();
@@ -1811,6 +1858,15 @@ public final class KernelBoot {
 									? tomls.get(mod.getEcosystem()).getMixinRequiredMods(config) : List.of()));
 				}
 			}
+		}
+		if (!gameLibraryMixins.isEmpty()) {
+			for (String config : gameLibraryMixins) {
+				if (seen.add(Ecosystem.NEOFORGE + "\0" + gameLibraryId + "\0" + config)) {
+					configs.add(new KernelForgeFamilyMixins.ForgeMixinConfig(config, gameLibraryId, jar, Ecosystem.NEOFORGE));
+				}
+			}
+			ForbricLog.info("[Forbric/Discovery] %s (FMLModType GAMELIBRARY/LIBRARY) declares manifest MixinConfigs %s",
+					jar.getFileName(), gameLibraryMixins);
 		}
 		// An early-service jar of mods/ declares no mod (EarlyServiceJars), but it is a NeoForge jar of mods/ all the same:
 		// its classes go on the game as genuine FML's do, and the GraphicsBootstrapper it lists runs from this list.

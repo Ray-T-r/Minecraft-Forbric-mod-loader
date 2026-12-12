@@ -149,6 +149,8 @@ public final class KernelRuntimeClasses {
 		// never reached it. See KernelForeignShimKeys and KernelForeignShimContext.
 		CLASSES.put("net.forbric.kernel.runtime.KernelForeignShimKeys", new Entry(Origin.COMPILED, List.of(
 				new Call("deliver", int.class, java.util.Collection.class))));
+		CLASSES.put("net.forbric.kernel.runtime.KernelForeignShimRegistries", new Entry(Origin.COMPILED, List.of(
+				new Call("wrapBus", Object.class, Object.class))));
 		CLASSES.put("net.forbric.kernel.runtime.KernelConfigLoad", new Entry(Origin.COMPILED, List.of(
 				new Call("loadEarly", void.class, List.class),
 				new Call("openLate", List.class, List.class))));

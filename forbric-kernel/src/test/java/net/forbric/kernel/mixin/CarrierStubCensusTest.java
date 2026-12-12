@@ -72,14 +72,23 @@ class CarrierStubCensusTest {
 					if ((stub.access & (org.objectweb.asm.Opcodes.ACC_BRIDGE | org.objectweb.asm.Opcodes.ACC_SYNTHETIC)) != 0) continue;
 					MixinStubRebind.Delegation delegation = MixinStubRebind.delegation(merged, stub);
 					if (delegation == null) continue;
+					String delegateName = delegation.delegate().name;
 					String delegate = delegation.delegate().desc;
-					if (!declares(original, stub.name, stub.desc) || declares(original, delegation.delegate().name, delegate)) continue;
+					boolean renamed = !delegateName.equals(stub.name);
+					if (renamed) {
+						// Renamed+widened stubs must be pure (non-computed) and forward every stub parameter unchanged.
+						if (delegation.computed()) continue;
+						boolean allForwarded = true;
+						for (int p : delegation.positions()) if (p < 0) { allForwarded = false; break; }
+						if (!allForwarded) continue;
+					}
+					if (!declares(original, stub.name, stub.desc) || declares(original, delegateName, delegate)) continue;
 					if (delegation.computed() && mergedCalls == null) {
 						TestFixtures.require(Fixture.GAME_SIDE, Files.isDirectory(KERNEL_RUNTIME), "the patched game's callers include the kernel's");
 						mergedCalls = callers(List.of(twinned, NEO_RUNTIME, KERNEL_MAIN, KERNEL_RUNTIME));
 					}
-					String row = merged.name + "#" + stub.name + stub.desc + " -> " + delegate;
-					candidates.add(new Candidate(merged.name + "#" + stub.name + stub.desc, merged.name + "#" + stub.name + delegate,
+					String row = MixinStubRebind.stubRowKey(merged.name, stub, delegation.delegate());
+					candidates.add(new Candidate(merged.name + "#" + stub.name + stub.desc, merged.name + "#" + delegateName + delegate,
 							delegation.computed(), !carriers ? row : row
 									+ " neo=" + MixinStubRebind.Shape.of(entry(neo, merged.name), stub.name, stub.desc, delegate).token));
 				}

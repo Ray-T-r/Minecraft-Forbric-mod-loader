@@ -68,7 +68,12 @@ class VanillaDelegateTwinCensusTest {
 				MethodNode live = extended.getFirst();
 				String member = original.name + "#" + method.name + method.desc;
 				if (!appendsOnlyEmptyables(method.desc, live.desc) || !candidate(live)) {
-					unprovable.add(member + " -> " + live.desc);
+					String builderSpec = "<init>".equals(method.name) ? builderSpec(merged, method, base) : null;
+					if (builderSpec != null) {
+						rows.add(member + " -> builder " + builderSpec + accessWords(method.access));
+					} else {
+						unprovable.add(member + " -> " + live.desc);
+					}
 					continue;
 				}
 				rows.add(member + " -> " + live.desc + accessWords(method.access));
@@ -126,6 +131,53 @@ class VanillaDelegateTwinCensusTest {
 		if (wider.length <= own.length) return false;
 		for (int i = 0; i < own.length; i++) if (!own[i].equals(wider[i])) return false;
 		return true;
+	}
+
+	/**
+	 * When {@code merged} declares {@code <init>(L<owner>$Builder;)V}, checks whether {@code <owner>$Builder} has a
+	 * unique constructor matching a prefix of {@code method}'s parameters and a unique non-private, non-static fluent
+	 * setter returning {@code Builder} for each remaining parameter.
+	 */
+	private static String builderSpec(ClassNode merged, MethodNode method, Map<String, ClassNode> base) {
+		String builderOwner = merged.name + "$Builder";
+		if (!declares(merged, "<init>", "(L" + builderOwner + ";)V")) return null;
+		ClassNode builder = base.get(builderOwner);
+		if (builder == null) return null;
+		Type[] own = Type.getArgumentTypes(method.desc);
+		MethodNode matchedCtor = null;
+		int prefixLen = -1;
+		for (MethodNode ctor : builder.methods) {
+			if (!"<init>".equals(ctor.name) || (ctor.access & Opcodes.ACC_PRIVATE) != 0) continue;
+			Type[] bArgs = Type.getArgumentTypes(ctor.desc);
+			if (bArgs.length > own.length) continue;
+			boolean prefix = true;
+			for (int i = 0; i < bArgs.length; i++) {
+				if (!bArgs[i].equals(own[i])) { prefix = false; break; }
+			}
+			if (!prefix) continue;
+			if (bArgs.length > prefixLen) {
+				matchedCtor = ctor;
+				prefixLen = bArgs.length;
+			} else if (bArgs.length == prefixLen) {
+				return null; // ambiguous builder constructor
+			}
+		}
+		if (matchedCtor == null) return null;
+		String builderDesc = "L" + builderOwner + ";";
+		List<String> setters = new ArrayList<>();
+		for (int i = prefixLen; i < own.length; i++) {
+			String wantDesc = "(" + own[i].getDescriptor() + ")" + builderDesc;
+			String found = null;
+			for (MethodNode m : builder.methods) {
+				if ((m.access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC | Opcodes.ACC_BRIDGE)) != 0) continue;
+				if (!wantDesc.equals(m.desc)) continue;
+				if (found != null) return null; // ambiguous fluent setter for this parameter type
+				found = m.name;
+			}
+			if (found == null) return null;
+			setters.add(found);
+		}
+		return builderOwner + matchedCtor.desc + (setters.isEmpty() ? "" : "!" + String.join(",", setters));
 	}
 
 	private static boolean appendsOnlyEmptyables(String desc, String live) {

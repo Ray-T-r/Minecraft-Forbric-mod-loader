@@ -133,6 +133,8 @@ import net.forbric.kernel.util.ForbricLog;
  */
 public final class LateInjectionIsolation implements IExtension {
 	public static final String PROPERTY = "forbric.lateInjectionIsolation";
+	/** {@code off}: do not verify/prune/rollback classes left broken after a relaxed mixin failed mid-apply. */
+	public static final String VERIFY_ROLLBACK_PROPERTY = "forbric.relaxedMixinVerifyRollback";
 	/** MixinExtras' extension that applies the queued late injections (MixinExtras 0.5.x). */
 	static final String APPLICATOR = "com.llamalad7.mixinextras.injector.LateInjectionApplicatorExtension";
 	static final String QUEUE_FIELD = "QUEUED_INJECTIONS";
@@ -147,22 +149,34 @@ public final class LateInjectionIsolation implements IExtension {
 
 	private final Map<?, ?> queue;
 	private final Method addSuppressed;
+	private final Method getSuppressed;
 	private final Extensions extensions;
 	private final Class<?> applicator;
+	/** Pre-apply snapshots keyed by target context (per-thread, cleared in postApply). */
+	private final ThreadLocal<java.util.IdentityHashMap<ITargetClassContext, PreApplySnapshot>> snapshots =
+			ThreadLocal.withInitial(java.util.IdentityHashMap::new);
 	/** The active extension list last looked at; looked at again only when Mixin's list is another list. */
 	private volatile List<IExtension> seenActive;
 	private final AtomicBoolean strandedSaid = new AtomicBoolean();
 	private final AtomicBoolean unreadableSaid = new AtomicBoolean();
 
-	private LateInjectionIsolation(Map<?, ?> queue, Method addSuppressed, Extensions extensions, Class<?> applicator) {
+	record PreApplySnapshot(byte[] bytes, java.util.Set<String> originalMethods) {}
+
+	private LateInjectionIsolation(Map<?, ?> queue, Method addSuppressed, Method getSuppressed,
+			Extensions extensions, Class<?> applicator) {
 		this.queue = queue;
 		this.addSuppressed = addSuppressed;
+		this.getSuppressed = getSuppressed;
 		this.extensions = extensions;
 		this.applicator = applicator;
 	}
 
 	public static boolean enabled() {
 		return !"off".equalsIgnoreCase(System.getProperty(PROPERTY, "on"));
+	}
+
+	public static boolean verifyRollbackEnabled() {
+		return !"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(VERIFY_ROLLBACK_PROPERTY, "on"));
 	}
 
 	/**
@@ -198,9 +212,11 @@ public final class LateInjectionIsolation implements IExtension {
 						applicator.getName(), QUEUE_FIELD);
 				return false;
 			}
-			Method addSuppressed = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext")
-					.getDeclaredMethod("addSuppressed", InvalidMixinException.class);
+			Class<?> targetContextClass = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext");
+			Method addSuppressed = targetContextClass.getDeclaredMethod("addSuppressed", InvalidMixinException.class);
 			addSuppressed.setAccessible(true);
+			Method getSuppressed = targetContextClass.getDeclaredMethod("getSuppressedExceptions");
+			getSuppressed.setAccessible(true);
 
 			// Everything read before anything is changed, so a lookup that fails leaves both lists as they were and the
 			// warning below true.
@@ -219,7 +235,7 @@ public final class LateInjectionIsolation implements IExtension {
 			}
 			int activeAt = indexOf(active, applicator);
 
-			LateInjectionIsolation isolation = new LateInjectionIsolation(queue, addSuppressed, extensions, applicator);
+			LateInjectionIsolation isolation = new LateInjectionIsolation(queue, addSuppressed, getSuppressed, extensions, applicator);
 			registered.add(at, isolation);
 			if (activeAt >= 0) {
 				active.add(activeAt, isolation);
@@ -286,10 +302,55 @@ public final class LateInjectionIsolation implements IExtension {
 
 	@Override
 	public void preApply(ITargetClassContext context) {
+		if (!verifyRollbackEnabled() || context == null) return;
+		ClassNode node = context.getClassNode();
+		if (node == null) return;
+		try {
+			snapshots.get().put(context, snapshotClassNode(node));
+		} catch (RuntimeException ignored) {
+			Caught.expected(ignored);
+		}
+	}
+
+	/**
+	 * Captures pre-apply bytes of {@code node} and resets every ASM {@code LabelNode} afterward so Mixin's downstream
+	 * {@code ClassWriter(COMPUTE_FRAMES)} never reuses {@code Label} instances mutated by this snapshot pass.
+	 */
+	static PreApplySnapshot snapshotClassNode(ClassNode node) {
+		try {
+			org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
+			node.accept(cw);
+			java.util.Set<String> original = new java.util.HashSet<>();
+			if (node.methods != null) {
+				for (MethodNode m : node.methods) original.add(m.name + m.desc);
+			}
+			return new PreApplySnapshot(cw.toByteArray(), original);
+		} finally {
+			resetAllLabels(node);
+		}
+	}
+
+	private static void resetAllLabels(ClassNode node) {
+		if (node == null || node.methods == null) return;
+		for (MethodNode m : node.methods) {
+			if (m.instructions != null) m.instructions.resetLabels();
+		}
 	}
 
 	@Override
 	public void postApply(ITargetClassContext context) {
+		PreApplySnapshot snapshot = snapshots.get().remove(context);
+		try {
+			postApplyLateQueue(context);
+			if (verifyRollbackEnabled() && snapshot != null && hasSuppressedExceptions(context)) {
+				repairOrRollbackBrokenClass(context.getClassNode(), snapshot);
+			}
+		} catch (Throwable t) {
+			throw t;
+		}
+	}
+
+	private void postApplyLateQueue(ITargetClassContext context) {
 		checkStillInFront();
 		Object entry = queue.get(context);
 		if (entry == null) return;
@@ -331,6 +392,105 @@ public final class LateInjectionIsolation implements IExtension {
 					MixinConfigOwners.describe(mixin.getConfig().getName()), mixin.getClassName(),
 					failure.getClass().getSimpleName(), target == null ? "the class" : target.name.replace('/', '.'));
 		}
+	}
+
+	private boolean hasSuppressedExceptions(ITargetClassContext context) {
+		if (getSuppressed == null || context == null) return false;
+		try {
+			return getSuppressed.invoke(context) instanceof List<?> list && !list.isEmpty();
+		} catch (ReflectiveOperationException | RuntimeException e) {
+			Caught.expected(e);
+			return false;
+		}
+	}
+
+	/**
+	 * When an optional mixin failed mid-apply (leaving {@code suppressedExceptions} non-empty), checks every method with
+	 * ASM's {@link BasicVerifier}. First strips newly merged, unreferenced broken methods (such as a MixinExtras-sugared
+	 * handler whose {@code @Local} parameter was stripped before injection aborted); if any referenced method still fails
+	 * verification, restores {@code node} in-place from {@code snapshot} so the JVM never dies with {@code VerifyError}.
+	 */
+	static boolean repairOrRollbackBrokenClass(ClassNode node, PreApplySnapshot snapshot) {
+		if (node == null || snapshot == null || unsound(node) == null) return false;
+		List<MethodNode> pruned = new ArrayList<>();
+		for (var it = node.methods.iterator(); it.hasNext(); ) {
+			MethodNode m = it.next();
+			if (snapshot.originalMethods().contains(m.name + m.desc)) continue;
+			if (unsoundMethod(node.name, m) != null && isUnreferencedInClass(node, m)) {
+				pruned.add(m);
+				it.remove();
+			}
+		}
+		if (!pruned.isEmpty()) {
+			ForbricLog.warn("[Forbric/Mixin] %s: removed %d orphaned broken method(s) %s merged before an optional mixin "
+					+ "failed — prevents JVM VerifyError while keeping healthy mixins (-D%s=off to disable)",
+					node.name.replace('/', '.'), pruned.size(),
+					pruned.stream().map(m -> m.name + m.desc).toList(), VERIFY_ROLLBACK_PROPERTY);
+		}
+		String stillBroken = unsound(node);
+		if (stillBroken == null) return true;
+		restoreClassNode(node, snapshot.bytes());
+		ForbricLog.warn("[Forbric/Mixin] %s: rolled back to pre-apply bytes after an optional mixin failed mid-apply and "
+				+ "left %s failing verification (-D%s=off to disable)",
+				node.name.replace('/', '.'), stillBroken, VERIFY_ROLLBACK_PROPERTY);
+		return true;
+	}
+
+	private static boolean isUnreferencedInClass(ClassNode node, MethodNode candidate) {
+		for (MethodNode other : node.methods) {
+			if (other == candidate || other.instructions == null) continue;
+			for (var insn = other.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+				if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
+						&& call.owner.equals(node.name) && call.name.equals(candidate.name) && call.desc.equals(candidate.desc)) {
+					return false;
+				}
+				if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy) {
+					if (matchesHandle(indy.bsm, node.name, candidate)) return false;
+					if (indy.bsmArgs != null) {
+						for (Object arg : indy.bsmArgs) {
+							if (arg instanceof org.objectweb.asm.Handle h && matchesHandle(h, node.name, candidate)) return false;
+						}
+					}
+				}
+				if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc
+						&& ldc.cst instanceof org.objectweb.asm.Handle h && matchesHandle(h, node.name, candidate)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	private static boolean matchesHandle(org.objectweb.asm.Handle h, String owner, MethodNode m) {
+		return h != null && owner.equals(h.getOwner()) && m.name.equals(h.getName()) && m.desc.equals(h.getDesc());
+	}
+
+	private static void restoreClassNode(ClassNode target, byte[] bytes) {
+		ClassNode clean = new ClassNode();
+		new org.objectweb.asm.ClassReader(bytes).accept(clean, org.objectweb.asm.ClassReader.EXPAND_FRAMES);
+		target.version = clean.version;
+		target.access = clean.access;
+		target.name = clean.name;
+		target.signature = clean.signature;
+		target.superName = clean.superName;
+		target.interfaces = clean.interfaces;
+		target.sourceFile = clean.sourceFile;
+		target.sourceDebug = clean.sourceDebug;
+		target.outerClass = clean.outerClass;
+		target.outerMethod = clean.outerMethod;
+		target.outerMethodDesc = clean.outerMethodDesc;
+		target.visibleAnnotations = clean.visibleAnnotations;
+		target.invisibleAnnotations = clean.invisibleAnnotations;
+		target.visibleTypeAnnotations = clean.visibleTypeAnnotations;
+		target.invisibleTypeAnnotations = clean.invisibleTypeAnnotations;
+		target.attrs = clean.attrs;
+		target.innerClasses = clean.innerClasses;
+		target.nestHostClass = clean.nestHostClass;
+		target.nestMembers = clean.nestMembers;
+		target.permittedSubclasses = clean.permittedSubclasses;
+		target.recordComponents = clean.recordComponents;
+		target.fields = clean.fields;
+		target.methods = clean.methods;
 	}
 
 	/**
@@ -471,22 +631,26 @@ public final class LateInjectionIsolation implements IExtension {
 	static String unsound(ClassNode node) {
 		if (node == null) return null;
 		for (MethodNode method : node.methods) {
-			if (method.instructions == null || method.instructions.size() == 0) continue;
-			MethodNode view = new MethodNode(method.access, method.name, method.desc, method.signature, null);
-			view.instructions = method.instructions;
-			view.tryCatchBlocks = method.tryCatchBlocks;
-			view.maxLocals = method.maxLocals + SLACK;
-			view.maxStack = method.maxStack + SLACK;
-			try {
-				new Analyzer<>(new BasicVerifier()).analyze(node.name, view);
-			} catch (AnalyzerException | RuntimeException doesNotAnalyse) {
-				// The answer: this method does not analyse (ASM wraps what its frames throw; anything else it threw is read
-				// the same way, so the class goes back unwoven rather than kept on a guess).
-				Caught.expected(doesNotAnalyse);
-				return method.name + method.desc + " (" + doesNotAnalyse.getMessage() + ")";
-			}
+			String problem = unsoundMethod(node.name, method);
+			if (problem != null) return problem;
 		}
 		return null;
+	}
+
+	private static String unsoundMethod(String owner, MethodNode method) {
+		if (method.instructions == null || method.instructions.size() == 0) return null;
+		MethodNode view = new MethodNode(method.access, method.name, method.desc, method.signature, null);
+		view.instructions = method.instructions;
+		view.tryCatchBlocks = method.tryCatchBlocks;
+		view.maxLocals = method.maxLocals + SLACK;
+		view.maxStack = method.maxStack + SLACK;
+		try {
+			new Analyzer<>(new BasicVerifier()).analyze(owner, view);
+			return null;
+		} catch (AnalyzerException | RuntimeException doesNotAnalyse) {
+			Caught.expected(doesNotAnalyse);
+			return method.name + method.desc + " (" + doesNotAnalyse.getMessage() + ")";
+		}
 	}
 
 	@Override

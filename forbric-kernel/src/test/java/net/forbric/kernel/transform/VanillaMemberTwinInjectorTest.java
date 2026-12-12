@@ -54,7 +54,11 @@ class VanillaMemberTwinInjectorTest {
 	private static final Path BALM = Path.of(System.getProperty("forbric.balmFabricJar",
 			Path.of("run/client-popular/mods/balm-fabric-26.2-26.2.0.8.jar").toString()));
 
-	@AfterEach void reset() { System.clearProperty(VanillaMemberTwinInjector.PROPERTY); }
+	@AfterEach void reset() {
+		System.clearProperty(VanillaMemberTwinInjector.PROPERTY);
+		System.clearProperty(VanillaMemberTwinInjector.STRIP_ADDED_FINAL_PROPERTY);
+		System.clearProperty(VanillaMemberTwinInjector.BUILDER_CTORS_PROPERTY);
+	}
 
 	@Test void onTheGenuineBaseEveryRowLandsAndLinks() throws Exception {
 		Function<String, byte[]> genuine = reader(GENUINE);
@@ -510,6 +514,105 @@ class VanillaMemberTwinInjectorTest {
 		ClassNode node = new ClassNode();
 		new ClassReader(bytes).accept(node, 0);
 		return node;
+	}
+
+	@Test void stripsCarrierAddedFinalFlagsAndRespectsSwitch() {
+		ClassNode ref = new ClassNode();
+		ref.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "pkg/SampleMenu", null, "java/lang/Object", null);
+		ref.visitMethod(Opcodes.ACC_PUBLIC, "compute", "()V", null, null).visitInsn(Opcodes.RETURN);
+		ref.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "alwaysFinal", "()V", null, null).visitInsn(Opcodes.RETURN);
+
+		ClassNode carrier = new ClassNode();
+		carrier.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "pkg/SampleMenu", null, "java/lang/Object", null);
+		carrier.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "compute", "()V", null, null).visitInsn(Opcodes.RETURN);
+		carrier.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "alwaysFinal", "()V", null, null).visitInsn(Opcodes.RETURN);
+		ClassWriter cw = new ClassWriter(0);
+		carrier.accept(cw);
+		byte[] raw = cw.toByteArray();
+
+		VanillaMemberTwinInjector twins = new VanillaMemberTwinInjector(n -> "pkg/SampleMenu".equals(n) ? ref : null, List.of());
+		byte[] out = twins.transform("pkg.SampleMenu", raw, null);
+		assertNotSame(raw, out);
+		ClassNode after = node(out);
+		assertEquals(0, after.access & Opcodes.ACC_FINAL, "carrier-added class final is stripped");
+		assertEquals(0, VanillaMemberTwinInjector.method(after, "compute", "()V").access & Opcodes.ACC_FINAL,
+				"carrier-added method final is stripped");
+		assertNotEquals(0, VanillaMemberTwinInjector.method(after, "alwaysFinal", "()V").access & Opcodes.ACC_FINAL,
+				"vanilla-final method stays final");
+
+		// Negative control: switch off leaves carrier-added ACC_FINAL untouched.
+		System.setProperty(VanillaMemberTwinInjector.STRIP_ADDED_FINAL_PROPERTY, "off");
+		assertSame(raw, twins.transform("pkg.SampleMenu", raw, null));
+	}
+
+	@Test void builderBackedConstructorTwinExecutesAndRespectsSwitch() throws Exception {
+		String owner = "pkg/SampleTab";
+		String builderOwner = owner + "$Builder";
+		// Build Builder(int) + fluent label(String)Builder
+		ClassWriter bw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+		bw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, builderOwner, null, "java/lang/Object", null);
+		bw.visitField(Opcodes.ACC_PUBLIC, "col", "I", null, null);
+		bw.visitField(Opcodes.ACC_PUBLIC, "label", "Ljava/lang/String;", null, null);
+		MethodVisitor bInit = bw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(I)V", null, null);
+		bInit.visitCode();
+		bInit.visitVarInsn(Opcodes.ALOAD, 0);
+		bInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		bInit.visitVarInsn(Opcodes.ALOAD, 0);
+		bInit.visitVarInsn(Opcodes.ILOAD, 1);
+		bInit.visitFieldInsn(Opcodes.PUTFIELD, builderOwner, "col", "I");
+		bInit.visitInsn(Opcodes.RETURN);
+		bInit.visitMaxs(0, 0);
+		bInit.visitEnd();
+		MethodVisitor bLabel = bw.visitMethod(Opcodes.ACC_PUBLIC, "label", "(Ljava/lang/String;)L" + builderOwner + ";", null, null);
+		bLabel.visitCode();
+		bLabel.visitVarInsn(Opcodes.ALOAD, 0);
+		bLabel.visitVarInsn(Opcodes.ALOAD, 1);
+		bLabel.visitFieldInsn(Opcodes.PUTFIELD, builderOwner, "label", "Ljava/lang/String;");
+		bLabel.visitVarInsn(Opcodes.ALOAD, 0);
+		bLabel.visitInsn(Opcodes.ARETURN);
+		bLabel.visitMaxs(0, 0);
+		bLabel.visitEnd();
+		byte[] builderBytes = bw.toByteArray();
+
+		// Build carrier SampleTab(Builder)
+		ClassWriter ow = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+		ow.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, owner, null, "java/lang/Object", null);
+		ow.visitField(Opcodes.ACC_PUBLIC, "summary", "Ljava/lang/String;", null, null);
+		MethodVisitor oInit = ow.visitMethod(Opcodes.ACC_PROTECTED, "<init>", "(L" + builderOwner + ";)V", null, null);
+		oInit.visitCode();
+		oInit.visitVarInsn(Opcodes.ALOAD, 0);
+		oInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		oInit.visitVarInsn(Opcodes.ALOAD, 0);
+		oInit.visitVarInsn(Opcodes.ALOAD, 1);
+		oInit.visitFieldInsn(Opcodes.GETFIELD, builderOwner, "label", "Ljava/lang/String;");
+		oInit.visitFieldInsn(Opcodes.PUTFIELD, owner, "summary", "Ljava/lang/String;");
+		oInit.visitInsn(Opcodes.RETURN);
+		oInit.visitMaxs(0, 0);
+		oInit.visitEnd();
+		byte[] carrierBytes = ow.toByteArray();
+
+		List<VanillaMemberTwinInjector.Row> parsed = VanillaMemberTwinInjector.parseCensus(List.of(
+				owner + "#<init>(ILjava/lang/String;)V -> builder " + builderOwner + "(I)V!label public"));
+		assertEquals(1, parsed.size());
+		VanillaMemberTwinInjector twins = new VanillaMemberTwinInjector(n -> null, parsed);
+		byte[] twinned = twins.transform(owner.replace('/', '.'), carrierBytes, null);
+		assertNotSame(carrierBytes, twinned);
+		new Analyzer<>(new BasicVerifier()).analyze(owner, VanillaMemberTwinInjector.method(node(twinned), "<init>", "(ILjava/lang/String;)V"));
+
+		ClassLoader cl = new ClassLoader(getClass().getClassLoader()) {
+			@Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+				if (name.equals(builderOwner.replace('/', '.'))) return defineClass(name, builderBytes, 0, builderBytes.length);
+				if (name.equals(owner.replace('/', '.'))) return defineClass(name, twinned, 0, twinned.length);
+				throw new ClassNotFoundException(name);
+			}
+		};
+		Class<?> tabClass = cl.loadClass(owner.replace('/', '.'));
+		Object instance = tabClass.getConstructor(int.class, String.class).newInstance(3, "hello");
+		assertEquals("hello", tabClass.getField("summary").get(instance));
+
+		// Negative control: switch off skips builder-backed constructor synthesis.
+		System.setProperty(VanillaMemberTwinInjector.BUILDER_CTORS_PROPERTY, "off");
+		assertSame(carrierBytes, twins.transform(owner.replace('/', '.'), carrierBytes, null));
 	}
 
 	/** Resolves a member reference up the declaring hierarchy over the staged jars and the JDK, with transformed overrides. */

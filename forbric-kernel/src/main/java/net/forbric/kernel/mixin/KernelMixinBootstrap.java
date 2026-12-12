@@ -71,6 +71,19 @@ public final class KernelMixinBootstrap {
 		// ForbricMixinService.getResourceAsStream, which re-runs KernelGuestMixinAdapter and re-emits every
 		// "suppressed mixin" line. Now that two ecosystems feed this list, collapse it up front.
 		List<String> configs = List.copyOf(new java.util.LinkedHashSet<>(declared));
+		if (!"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(SKIP_MISSING_CONFIGS_PROPERTY, "on"))) {
+			List<String> present = new java.util.ArrayList<>(configs.size());
+			for (String config : configs) {
+				if (loader.getResource(config) == null) {
+					ForbricLog.warn("[Forbric/Mixin] skipping missing mixin config %s — resource not found on classpath "
+							+ "(-D%s=off to let Mixin fail with MixinInitialisationError)",
+							MixinConfigOwners.describe(config), SKIP_MISSING_CONFIGS_PROPERTY);
+					continue;
+				}
+				present.add(config);
+			}
+			configs = List.copyOf(present);
+		}
 
 		if (configs.isEmpty()) {
 			ForbricLog.info("[Forbric/Mixin] no mixin configs declared — Mixin not started");
@@ -189,6 +202,9 @@ public final class KernelMixinBootstrap {
 		ForbricLog.info("[Forbric/Mixin] Mixin up on the sovereign kernel — %d config(s) registered, side %s",
 				configs.size(), side);
 	}
+
+	/** {@code off} lets Mixin throw {@code MixinInitialisationError} on a declared config missing from the classpath. */
+	static final String SKIP_MISSING_CONFIGS_PROPERTY = "forbric.skipMissingMixinConfigs";
 
 	/** {@code off} leaves Mixin's own messages saying "(unknown)" where the mod id would go. */
 	static final String DECORATION_PROPERTY = "forbric.mixinModIdDecoration";

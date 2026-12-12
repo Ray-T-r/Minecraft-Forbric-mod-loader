@@ -96,10 +96,14 @@ import net.forbric.kernel.util.ForbricLog;
  */
 public final class VanillaMemberTwinInjector implements ClassTransformer {
 	public static final String PROPERTY = "forbric.vanillaMemberTwins";
+	/** {@code off}: keep carrier-added {@code ACC_FINAL} on vanilla non-final classes and non-private methods. */
+	public static final String STRIP_ADDED_FINAL_PROPERTY = "forbric.vanillaMemberTwins.stripAddedFinal";
+	/** {@code off}: do not synthesize builder-backed vanilla constructor twins. */
+	public static final String BUILDER_CTORS_PROPERTY = "forbric.vanillaMemberTwins.builderCtors";
 	/** The census of vanilla methods NeoForge re-signed by appending only {@code Optional}s (VanillaDelegateTwinCensusTest). */
 	static final String CENSUS = "/net/forbric/kernel/transform/vanilla-delegate-twins.txt";
 
-	enum Kind { FIELD, DELEGATE, VANILLA_BODY }
+	enum Kind { FIELD, DELEGATE, VANILLA_BODY, BUILDER_CTOR }
 
 	/**
 	 * One member to add when absent.
@@ -161,6 +165,7 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 	static final Set<String> EMPTYABLE = Set.of("Ljava/util/Optional;", "Ljava/util/OptionalInt;", "Ljava/util/OptionalLong;",
 			"Ljava/util/OptionalDouble;");
 	private static final String CENSUS_CONSUMERS = "vanilla-compiled callers; NeoForge appended only Optional parameters";
+	private static final String BUILDER_CONSUMERS = "vanilla-compiled callers; NeoForge widened constructor behind $Builder";
 
 	private static volatile List<Row> census;
 
@@ -208,6 +213,15 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 			if (arrow < 0 || hash <= 0 || paren < hash || paren > arrow) continue;
 			String[] right = line.substring(arrow + 4).strip().split("\\s+");
 			String owner = line.substring(0, hash), name = line.substring(hash + 1, paren), desc = line.substring(paren, arrow);
+			if (right.length >= 2 && "builder".equals(right[0]) && "<init>".equals(name)) {
+				String spec = right[1];
+				int access = 0;
+				for (int i = 2; i < right.length; i++) access |= accessFlag(right[i]);
+				if (validBuilderSpec(owner, desc, spec)) {
+					out.add(new Row(owner, Kind.BUILDER_CTOR, name, desc, spec, access, BUILDER_CONSUMERS));
+				}
+				continue;
+			}
 			if (!appendsOnlyEmptyables(desc, right[0])) {
 				ForbricLog.warn("[Forbric/VanillaTwins] %s: %s%s -> %s appends a parameter with no empty value — no twin",
 						CENSUS, owner, name + desc, right[0]);
@@ -249,12 +263,37 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 	}
 
 	/**
-	 * Whether a row of the injector KernelBoot registers adds vanilla's method {@code owner.name desc} where a class lacks
+	 * Parses {@code <builderInternalName><builderCtorDesc>!<setter1>,<setter2>,...} and checks that its ctor prefix +
+	 * setter count matches {@code ctorDesc}'s parameter count.
+	 */
+	static boolean validBuilderSpec(String owner, String ctorDesc, String spec) {
+		try {
+			int bang = spec.indexOf('!');
+			int lparen = spec.indexOf('(');
+			if (lparen <= 0 || (bang >= 0 && bang < lparen)) return false;
+			String builderCtorDesc = bang >= 0 ? spec.substring(lparen, bang) : spec.substring(lparen);
+			Type[] own = Type.getArgumentTypes(ctorDesc);
+			Type[] prefix = Type.getArgumentTypes(builderCtorDesc);
+			if (!Type.VOID_TYPE.equals(Type.getReturnType(ctorDesc))
+					|| !Type.VOID_TYPE.equals(Type.getReturnType(builderCtorDesc))
+					|| prefix.length > own.length) return false;
+			for (int i = 0; i < prefix.length; i++) if (!prefix[i].equals(own[i])) return false;
+			String[] setters = bang >= 0 && bang + 1 < spec.length() ? spec.substring(bang + 1).split(",") : new String[0];
+			return prefix.length + setters.length == own.length;
+		} catch (RuntimeException malformed) {
+			net.forbric.kernel.util.Caught.expected(malformed);
+			return false;
+		}
+	}
+
+	/** Whether a row of the injector KernelBoot registers adds vanilla's method {@code owner.name desc} where a class lacks
 	 * it: a vanilla-compiled call of it then links. Asked by the boot audit of such calls.
 	 */
 	public static boolean twinsMethod(String owner, String name, String desc) {
 		for (Row row : rows()) {
-			if (row.kind() != Kind.FIELD && row.owner().equals(owner) && row.name().equals(name) && row.desc().equals(desc)) {
+			if (row.kind() == Kind.FIELD) continue;
+			if (row.kind() == Kind.BUILDER_CTOR && !builderCtorsEnabled()) continue;
+			if (row.owner().equals(owner) && row.name().equals(name) && row.desc().equals(desc)) {
 				return true;
 			}
 		}
@@ -308,6 +347,14 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 		return !"off".equalsIgnoreCase(System.getProperty(PROPERTY, "on"));
 	}
 
+	public static boolean stripAddedFinalEnabled() {
+		return enabled() && !"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(STRIP_ADDED_FINAL_PROPERTY, "on"));
+	}
+
+	public static boolean builderCtorsEnabled() {
+		return enabled() && !"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(BUILDER_CTORS_PROPERTY, "on"));
+	}
+
 	/** Whether {@code owner#name+desc} is a {@code VANILLA_BODY} twin appended by this transformer to the base. */
 	public static boolean isVanillaBodyTwin(String owner, String name, String desc) {
 		if (!enabled() || owner == null || name == null || desc == null) return false;
@@ -342,16 +389,25 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 		if (!enabled() || bytes == null || bytes.length == 0 || className == null) return bytes;
 		String internal = className.replace('.', '/');
 		List<Row> rows = new ArrayList<>();
-		for (Row row : this.rows) if (row.owner().equals(internal)) rows.add(row);
-		if (rows.isEmpty()) return bytes;
+		for (Row row : this.rows) {
+			if (row.owner().equals(internal) && (row.kind() != Kind.BUILDER_CTOR || builderCtorsEnabled())) rows.add(row);
+		}
+		boolean checkFinal = stripAddedFinalEnabled() && vanilla != null && mayHaveCarrierAddedFinal(bytes);
+		if (rows.isEmpty() && !checkFinal) return bytes;
+
+		ClassNode reference = null;
+		boolean referenceAsked = false;
+		if (rows.isEmpty()) {
+			reference = vanilla.apply(internal);
+			referenceAsked = true;
+			if (reference == null) return bytes;
+		}
 
 		ClassNode node = new ClassNode();
 		new ClassReader(bytes).accept(node, 0);
 		// Fields first: a copied body may read the field a row adds.
 		rows.sort(java.util.Comparator.comparing(row -> row.kind() != Kind.FIELD));
 		List<String> added = new ArrayList<>();
-		ClassNode reference = null;
-		boolean referenceAsked = false;
 		for (Row row : rows) {
 			if (row.kind() == Kind.FIELD ? field(node, row.name(), row.desc()) != null : method(node, row.name(), row.desc()) != null) {
 				continue;
@@ -364,16 +420,129 @@ public final class VanillaMemberTwinInjector implements ClassTransformer {
 				case FIELD -> addField(node, row, reference);
 				case DELEGATE -> addDelegate(node, row, reference);
 				case VANILLA_BODY -> addVanillaBody(node, row, reference);
+				case BUILDER_CTOR -> addBuilderCtor(node, row, reference);
 			};
 			if (landed) added.add(row.name() + row.desc());
 		}
-		if (added.isEmpty()) return bytes;
-		twins.addAndGet(added.size());
-		ForbricLog.info("[Forbric/VanillaTwins] %s: added vanilla's %s — this base lacks them, and vanilla-compiled code "
-				+ "names them", className, String.join(", ", added));
+		List<String> strippedFinals = List.of();
+		if (checkFinal) {
+			if (!referenceAsked) {
+				reference = vanilla.apply(internal);
+				referenceAsked = true;
+			}
+			if (reference != null) strippedFinals = stripAddedFinals(node, reference);
+		}
+		if (added.isEmpty() && strippedFinals.isEmpty()) return bytes;
+		if (!added.isEmpty()) {
+			twins.addAndGet(added.size());
+			ForbricLog.info("[Forbric/VanillaTwins] %s: added vanilla's %s — this base lacks them, and vanilla-compiled code "
+					+ "names them", className, String.join(", ", added));
+		}
+		if (!strippedFinals.isEmpty()) {
+			ForbricLog.info("[Forbric/VanillaTwins] %s: cleared carrier-added ACC_FINAL on %s (vanilla was non-final; "
+					+ "-D%s=off to keep)", className, String.join(", ", strippedFinals), STRIP_ADDED_FINAL_PROPERTY);
+		}
 		ClassWriter writer = new ClassWriter(0);
 		node.accept(writer);
 		return writer.toByteArray();
+	}
+
+	/** Fast header/method-flag scan to avoid loading vanilla references for classes with no final class/method flags. */
+	private static boolean mayHaveCarrierAddedFinal(byte[] bytes) {
+		boolean[] found = { false };
+		new ClassReader(bytes).accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {
+			@Override
+			public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+				if ((access & Opcodes.ACC_FINAL) != 0 && (access & (Opcodes.ACC_ENUM | Opcodes.ACC_RECORD)) == 0) {
+					found[0] = true;
+				}
+			}
+
+			@Override
+			public org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+				if ((access & Opcodes.ACC_FINAL) != 0
+						&& (access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC | Opcodes.ACC_BRIDGE)) == 0) {
+					found[0] = true;
+				}
+				return null;
+			}
+		}, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+		return found[0];
+	}
+
+	/** Clears carrier-added {@code ACC_FINAL} on the class and any non-private virtual method vanilla left non-final. */
+	private static List<String> stripAddedFinals(ClassNode node, ClassNode reference) {
+		List<String> stripped = new ArrayList<>();
+		if ((node.access & Opcodes.ACC_FINAL) != 0 && (node.access & (Opcodes.ACC_ENUM | Opcodes.ACC_RECORD)) == 0
+				&& (reference.access & Opcodes.ACC_FINAL) == 0) {
+			node.access &= ~Opcodes.ACC_FINAL;
+			stripped.add("<class>");
+		}
+		for (MethodNode m : node.methods) {
+			if ((m.access & Opcodes.ACC_FINAL) == 0) continue;
+			if ((m.access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC | Opcodes.ACC_BRIDGE)) != 0) continue;
+			MethodNode ref = method(reference, m.name, m.desc);
+			if (ref != null && (ref.access & Opcodes.ACC_FINAL) == 0) {
+				m.access &= ~Opcodes.ACC_FINAL;
+				stripped.add(m.name + m.desc);
+			}
+		}
+		return stripped;
+	}
+
+	/**
+	 * Synthesizes a missing vanilla constructor by constructing the class's {@code $Builder} with the matching parameter
+	 * prefix, invoking each unique fluent setter for the remaining parameters, and forwarding via {@code this(builder)}.
+	 */
+	private static boolean addBuilderCtor(ClassNode node, Row row, ClassNode reference) {
+		String spec = row.live();
+		int bang = spec.indexOf('!');
+		int lparen = spec.indexOf('(');
+		if (lparen <= 0) return false;
+		String builderOwner = spec.substring(0, lparen);
+		String builderCtorDesc = bang >= 0 ? spec.substring(lparen, bang) : spec.substring(lparen);
+		String[] setters = bang >= 0 && bang + 1 < spec.length() ? spec.substring(bang + 1).split(",") : new String[0];
+		String carrierCtorDesc = "(L" + builderOwner + ";)V";
+		if (method(node, "<init>", carrierCtorDesc) == null) return false;
+
+		MethodNode declared = reference == null ? null : method(reference, "<init>", row.desc());
+		int access = declared != null ? declared.access : row.access();
+		MethodNode stub = new MethodNode(access & ~(Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE), "<init>", row.desc(),
+				declared != null ? declared.signature : null,
+				declared != null && declared.exceptions != null ? declared.exceptions.toArray(new String[0]) : null);
+		Type[] own = Type.getArgumentTypes(row.desc());
+		Type[] prefix = Type.getArgumentTypes(builderCtorDesc);
+		int[] slots = new int[own.length];
+		int slot = 1;
+		for (int i = 0; i < own.length; i++) {
+			slots[i] = slot;
+			slot += own[i].getSize();
+		}
+		// this(new Builder(p_0..p_{m-1}).setter_m(p_m)...setter_{k-1}(p_{k-1}))
+		stub.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		stub.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(Opcodes.NEW, builderOwner));
+		stub.instructions.add(new InsnNode(Opcodes.DUP));
+		int stack = 3; // this, builder, builder
+		int ctorArgsSize = 0;
+		for (int i = 0; i < prefix.length; i++) {
+			stub.instructions.add(new VarInsnNode(prefix[i].getOpcode(Opcodes.ILOAD), slots[i]));
+			ctorArgsSize += prefix[i].getSize();
+		}
+		int maxStack = stack + ctorArgsSize;
+		stub.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, builderOwner, "<init>", builderCtorDesc, false));
+		for (int i = 0; i < setters.length; i++) {
+			Type arg = own[prefix.length + i];
+			stub.instructions.add(new VarInsnNode(arg.getOpcode(Opcodes.ILOAD), slots[prefix.length + i]));
+			maxStack = Math.max(maxStack, 2 + arg.getSize()); // this, builder, arg
+			stub.instructions.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, builderOwner, setters[i],
+					"(" + arg.getDescriptor() + ")L" + builderOwner + ";", false));
+		}
+		stub.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, node.name, "<init>", carrierCtorDesc, false));
+		stub.instructions.add(new InsnNode(Opcodes.RETURN));
+		stub.maxLocals = slot;
+		stub.maxStack = maxStack;
+		node.methods.add(stub);
+		return true;
 	}
 
 	private static boolean addField(ClassNode node, Row row, ClassNode reference) {

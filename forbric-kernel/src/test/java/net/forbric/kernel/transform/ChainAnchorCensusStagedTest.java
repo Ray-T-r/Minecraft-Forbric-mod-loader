@@ -91,7 +91,8 @@ class ChainAnchorCensusStagedTest {
 	/** Registration sites a default no-mod launch does not register, by the produced type's simple name, with why. */
 	private static final Map<String, String> SKIPPED = Map.of(
 			"ClassTweakerTransformer", "built from the installed mods' access wideners: none in a game-only census",
-			"NeoEnumExtensionInjector", "registered only when an installed mod declares NeoForge enum extensions");
+			"NeoEnumExtensionInjector", "registered only when an installed mod declares NeoForge enum extensions",
+			"PortingLayerMethodMerger", "registered only when an installed porting-layer jar overlaps a carrier class with extra helper methods");
 	/** Registered on the client only (KernelBoot guards each with side == CLIENT). */
 	private static final Set<String> CLIENT_ONLY = Set.of("HudContextQueryInjector", "CreativePagerBridgeInjector");
 

@@ -83,6 +83,13 @@ public final class PortingLayerAudit {
 	}
 
 	private static final String SWITCH = "forbric.portingLayerAudit";
+	/** Overlapped carrier class internal name -> porting-layer class copies with extra methods. */
+	private static volatile Map<String, List<byte[]>> collectedMethodCandidates = Map.of();
+
+	/** Returns porting-layer copies of carrier classes discovered during {@link #audit}/{@link #report}. */
+	public static Map<String, List<byte[]>> collectedMethodCandidates() {
+		return collectedMethodCandidates;
+	}
 
 	/**
 	 * Compares every {@code net/neoforged/**} and {@code net/minecraftforge/**} class in {@code modJars} against
@@ -95,6 +102,7 @@ public final class PortingLayerAudit {
 		List<Skew> skews = new ArrayList<>();
 		int shadowed = 0;
 		Map<String, byte[]> carrier = new LinkedHashMap<>();
+		Map<String, List<byte[]>> methodCandidates = new LinkedHashMap<>();
 		for (Path jar : modJars) {
 			try (ZipFile zip = new ZipFile(jar.toFile())) {
 				for (ZipEntry entry : zip.stream().toList()) {
@@ -109,13 +117,23 @@ public final class PortingLayerAudit {
 					if (ours.length == 0) continue; // port-only: no carrier has it, so nothing shadows it
 					shadowed++;
 					Skew skew = compare(jar, name, theirs, ours);
-					if (skew != null) skews.add(skew);
+					if (skew != null) {
+						skews.add(skew);
+						if (name.startsWith("net/neoforged/")
+								&& skew.onlyInJar().stream().anyMatch(d -> d.startsWith("method "))) {
+							String internal = name.substring(0, name.length() - ".class".length());
+							methodCandidates.computeIfAbsent(internal, k -> new ArrayList<>()).add(theirs);
+						}
+					}
 				}
 			} catch (IOException unreadable) {
 				Caught.warn(unreadable, "[Forbric/PortAudit] could not read %s; its shadowed classes are not audited",
 						jar.getFileName());
 			}
 		}
+		Map<String, List<byte[]>> frozen = new LinkedHashMap<>();
+		for (var e : methodCandidates.entrySet()) frozen.put(e.getKey(), List.copyOf(e.getValue()));
+		collectedMethodCandidates = Map.copyOf(frozen);
 		return new Report(shadowed, List.copyOf(skews));
 	}
 

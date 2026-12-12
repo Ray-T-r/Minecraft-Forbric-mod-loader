@@ -79,6 +79,7 @@ public final class PostMixinFixups {
 		// A value a guest changed, whose native consumer the carrier replaced: handed to the carrier's own consumer of it.
 		bytes = NativeDeadValueConsumers.apply(internal, bytes, NativeGameReferences::reference, MixinStubRebind::ecosystemOf);
 		if (MAPPED_REGISTRY.equals(internal)) bytes = askTheRegistryWhetherAnAliasTargetExists(bytes);
+		if (SIMPLE_RELOAD_INSTANCE.equals(internal)) bytes = propagateContextToLateReloadListeners(bytes);
 		// The fuel table a native build hands its caller, after every return hook (FabricFuelValuesInjector.afterMixin).
 		bytes = net.forbric.kernel.transform.FabricFuelValuesInjector.afterMixin(internal, bytes);
 		// Replayed vanilla lava reactions in LiquidBlock.shouldSpreadLiquid still fire NeoForge's FluidPlaceBlockEvent.
@@ -87,6 +88,9 @@ public final class PostMixinFixups {
 	}
 
 	private static final String MAPPED_REGISTRY = "net/minecraft/core/MappedRegistry";
+	private static final String SIMPLE_RELOAD_INSTANCE = "net/minecraft/server/packs/resources/SimpleReloadInstance";
+	static final String LATE_RELOAD_CONTEXT_PROPERTY = "forbric.lateReloadContext";
+	private static final String DATA_MAP_WATCH = "net/forbric/kernel/runtime/KernelNeoDataMapWatch";
 	/** {@code off} leaves the alias-target warning as Mixin wove it, so NeoForge's alias-first order warns again. */
 	static final String ALIAS_PRESENCE_PROPERTY = KernelRegistryAliases.PROPERTY;
 	/** The registry's id map, which fabric-registry-sync's warning reads. */
@@ -154,6 +158,61 @@ public final class PostMixinFixups {
 
 	private static final byte[] BY_LOCATION_NEEDLE = ByteScan.needle(BY_LOCATION);
 	private static final byte[] WARN_NEEDLE = ByteScan.needle("warn");
+
+	/**
+	 * Propagates NeoForge's reload context to any {@code ContextAwareReloadListener} appended to
+	 * {@code SimpleReloadInstance}'s listener list by Fabric's {@code DataResourceLoader} (after
+	 * {@code ReloadableServerResources}'s own {@code injectContext} loop has already finished).
+	 */
+	static byte[] propagateContextToLateReloadListeners(byte[] bytes) {
+		if ("off".equalsIgnoreCase(ForbricSwitches.get(LATE_RELOAD_CONTEXT_PROPERTY, "on"))) return bytes;
+		ClassNode node = new ClassNode();
+		new ClassReader(bytes).accept(node, 0);
+		String expectedDesc = "(Ljava/util/concurrent/Executor;Ljava/util/concurrent/Executor;"
+				+ "Lnet/minecraft/server/packs/resources/ResourceManager;Ljava/util/List;"
+				+ "Lnet/minecraft/server/packs/resources/SimpleReloadInstance$StateFactory;"
+				+ "Ljava/util/concurrent/CompletableFuture;)V";
+		MethodNode startTasks = null;
+		for (MethodNode m : node.methods) {
+			if ("startTasks".equals(m.name) && expectedDesc.equals(m.desc) && (m.access & Opcodes.ACC_STATIC) == 0) {
+				startTasks = m;
+				break;
+			}
+		}
+		if (startTasks == null || startTasks.instructions == null) return bytes;
+		FieldInsnNode putAllDone = null;
+		for (AbstractInsnNode insn = startTasks.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+			if (insn instanceof MethodInsnNode call && DATA_MAP_WATCH.equals(call.owner)) return bytes;
+			if (insn instanceof FieldInsnNode put && put.getOpcode() == Opcodes.PUTFIELD
+					&& SIMPLE_RELOAD_INSTANCE.equals(put.owner) && "allDone".equals(put.name)
+					&& "Ljava/util/concurrent/CompletableFuture;".equals(put.desc)) {
+				if (putAllDone != null) return bytes;
+				putAllDone = put;
+			}
+		}
+		if (putAllDone == null) return bytes;
+
+		InsnList before = new InsnList();
+		before.add(new VarInsnNode(Opcodes.ALOAD, 4));
+		before.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DATA_MAP_WATCH, "injectLateReloadContext",
+				"(Ljava/util/List;)V", false));
+		AbstractInsnNode head = startTasks.instructions.getFirst();
+		if (head instanceof org.objectweb.asm.tree.LabelNode) startTasks.instructions.insert(head, before);
+		else startTasks.instructions.insert(before);
+
+		InsnList after = new InsnList();
+		after.add(new VarInsnNode(Opcodes.ALOAD, 4));
+		after.add(new VarInsnNode(Opcodes.ALOAD, 0));
+		after.add(new FieldInsnNode(Opcodes.GETFIELD, SIMPLE_RELOAD_INSTANCE, "allDone",
+				"Ljava/util/concurrent/CompletableFuture;"));
+		after.add(new MethodInsnNode(Opcodes.INVOKESTATIC, DATA_MAP_WATCH, "scheduleLateReloadContextClear",
+				"(Ljava/util/List;Ljava/util/concurrent/CompletableFuture;)V", false));
+		startTasks.instructions.insert(putAllDone, after);
+
+		ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		node.accept(writer);
+		return writer.toByteArray();
+	}
 
 	/**
 	 * Whether the "absent" path of this {@code containsKey} goes straight into a logger's {@code warn}: the branch after

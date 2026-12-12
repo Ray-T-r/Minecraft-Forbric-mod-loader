@@ -57,6 +57,17 @@ public final class LoaderPluginJudge {
 			"net.neoforged.neoforgespi.transformation.ClassProcessor",
 			"net.neoforged.neoforgespi.transformation.ClassProcessorProvider");
 
+	/** {@code off}: do not isolate NeoForge early-service jars that bundle or invoke {@code FabricLoaderImpl}. */
+	public static final String ISOLATE_BRIDGE_PROPERTY = "forbric.isolateForeignBridgeServices";
+
+	private static final List<String> LOCATOR_SERVICES = List.of(
+			"net.neoforged.neoforgespi.locating.IModFileCandidateLocator",
+			"net.neoforged.neoforgespi.locating.IDependencyLocator",
+			"net.neoforged.neoforgespi.locating.IModFileReader");
+	private static final String FABRIC_LOADER_IMPL_CLASS = "net/fabricmc/loader/impl/FabricLoaderImpl.class";
+	private static final byte[] FABRIC_LOADER_IMPL_REF = "net/fabricmc/loader/impl/FabricLoaderImpl"
+			.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
 	private static final String JARJAR_METADATA = "META-INF/jarjar/metadata.json";
 
 	private LoaderPluginJudge() {
@@ -67,20 +78,84 @@ public final class LoaderPluginJudge {
 	 * least one of {@link #PLUGIN_SERVICES} — in that list's order; empty for any other jar, and for one that cannot be read.
 	 */
 	public static List<String> pluginServices(Path jar) {
+		boolean hasManifest;
+		boolean hasJarJar;
 		try (JarFile zip = new JarFile(jar.toFile(), false)) {
-			if (zip.getEntry(ForbricModDiscoverer.FABRIC_MANIFEST) != null
+			hasManifest = zip.getEntry(ForbricModDiscoverer.FABRIC_MANIFEST) != null
 					|| zip.getEntry(ForbricModDiscoverer.NEOFORGE_MANIFEST) != null
-					|| zip.getEntry(ForbricModDiscoverer.FORGE_MANIFEST) != null
-					|| zip.getEntry(JARJAR_METADATA) == null) {
-				return List.of();
-			}
+					|| zip.getEntry(ForbricModDiscoverer.FORGE_MANIFEST) != null;
+			hasJarJar = zip.getEntry(JARJAR_METADATA) != null;
 		} catch (IOException | RuntimeException unreadable) {
 			// Not a judgement: a jar that cannot be opened is no bundle of any kind, and the pass that would have taken it
 			// as one reports it.
 			Caught.expected(unreadable);
 			return List.of();
 		}
-		return EarlyServiceJars.listed(jar, PLUGIN_SERVICES);
+		if (!hasManifest && hasJarJar) {
+			return EarlyServiceJars.listed(jar, PLUGIN_SERVICES);
+		}
+		if (!"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(ISOLATE_BRIDGE_PROPERTY, "on"))) {
+			List<String> locators = EarlyServiceJars.listed(jar, LOCATOR_SERVICES);
+			if (!locators.isEmpty() && isForeignFabricBridge(jar, locators)) {
+				return locators;
+			}
+		}
+		return List.of();
+	}
+
+	/**
+	 * Structurally detects a foreign Fabric-on-NeoForge bridge loader: an FML locator/reader service jar that bundles
+	 * {@code FabricLoaderImpl} (directly or in a nested jar) or whose listed service implementation classes reference
+	 * {@code net/fabricmc/loader/impl/FabricLoaderImpl}.
+	 */
+	private static boolean isForeignFabricBridge(Path jar, List<String> locators) {
+		try (JarFile zip = new JarFile(jar.toFile(), false)) {
+			if (zip.getEntry(FABRIC_LOADER_IMPL_CLASS) != null) return true;
+			java.util.Set<String> providerClasses = new java.util.HashSet<>();
+			for (String spi : locators) {
+				var entry = zip.getEntry("META-INF/services/" + spi);
+				if (entry == null) continue;
+				try (var in = zip.getInputStream(entry)) {
+					for (String raw : new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+						int hash = raw.indexOf('#');
+						String line = (hash >= 0 ? raw.substring(0, hash) : raw).strip();
+						if (!line.isEmpty()) providerClasses.add(line.replace('.', '/') + ".class");
+					}
+				}
+			}
+			for (String cls : providerClasses) {
+				var entry = zip.getEntry(cls);
+				if (entry == null) continue;
+				try (var in = zip.getInputStream(entry)) {
+					if (containsBytes(in.readAllBytes(), FABRIC_LOADER_IMPL_REF)) return true;
+				}
+			}
+			for (var entries = zip.entries(); entries.hasMoreElements(); ) {
+				var entry = entries.nextElement();
+				if (!entry.getName().endsWith(".jar")) continue;
+				try (var zin = new java.util.zip.ZipInputStream(zip.getInputStream(entry))) {
+					for (java.util.zip.ZipEntry inner; (inner = zin.getNextEntry()) != null; ) {
+						if (FABRIC_LOADER_IMPL_CLASS.equals(inner.getName())) return true;
+					}
+				} catch (IOException | RuntimeException ignored) {
+					Caught.expected(ignored);
+				}
+			}
+		} catch (IOException | RuntimeException unreadable) {
+			Caught.expected(unreadable);
+		}
+		return false;
+	}
+
+	private static boolean containsBytes(byte[] haystack, byte[] needle) {
+		outer:
+		for (int i = 0; i <= haystack.length - needle.length; i++) {
+			for (int j = 0; j < needle.length; j++) {
+				if (haystack[i + j] != needle[j]) continue outer;
+			}
+			return true;
+		}
+		return false;
 	}
 
 	/**

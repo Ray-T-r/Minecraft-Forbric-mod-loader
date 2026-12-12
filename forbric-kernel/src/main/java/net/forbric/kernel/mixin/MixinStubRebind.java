@@ -180,6 +180,11 @@ public final class MixinStubRebind {
 	 * delegate stays on the stub, as before.
 	 */
 	public static final String WIDENED_PROPERTY = "forbric.mixinStubRebind.widened";
+	/**
+	 * {@code -Dforbric.mixinStubRebind.renamed=off}: renamed+widened pure forwarding stubs (e.g.
+	 * {@code scanDirectory -> scanDirectoryWithModifier}) are not rebound.
+	 */
+	public static final String RENAMED_PROPERTY = "forbric.mixinStubRebind.renamed";
 
 	private static boolean cancellableEnabled() {
 		return !"off".equalsIgnoreCase(System.getProperty(CANCELLABLE_PROPERTY, "on"));
@@ -199,6 +204,16 @@ public final class MixinStubRebind {
 
 	static boolean widenedEnabled() {
 		return !"off".equalsIgnoreCase(System.getProperty(WIDENED_PROPERTY, "on"));
+	}
+
+	static boolean renamedEnabled() {
+		return !"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(RENAMED_PROPERTY, "on"));
+	}
+
+	/** Table key for {@code stub -> delegate}: {@code owner#stubNameDesc -> [delegateName]delegateDesc}. */
+	static String stubRowKey(String owner, MethodNode stub, MethodNode delegate) {
+		return owner + "#" + stub.name + stub.desc + " -> "
+				+ (delegate.name.equals(stub.name) ? delegate.desc : delegate.name + delegate.desc);
 	}
 
 	private static final String INJECT = "Lorg/spongepowered/asm/mixin/injection/Inject;";
@@ -678,7 +693,8 @@ public final class MixinStubRebind {
 		if (delegation == null) return null;
 		MethodNode delegate = delegation.delegate();
 		// Only where the carrier added the overload: when vanilla has both, a Fabric mod that chose the short one meant it.
-		Row row = carrierStubs().get(target.name + "#" + stub.name + stub.desc + " -> " + delegate.desc);
+		if (!delegate.name.equals(stub.name) && !renamedEnabled()) return null;
+		Row row = carrierStubs().get(stubRowKey(target.name, stub, delegate));
 		// And only where the mod's own platform ran this selector on code: a NeoForge mod on NeoForge's stub was
 		// compiled against the stub and gets exactly that.
 		if (row == null || !row.moves(ecosystem, pinned.desc() == null)) return null;
@@ -1896,8 +1912,14 @@ public final class MixinStubRebind {
 					if (!constants && !stack.isEmpty() && stack.getLast() == CONSTANT) stack.set(stack.size() - 1, COMPUTED);
 					continue;
 				}
-				boolean delegationCall = m.owner.equals(owner.name) && m.name.equals(stub.name) && !m.desc.equals(stub.desc)
+				boolean sameNameWidened = m.owner.equals(owner.name) && m.name.equals(stub.name) && !m.desc.equals(stub.desc)
 						&& (op == Opcodes.INVOKESTATIC) == isStatic;
+				boolean renamedWidened = !sameNameWidened && m.owner.equals(owner.name) && !m.name.equals("<init>")
+						&& !m.name.equals(stub.name) && !m.desc.equals(stub.desc)
+						&& (op == Opcodes.INVOKESTATIC) == isStatic
+						&& Type.getArgumentTypes(m.desc).length > stubParams.length
+						&& isTailForwardCall(m, stub, insn);
+				boolean delegationCall = sameNameWidened || renamedWidened;
 				if (!delegationCall) {
 					// Argument construction: a call whose result is an argument of the forward — a zero-argument static
 					// factory, or what vanilla's body computed inline and the carrier now computes first
@@ -1944,6 +1966,18 @@ public final class MixinStubRebind {
 		if (call == null || after == null || after.getOpcode() < Opcodes.IRETURN || after.getOpcode() > Opcodes.RETURN) return null;
 		for (AbstractInsnNode insn = after.getNext(); insn != null; insn = insn.getNext()) if (insn.getOpcode() >= 0) return null;
 		return new Delegation(found, mapping, computed, sources);
+	}
+
+	/** True when {@code callInsn} is immediately followed (ignoring non-opcode nodes) by the method's sole return. */
+	private static boolean isTailForwardCall(MethodInsnNode m, MethodNode stub, AbstractInsnNode callInsn) {
+		if (!Type.getReturnType(m.desc).equals(Type.getReturnType(stub.desc))) return false;
+		AbstractInsnNode next = callInsn.getNext();
+		while (next != null && next.getOpcode() < 0) next = next.getNext();
+		if (next == null || next.getOpcode() != Type.getReturnType(stub.desc).getOpcode(Opcodes.IRETURN)) return false;
+		for (AbstractInsnNode rest = next.getNext(); rest != null; rest = rest.getNext()) {
+			if (rest.getOpcode() >= 0) return false;
+		}
+		return true;
 	}
 
 	/**

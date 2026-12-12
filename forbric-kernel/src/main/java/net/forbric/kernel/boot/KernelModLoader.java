@@ -83,6 +83,40 @@ public final class KernelModLoader {
 
 	private static volatile Map<String, NeoIdentity> publishedNeo = Map.of();
 
+	/** {@code off}: defer populating {@code ModList} with mod containers until mod loading (after {@code Bootstrap}). */
+	static final String EARLY_MODLIST_SWITCH = "forbric.earlyModListContainers";
+
+	private record PreSeeded(ClassLoader loader, List<Path> jars, Prepared prepared) {}
+	private static volatile PreSeeded preSeeded;
+
+	/**
+	 * Pre-builds and publishes NeoForge mod containers into {@code ModList} before {@code Bootstrap.bootStrap()}, so
+	 * mixins firing inside {@code BuiltInRegistries.<clinit>} that ask {@code ModList.get().getModContainerById(id)}
+	 * find their container and event bus. The exact {@link Prepared} state is reused later by {@link #prepareMods}.
+	 */
+	static void preSeedModList(ClassLoader cl, List<Path> modJars) {
+		if ("off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(EARLY_MODLIST_SWITCH, "on"))
+				|| cl == null || modJars == null || modJars.isEmpty()) {
+			preSeeded = null;
+			return;
+		}
+		try {
+			Prepared prep = prepareMods(cl, modJars);
+			preSeeded = new PreSeeded(cl, List.copyOf(modJars), prep);
+			ForbricLog.info("[Forbric/ModLoader] pre-seeded ModList with %d NeoForge mod container(s) before "
+					+ "Bootstrap (-D%s=off to defer until mod loading)", prep.publishedNeo().size(), EARLY_MODLIST_SWITCH);
+		} catch (Throwable t) {
+			preSeeded = null;
+			Caught.warn(t, "[Forbric/ModLoader] could not pre-seed ModList before Bootstrap; containers will be "
+					+ "published during mod loading");
+		}
+	}
+
+	/** Test seam: clears any cached pre-seeded {@link Prepared} state. */
+	static void clearPreSeeded() {
+		preSeeded = null;
+	}
+
 	/**
 	 * The part of {@link #publishedNeoMods()} that declares no {@code @Mod} class — see
 	 * {@link #declaredWithoutClass}. Its buses carry only what an {@code @EventBusSubscriber} put there, and the
@@ -179,6 +213,11 @@ public final class KernelModLoader {
 	 * {@code @Mod} mods, presence aliases, and classless mods, and publishes {@code ModList}.
 	 */
 	static Prepared prepareMods(ClassLoader cl, List<Path> modJars) {
+		PreSeeded cached = preSeeded;
+		if (cached != null && cached.loader() == cl && cached.jars().equals(modJars)) {
+			preSeeded = null;
+			return cached.prepared();
+		}
 		// Phase 1 — scan and ARBITRATE everything first, so the full NeoForge mod set is known before any mod's
 		// constructor runs. A universal jar ships one @Mod per family; only the family that OWNS the jar may
 		// construct, or the same mod initialises once per live ecosystem (see MultiLoaderArbiter).

@@ -126,9 +126,17 @@ import net.forbric.kernel.util.Caught;
  */
 public final class CarrierDefaultChains {
 	public static final String PROPERTY = "forbric.carrierDefaultChains";
+	/** {@code off}: do not move {@code @WrapOperation} or {@code @ModifyExpressionValue(INVOKE)} onto carrier default chains. */
+	public static final String WRAP_PROPERTY = "forbric.carrierDefaultChains.wrap";
+	/** {@code off}: do not follow {@link MixinStubRebind} forwarding stubs when proving carrier default chains. */
+	public static final String VIA_STUB_PROPERTY = "forbric.carrierDefaultChains.viaStub";
 	static final String DISPATCH = "net/forbric/kernel/runtime/KernelDispatch";
 	private static final String INHERITS = "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z";
 	private static final String REDIRECT = CarrierDecisions.REDIRECT;
+	private static final String WRAP_OPERATION = "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;";
+	private static final String OPERATION_INTERNAL = "com/llamalad7/mixinextras/injector/wrapoperation/Operation";
+	private static final String OPERATION_DESC = "L" + OPERATION_INTERNAL + ";";
+	private static final String LEAF_OP_SUFFIX = "$forbricop";
 	private static final int DEPTH = 4;
 	private static final int SIZE = 160;
 
@@ -137,6 +145,14 @@ public final class CarrierDefaultChains {
 
 	static boolean enabled() {
 		return !"off".equalsIgnoreCase(System.getProperty(PROPERTY, "on"));
+	}
+
+	static boolean wrapEnabled() {
+		return enabled() && !"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(WRAP_PROPERTY, "on"));
+	}
+
+	static boolean viaStubEnabled() {
+		return enabled() && !"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(VIA_STUB_PROPERTY, "on"));
 	}
 
 	/** A method's selected implementation: the class that declares it and the method there. */
@@ -173,8 +189,11 @@ public final class CarrierDefaultChains {
 					moved++;
 					continue;
 				}
-				Object constant = REDIRECT.equals(injector.desc) ? null : constantOf(injector);
-				if (!REDIRECT.equals(injector.desc) && constant == null) continue;
+				Object constant = REDIRECT.equals(injector.desc) || WRAP_OPERATION.equals(injector.desc) ? null : constantOf(injector);
+				boolean isWrapOp = WRAP_OPERATION.equals(injector.desc);
+				boolean isModifyInvoke = MODIFY_EXPRESSION_VALUE.equals(injector.desc) && constant == null;
+				if ((isWrapOp || isModifyInvoke) && !wrapEnabled()) continue;
+				if (!REDIRECT.equals(injector.desc) && constant == null && !isWrapOp && !isModifyInvoke) continue;
 				List<AnnotationNode> points = MixinFit.atNodes(injector);
 				AnnotationNode at = points.size() == 1 ? points.getFirst() : null;
 				if (constant == null && (at == null || !"INVOKE".equals(MixinFit.asString(MixinFit.value(at, "value"))))) continue;
@@ -188,11 +207,30 @@ public final class CarrierDefaultChains {
 				AbstractInsnNode vanilla = null;
 				Link chain = null;
 				List<MethodNode> selected = new ArrayList<>();
+				boolean movedViaStub = false;
 				boolean fits = true;
 				for (MethodNode was : natively) {
 					MethodNode here = bound.stream().filter(m -> m.name.equals(was.name) && m.desc.equals(was.desc)).findFirst().orElse(null);
 					AbstractInsnNode operation = here == null ? null : vanillaOperation(was, here, at, constant);
 					Link link = operation == null ? null : standIn(was, here, operation, classes);
+					if (link == null && here != null && viaStubEnabled() && MixinStubRebind.enabled()) {
+						MixinStubRebind.Delegation delegation = MixinStubRebind.delegation(merged, here);
+						if (delegation != null) {
+							MixinStubRebind.Row row = MixinStubRebind.carrierStubs().get(
+									MixinStubRebind.stubRowKey(merged.name, here, delegation.delegate()));
+							if (row != null && row.ranOnCode(ecosystem) && prefixArgsAligned(delegation, here, handler, injector, vanilla)) {
+								MethodNode delegate = delegation.delegate();
+								AbstractInsnNode stubOp = vanillaOperation(was, delegate, at, constant);
+								Link stubLink = stubOp == null ? null : standIn(was, delegate, stubOp, classes);
+								if (stubLink != null) {
+									here = delegate;
+									operation = stubOp;
+									link = stubLink;
+									movedViaStub = true;
+								}
+							}
+						}
+					}
 					// A helper the carrier added to the target class itself is NativeCallInlining's (it inlines it at its call, in the
 					// class, where every other mixin is checked); only an implementation of another class is inlined here.
 					if (link == null || link.body().declarer().equals(merged.name) || chain != null && !sameChain(chain, link)) {
@@ -206,17 +244,19 @@ public final class CarrierDefaultChains {
 					selected.add(here);
 				}
 				if (!fits || chain == null) continue;
-				MethodNode wrapper = relocate(mixin, handler, injector, at, vanilla, chain, selected, classes);
+				MethodNode wrapper = relocate(mixin, handler, injector, at, vanilla, chain, selected, movedViaStub, classes);
 				if (wrapper == null) continue;
 				CurrentBodyOrdinals.mark(wrapper);
 				moved++;
 				String hosts = String.join(", ", selected.stream().map(m -> m.name).toList());
+				String kindWord = isWrapOp ? "wrap" : isModifyInvoke ? "expression modifier"
+						: vanilla instanceof MethodInsnNode ? "redirect" : "constant's modifier";
 				ForbricLog.info("[Forbric/Mixin] %s.%s: %s in %s; the carrier calls %s there, whose inherited implementation %s%s"
 						+ " — the %s moves onto it and runs that implementation with the mod's handler wherever the receiver inherits it",
 						mixin.name.replace('/', '.'), wrapper.name, vanilla instanceof MethodInsnNode call ? call.owner.replace('/', '.') + "." + call.name + " is no longer called"
 								: "the constant " + constant + " is no longer pushed", target.replace('/', '.') + "." + hosts,
 						chain.call().owner.replace('/', '.') + "." + chain.call().name, vanilla instanceof MethodInsnNode ? "makes that call" : "pushes it", path(chain),
-						vanilla instanceof MethodInsnNode ? "redirect" : "constant's modifier");
+						kindWord);
 			}
 		}
 		return moved;
@@ -557,18 +597,44 @@ public final class CarrierDefaultChains {
 	// ---------------------------------------------------------------------------------------------------------------
 	// The move
 
+	/** Checks that any stub parameters forwarded by {@code delegation} remain in prefix slots. */
+	private static boolean prefixArgsAligned(MixinStubRebind.Delegation delegation, MethodNode stub, MethodNode handler,
+			AnnotationNode injector, AbstractInsnNode ignored) {
+		int[] pos = delegation.positions();
+		for (int i = 0; i < pos.length; i++) {
+			if (pos[i] != i) return false;
+		}
+		return true;
+	}
+
+	private enum RelocateKind { REDIRECT, CONSTANT, WRAP_OPERATION, MODIFY_EXPRESSION_INVOKE }
+
 	private static MethodNode relocate(ClassNode mixin, MethodNode handler, AnnotationNode injector, AnnotationNode at, AbstractInsnNode vanilla, Link chain,
-			List<MethodNode> selected, Function<String, ClassNode> code) {
+			List<MethodNode> selected, boolean movedViaStub, Function<String, ClassNode> code) {
 		if (!accessible(chain, code)) return null;
 		for (List<AnnotationNode>[] table : Arrays.asList(handler.visibleParameterAnnotations, handler.invisibleParameterAnnotations))
 			if (table != null) for (List<AnnotationNode> annotations : table) if (annotations != null && !annotations.isEmpty()) return null;
 		boolean isStatic = (handler.access & Opcodes.ACC_STATIC) != 0;
-		// What the handler is handed in place of the vanilla value: the call's operands, or the constant itself.
-		List<Type> nativeOperands = vanilla instanceof MethodInsnNode call ? CarrierDecisions.operandTypes(call) : List.of(constantType(vanilla));
+		RelocateKind kind = WRAP_OPERATION.equals(injector.desc) ? RelocateKind.WRAP_OPERATION
+				: (MODIFY_EXPRESSION_VALUE.equals(injector.desc) && vanilla instanceof MethodInsnNode) ? RelocateKind.MODIFY_EXPRESSION_INVOKE
+				: (vanilla instanceof MethodInsnNode) ? RelocateKind.REDIRECT : RelocateKind.CONSTANT;
+		Type answer = vanilla instanceof MethodInsnNode call ? Type.getReturnType(call.desc) : constantType(vanilla);
+		Type carrierAnswer = Type.getReturnType(chain.call().desc);
+		if (answer == null) return null;
+		if (kind == RelocateKind.MODIFY_EXPRESSION_INVOKE && answer.getSort() == Type.VOID) return null;
+		// What the handler is handed in place of the vanilla value.
+		List<Type> nativeOperands = switch (kind) {
+			case REDIRECT -> CarrierDecisions.operandTypes((MethodInsnNode) vanilla);
+			case CONSTANT -> List.of(constantType(vanilla));
+			case WRAP_OPERATION -> {
+				List<Type> ops = new ArrayList<>(CarrierDecisions.operandTypes((MethodInsnNode) vanilla));
+				ops.add(Type.getObjectType(OPERATION_INTERNAL));
+				yield ops;
+			}
+			case MODIFY_EXPRESSION_INVOKE -> List.of(answer);
+		};
 		List<Type> carrierOperands = CarrierDecisions.operandTypes(chain.call());
 		Type[] parameters = Type.getArgumentTypes(handler.desc);
-		Type answer = vanilla instanceof MethodInsnNode call ? Type.getReturnType(call.desc) : constantType(vanilla), carrierAnswer = Type.getReturnType(chain.call().desc);
-		if (answer == null) return null;
 		if (!Type.getReturnType(handler.desc).equals(answer) || parameters.length < nativeOperands.size()) return null;
 		for (int i = 0; i < nativeOperands.size(); i++) if (!parameters[i].equals(nativeOperands.get(i))) return null;
 		List<Type> captured = List.of(parameters).subList(nativeOperands.size(), parameters.length);
@@ -579,9 +645,15 @@ public final class CarrierDefaultChains {
 			for (int i = 0; i < captured.size(); i++) if (!captured.get(i).equals(targetArguments[i])) return null;
 		}
 		String name = handler.name;
-		for (MethodNode other : mixin.methods) if (other.name.equals(name + CarrierDecisions.SUFFIX)) return null;
+		String leafOpName = name + LEAF_OP_SUFFIX;
+		for (MethodNode other : mixin.methods) {
+			if (other.name.equals(name + CarrierDecisions.SUFFIX)) return null;
+			if (kind == RelocateKind.WRAP_OPERATION && other.name.equals(leafOpName)) return null;
+		}
 
+		boolean emitWrapOp = kind == RelocateKind.WRAP_OPERATION || kind == RelocateKind.MODIFY_EXPRESSION_INVOKE;
 		List<Type> wrapperParameters = new ArrayList<>(carrierOperands);
+		if (emitWrapOp) wrapperParameters.add(Type.getObjectType(OPERATION_INTERNAL));
 		wrapperParameters.addAll(captured);
 		MethodNode wrapper = new MethodNode(Opcodes.ACC_PRIVATE | (isStatic ? Opcodes.ACC_STATIC : 0), name,
 				Type.getMethodDescriptor(carrierAnswer, wrapperParameters.toArray(Type[]::new)), null, null);
@@ -591,30 +663,42 @@ public final class CarrierDefaultChains {
 			slots[i] = next;
 			next += wrapperParameters.get(i).getSize();
 		}
+		int carrierOpSlot = emitWrapOp ? slots[carrierOperands.size()] : -1;
+		int capturedStart = carrierOperands.size() + (emitWrapOp ? 1 : 0);
 		String original = name + CarrierDecisions.SUFFIX;
-		Emitter emitter = new Emitter(mixin, isStatic, original, handler.desc, code, next);
+		MethodNode leafOpHelper = kind == RelocateKind.WRAP_OPERATION
+				? buildLeafOperationHelper(leafOpName, (MethodInsnNode) vanilla) : null;
+		Emitter emitter = new Emitter(mixin, isStatic, original, handler.desc, kind, carrierOpSlot, leafOpName, code, next);
 		for (int i = 0; i < carrierOperands.size(); i++) emitter.out.add(new VarInsnNode(carrierOperands.get(i).getOpcode(Opcodes.ILOAD), slots[i]));
-		for (int i = 0; i < captured.size(); i++) emitter.captured.add(new VarInsnNode(captured.get(i).getOpcode(Opcodes.ILOAD), slots[carrierOperands.size() + i]));
-		emitter.link(chain);
+		for (int i = 0; i < captured.size(); i++) emitter.captured.add(new VarInsnNode(captured.get(i).getOpcode(Opcodes.ILOAD), slots[capturedStart + i]));
+		emitter.link(chain, true);
 		emitter.out.add(new InsnNode(carrierAnswer.getOpcode(Opcodes.IRETURN)));
 		wrapper.instructions = emitter.out;
 		wrapper.maxLocals = emitter.next;
 		wrapper.maxStack = emitter.stack;
 		try {
 			new Analyzer<>(new BasicVerifier()).analyze(mixin.name, wrapper);
+			if (leafOpHelper != null) new Analyzer<>(new BasicVerifier()).analyze(mixin.name, leafOpHelper);
 		} catch (AnalyzerException | RuntimeException unverifiable) {
 			Caught.expected(unverifiable);
 			return null;
 		}
 		if (!framed(mixin, wrapper, code)) return null;
+		if (leafOpHelper != null && !framed(mixin, leafOpHelper, code)) return null;
 
 		handler.name = original;
 		boolean visible = handler.visibleAnnotations != null && handler.visibleAnnotations.remove(injector);
 		if (!visible && handler.invisibleAnnotations != null) handler.invisibleAnnotations.remove(injector);
 		AnnotationNode moved = injector;
-		if (vanilla instanceof MethodInsnNode) {
+		if (kind == RelocateKind.REDIRECT || kind == RelocateKind.WRAP_OPERATION) {
 			set(at, "target", member(chain.call()));
 			remove(at, "ordinal");
+		} else if (kind == RelocateKind.MODIFY_EXPRESSION_INVOKE) {
+			moved = new AnnotationNode(WRAP_OPERATION);
+			AnnotationNode point = new AnnotationNode("Lorg/spongepowered/asm/mixin/injection/At;");
+			point.values = new ArrayList<>(List.of("value", "INVOKE", "target", member(chain.call())));
+			moved.values = new ArrayList<>(List.of("method", MixinFit.value(injector, "method"), "at", point));
+			for (String key : List.of("require", "expect", "allow")) if (MixinFit.value(injector, key) != null) set(moved, key, MixinFit.value(injector, key));
 		} else {
 			// The constant's modifier becomes a redirect of the carrier's call, with the same selectors and require counts.
 			moved = new AnnotationNode(REDIRECT);
@@ -623,10 +707,104 @@ public final class CarrierDefaultChains {
 			moved.values = new ArrayList<>(List.of("method", MixinFit.value(injector, "method"), "at", point));
 			for (String key : List.of("require", "expect", "allow")) if (MixinFit.value(injector, key) != null) set(moved, key, MixinFit.value(injector, key));
 		}
+		if (movedViaStub) {
+			set(moved, "method", new ArrayList<>(selected.stream().map(m -> m.name + m.desc).toList()));
+		}
 		if (visible) wrapper.visibleAnnotations = new ArrayList<>(List.of(moved));
 		else wrapper.invisibleAnnotations = new ArrayList<>(List.of(moved));
 		mixin.methods.add(wrapper);
+		if (leafOpHelper != null) mixin.methods.add(leafOpHelper);
 		return wrapper;
+	}
+
+	/**
+	 * {@code private static Object <name>(Object[] args)} invoking the vanilla leaf call {@code call}, used as the
+	 * {@code LambdaMetafactory} target for a relocated {@code @WrapOperation}'s {@code Operation} parameter.
+	 */
+	private static MethodNode buildLeafOperationHelper(String name, MethodInsnNode call) {
+		MethodNode m = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+				name, "([Ljava/lang/Object;)Ljava/lang/Object;", null, null);
+		List<Type> operands = CarrierDecisions.operandTypes(call);
+		for (int i = 0; i < operands.size(); i++) {
+			m.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+			m.instructions.add(intPush(i));
+			m.instructions.add(new InsnNode(Opcodes.AALOAD));
+			emitUnboxOrCast(m.instructions, operands.get(i));
+		}
+		m.instructions.add(new MethodInsnNode(call.getOpcode(), call.owner, call.name, call.desc, call.itf));
+		Type ret = Type.getReturnType(call.desc);
+		if (ret.getSort() == Type.VOID) {
+			m.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+		} else {
+			emitBoxIfPrimitive(m.instructions, ret);
+		}
+		m.instructions.add(new InsnNode(Opcodes.ARETURN));
+		m.maxLocals = 1;
+		m.maxStack = operands.size() * 2 + 4;
+		return m;
+	}
+
+	private static AbstractInsnNode intPush(int v) {
+		if (v >= -1 && v <= 5) return new InsnNode(Opcodes.ICONST_0 + v);
+		if (v >= Byte.MIN_VALUE && v <= Byte.MAX_VALUE) return new org.objectweb.asm.tree.IntInsnNode(Opcodes.BIPUSH, v);
+		return new org.objectweb.asm.tree.IntInsnNode(Opcodes.SIPUSH, v);
+	}
+
+	private static void emitBoxIfPrimitive(InsnList out, Type t) {
+		switch (t.getSort()) {
+			case Type.BOOLEAN -> out.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false));
+			case Type.BYTE -> out.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;", false));
+			case Type.CHAR -> out.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Character", "valueOf", "(C)Ljava/lang/Character;", false));
+			case Type.SHORT -> out.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Short", "valueOf", "(S)Ljava/lang/Short;", false));
+			case Type.INT -> out.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false));
+			case Type.FLOAT -> out.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false));
+			case Type.LONG -> out.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", false));
+			case Type.DOUBLE -> out.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false));
+			default -> {}
+		}
+	}
+
+	private static void emitUnboxOrCast(InsnList out, Type t) {
+		switch (t.getSort()) {
+			case Type.BOOLEAN -> {
+				out.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Boolean"));
+				out.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false));
+			}
+			case Type.BYTE -> {
+				out.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+				out.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "byteValue", "()B", false));
+			}
+			case Type.CHAR -> {
+				out.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Character"));
+				out.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Character", "charValue", "()C", false));
+			}
+			case Type.SHORT -> {
+				out.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+				out.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "shortValue", "()S", false));
+			}
+			case Type.INT -> {
+				out.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+				out.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "intValue", "()I", false));
+			}
+			case Type.FLOAT -> {
+				out.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+				out.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "floatValue", "()F", false));
+			}
+			case Type.LONG -> {
+				out.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+				out.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "longValue", "()J", false));
+			}
+			case Type.DOUBLE -> {
+				out.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Number"));
+				out.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Number", "doubleValue", "()D", false));
+			}
+			case Type.OBJECT, Type.ARRAY -> {
+				if (!"java/lang/Object".equals(t.getInternalName())) {
+					out.add(new TypeInsnNode(Opcodes.CHECKCAST, t.getInternalName()));
+				}
+			}
+			default -> {}
+		}
 	}
 
 	// ---------------------------------------------------------------------------------------------------------------
@@ -725,18 +903,29 @@ public final class CarrierDefaultChains {
 
 	/** Writes the inlined chain: each level's implementation, guarded where it is selected at run time. */
 	private static final class Emitter {
+		private static final org.objectweb.asm.Handle METAFACTORY = new org.objectweb.asm.Handle(
+				Opcodes.H_INVOKESTATIC, "java/lang/invoke/LambdaMetafactory", "metafactory",
+				"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+						+ "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+						+ "Ljava/lang/invoke/CallSite;", false);
 		final InsnList out = new InsnList(), captured = new InsnList();
 		final ClassNode mixin;
 		final boolean isStatic;
-		final String original, originalDesc;
+		final String original, originalDesc, leafOpName;
+		final RelocateKind kind;
+		final int carrierOpSlot;
 		final Function<String, ClassNode> code;
 		int next, stack = 8;
 
-		Emitter(ClassNode mixin, boolean isStatic, String original, String originalDesc, Function<String, ClassNode> code, int next) {
+		Emitter(ClassNode mixin, boolean isStatic, String original, String originalDesc, RelocateKind kind,
+				int carrierOpSlot, String leafOpName, Function<String, ClassNode> code, int next) {
 			this.mixin = mixin;
 			this.isStatic = isStatic;
 			this.original = original;
 			this.originalDesc = originalDesc;
+			this.kind = kind;
+			this.carrierOpSlot = carrierOpSlot;
+			this.leafOpName = leafOpName;
 			this.code = code;
 			this.next = next;
 		}
@@ -760,7 +949,7 @@ public final class CarrierDefaultChains {
 		}
 
 		/** The level {@code link} opens, its call's operands on the stack; leaves what the call would leave. */
-		void link(Link link) {
+		void link(Link link, boolean outermost) {
 			int[] temps = store(link.call());
 			LabelNode fallback = new LabelNode(), end = new LabelNode();
 			if (link.guarded()) {
@@ -777,11 +966,36 @@ public final class CarrierDefaultChains {
 			if (link.guarded()) {
 				out.add(new JumpInsnNode(Opcodes.GOTO, end));
 				out.add(fallback);
-				load(link.call(), temps);
-				MethodInsnNode call = link.call();
-				out.add(new MethodInsnNode(call.getOpcode(), call.owner, call.name, call.desc, call.itf));
+				if (outermost && carrierOpSlot >= 0) {
+					emitCarrierOpCall(link.call(), temps);
+				} else {
+					load(link.call(), temps);
+					MethodInsnNode call = link.call();
+					out.add(new MethodInsnNode(call.getOpcode(), call.owner, call.name, call.desc, call.itf));
+				}
 				out.add(end);
 			}
+		}
+
+		/** Invokes the outer {@code Operation.call(Object[])} with boxed {@code temps} and unboxes to return type. */
+		private void emitCarrierOpCall(MethodInsnNode call, int[] temps) {
+			List<Type> operands = CarrierDecisions.operandTypes(call);
+			out.add(new VarInsnNode(Opcodes.ALOAD, carrierOpSlot));
+			out.add(intPush(operands.size()));
+			out.add(new TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+			for (int i = 0; i < operands.size(); i++) {
+				out.add(new InsnNode(Opcodes.DUP));
+				out.add(intPush(i));
+				out.add(new VarInsnNode(operands.get(i).getOpcode(Opcodes.ILOAD), temps[i]));
+				emitBoxIfPrimitive(out, operands.get(i));
+				out.add(new InsnNode(Opcodes.AASTORE));
+			}
+			out.add(new MethodInsnNode(Opcodes.INVOKEINTERFACE, OPERATION_INTERNAL, "call",
+					"([Ljava/lang/Object;)Ljava/lang/Object;", true));
+			Type ret = Type.getReturnType(call.desc);
+			if (ret.getSort() == Type.VOID) out.add(new InsnNode(Opcodes.POP));
+			else emitUnboxOrCast(out, ret);
+			stack += 6;
 		}
 
 		/** {@code body}'s instructions, its parameters in {@code temps}; at {@code link}'s site, the next level or the handler. */
@@ -816,7 +1030,7 @@ public final class CarrierDefaultChains {
 					continue;
 				}
 				if (link != null && instruction == link.site()) {
-					if (link.next() != null) link(link.next());
+					if (link.next() != null) link(link.next(), false);
 					else handler(link.site());
 					continue;
 				}
@@ -832,10 +1046,26 @@ public final class CarrierDefaultChains {
 
 		/** The vanilla call's operands are on the stack: hands them, and the captured arguments, to the mod's handler. */
 		void handler(AbstractInsnNode site) {
-			if (site instanceof MethodInsnNode call) {
+			if (kind == RelocateKind.MODIFY_EXPRESSION_INVOKE && site instanceof MethodInsnNode call) {
+				out.add(new MethodInsnNode(call.getOpcode(), call.owner, call.name, call.desc, call.itf));
+				Type ret = Type.getReturnType(call.desc);
+				if (!isStatic) {
+					int valSlot = next;
+					next += ret.getSize();
+					out.add(new VarInsnNode(ret.getOpcode(Opcodes.ISTORE), valSlot));
+					out.add(new VarInsnNode(Opcodes.ALOAD, 0));
+					out.add(new VarInsnNode(ret.getOpcode(Opcodes.ILOAD), valSlot));
+				}
+			} else if (site instanceof MethodInsnNode call) {
 				int[] temps = store(call);
 				if (!isStatic) out.add(new VarInsnNode(Opcodes.ALOAD, 0));
 				load(call, temps);
+				if (kind == RelocateKind.WRAP_OPERATION) {
+					Type sam = Type.getMethodType("([Ljava/lang/Object;)Ljava/lang/Object;");
+					org.objectweb.asm.Handle targetHandle = new org.objectweb.asm.Handle(
+							Opcodes.H_INVOKESTATIC, mixin.name, leafOpName, "([Ljava/lang/Object;)Ljava/lang/Object;", false);
+					out.add(new InvokeDynamicInsnNode("call", "()" + OPERATION_DESC, METAFACTORY, sam, targetHandle, sam));
+				}
 			} else {
 				// The constant: the mod's modifier is handed it, and its answer stands where the constant stood.
 				if (!isStatic) out.add(new VarInsnNode(Opcodes.ALOAD, 0));

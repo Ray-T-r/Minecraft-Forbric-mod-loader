@@ -47,6 +47,8 @@ import net.forbric.kernel.util.ForbricLog;
 final class KernelForeignShimContext {
 	/** The switch that puts back NeoForge's "minecraft" fallback, whose {@code getEventBus()} is null. */
 	static final String SWITCH = "forbric.foreignShimContext";
+	/** {@code off}: do not wrap foreign-shim buses for synchronous {@code RegisterEvent} delivery during Fabric init. */
+	static final String REGISTRIES_SWITCH = "forbric.foreignShimRegistries";
 	private static final Map<String, KernelModLoader.NeoIdentity> CONTAINERS = new LinkedHashMap<>();
 	private static int served;
 
@@ -66,6 +68,15 @@ final class KernelForeignShimContext {
 		KernelModLoader.NeoIdentity identity = null;
 		try {
 			Object bus = KernelBusSupport.makeModBus(cl);
+			if (!"off".equalsIgnoreCase(net.forbric.kernel.util.ForbricSwitches.get(REGISTRIES_SWITCH, "on"))) {
+				try {
+					bus = Class.forName("net.forbric.kernel.runtime.KernelForeignShimRegistries", true, cl)
+							.getMethod("wrapBus", Object.class)
+							.invoke(null, bus);
+				} catch (ClassNotFoundException | NoClassDefFoundError absent) {
+					Caught.expected(absent);
+				}
+			}
 			Object container = Class.forName("net.forbric.kernel.runtime.KernelContainers", true, cl)
 					.getMethod("container", String.class, Object.class, java.nio.file.Path.class)
 					.invoke(null, modId, bus, null);
