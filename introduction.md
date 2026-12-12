@@ -217,17 +217,19 @@ server rejects `--gameDir`, so `KernelBoot` strips it on that side. The game ver
    reads it back.
 5. **Fabric discovery** — `KernelFabricEcosystem.scan`, then a second arbitration pass over the union of nested
    jars (`DuplicateModArbiter.arbitrateNested`); losers are dropped from both lists.
-6. **Mixin config declarations** — NeoForge configs from mod jars, nested mod jars *and the carrier*
+6. **Mixin config declarations** — NeoForge configs from mod jars, nested mod jars, jars declaring
+   `FMLModType: GAMELIBRARY` / `LIBRARY` (`-Dforbric.gameLibraryManifestMixins=off`), *and the carrier*
    (NeoForge's own `neoforge.mixins.json`).
 7. **Fabric ecosystem build** — `KernelFabricEcosystem.build` creates the `FabricLoader` view (§5.1).
 8. **Owned classpath** — `KernelOwnedClasspath.compose` (order in §2).
 9. **Static audits** over every guest jar, before anything is loaded: `PortingLayerAudit` (Fabric jars shipping
-   their own `net.neoforged.*`/`net.minecraftforge.*`), `FabricApiModuleLossAudit`, `FieldDriftAudit`,
+   their own `net.neoforged.*`/`net.minecraftforge.*`, also collecting candidate bytecode from losing porting-layer
+   `net.neoforged.*` classes for `PortingLayerMethodMerger`, §6), `FabricApiModuleLossAudit`, `FieldDriftAudit`,
    `MergedBaseUncalledMethods.scanGuests`, `AbiLinkAudit` (Forge-family classes named by a jar that exist in no
    carrier, base or installed jar).
 10. **Class loader** — `new ForbricClassLoader(owned, bootLoader)`, rescue jars, jar families,
     `LoaderProbePolicy.bindGuestLoader`, `KernelFabricLauncher.install` (a mod's `addToClassPath` lands here).
-11. **Transform chain** — 94 `chain.register(…)` call sites (§6).
+11. **Transform chain** — 101 `chain.register(…)` call sites (§6).
 12. `loader.setTransformer((name, bytes) -> chain.applyBeforeMixin(name, bytes, ctx))`; the context class loader
     becomes the game loader;
     `KernelLifecycle` and `LootTableEventDispatch` are bound; `KernelLoadReport` and
@@ -257,7 +259,11 @@ server rejects `--gameDir`, so `KernelBoot` strips it on that side. The game ver
 20. `KernelRuntimeClasses.verify(loader)` — the kernel's own game side, through the finished pipeline. After
     `preLaunch`, because proving a class links resolves every type its public methods name and so defined about 40
     Minecraft classes; a mod that registers a mixin config from `preLaunch`, as Fabric allows, then found its targets
-    already defined (`MixinTargetAlreadyLoadedException` for Essential).
+    already defined (`MixinTargetAlreadyLoadedException` for Essential). Immediately afterwards, before `Main` loads,
+    `KernelModLoader.preSeedModList(loader, activeModJars)` pre-seeds `ModList` with real NeoForge `ModContainer`s and
+    caches the `Prepared` `NeoIdentity` instances so `prepareMods` reuses the exact same `ModContainer` and `IEventBus`
+    objects (`-Dforbric.earlyModListContainers=off`), allowing mixins running inside `Bootstrap.bootStrap()` /
+    `BuiltInRegistries.<clinit>` to query `ModList.get().getModContainerById(id)`.
 21. Load the entry class (`net.minecraft.server.dedicated.DedicatedServer` / `…client.gui.screens.TitleScreen`
     is the census landmark; the invoked class is the game's `Main`). If `LifecycleHookInjector` did not find its
     trigger, **the kernel refuses to boot** (`missedRequiredExcision()`).
@@ -358,6 +364,12 @@ mod's mixin there can read a field of its entity class, and that class's initial
 The holders stay listed, the entrypoint that registers one takes it off, and the freeze at Fabric's freeze point throws
 for whatever is left, as Fabric's does. A dedicated server closes the window before its only freeze, and a
 NeoForge-only game never opens it (`FabricRegistryWindowInjector`; `-Dforbric.fabricRegistryWindow=off` turns off both).
+While that window is open, `FabricRegistryWindowInjector` also hooks `DeferredRegister.register(String, Function)`
+(tracking the owning register), the cold `holder == null` branch of `DeferredHolder.value()` (zero overhead on the
+already-bound fast path), and `DeferredRegister.addEntries` (`-Dforbric.foreignShimRegistries.onDemandBind=off`): if a
+`DeferredHolder` is dereferenced during the open Fabric registry window before its `RegisterEvent` listener ran, it
+binds on demand via `Registry.register`, keeps `DeferredRegister.entries` / `getEntries()` intact, and skips duplicate
+registration when `addEntries` later runs.
 
 ### 3.5 Client-only hooks inside `Minecraft.<init>`
 
@@ -480,6 +492,11 @@ Fabric and NeoForge need opposite states in the constructor, so the kernel has t
   Sodium find their plugins through `ModList.getAllScanData()`. The NeoForge mods one jar declares share that jar's one
   `ModFile`, as in native FML, so the index lists the jar once (`KernelModFile.sharedFor`; `-Dforbric.modFilePerJar=off`
   gives each mod a file of its own, as before Stage 4).
+- `discovery.LoaderPluginJudge`: early-service jars declaring `FMLModType: GAMELIBRARY` or `LIBRARY` still contribute
+  their manifest `MixinConfigs` (`-Dforbric.gameLibraryManifestMixins=off`), while foreign Fabric-on-Forge bridge
+  early-service locator/reader jars that bundle or reference `net/fabricmc/loader/impl/FabricLoaderImpl` are
+  structurally isolated and refused (`-Dforbric.isolateForeignBridgeServices=off`) so they cannot hijack Forbric's own
+  Fabric loader implementation.
 - `net.forbric.api.DiscoveredMod` is the one mod model.
 
 The `--scan` mode (`boot.Main --scan --mods <dir> --report out.json`) runs discovery alone and writes
@@ -630,7 +647,12 @@ classpath (first-URL-wins would otherwise let it shadow the winner and contribut
   mod's `main`, `client` or `server` entrypoint is invoked as Fabric Loader's `invokeEntrypoints` does — every one
   runs even when an earlier one threw, then the stage throws naming the first failure, and that stops the boot
   (§3.4) — with a NeoForge `ModContainer` for that mod active (`KernelForeignShimContext`), because a Fabric mod may
-  hold the NeoForge build of a multi-loader library. A `preLaunch` entrypoint that throws is still contained: it is
+  hold the NeoForge build of a multi-loader library. `KernelForeignShimContext` wraps each foreign-shim mod's synthetic
+  `IEventBus` via `KernelForeignShimRegistries.wrapBus` (`-Dforbric.foreignShimRegistries=off`), synchronously
+  delivering `RegisterEvent` on a one-shot throwaway bus whenever a listener is registered while
+  `KernelFabricRegistryWindow.isOpen()` holds (covering libraries bundled as NeoForge jars inside Fabric mods that
+  register entries during Fabric `main`, after `GameData.postRegisterEvents` has finished). A `preLaunch` entrypoint
+  that throws is still contained: it is
   logged, its mod is marked FAILED and the boot goes on (§19).
 - Fabric access wideners / class tweakers run in the `ACCESS` phase (`access.ClassTweakerTransformer`);
   `@Environment` stripping in `ENV_STRIP` (`EnvironmentStripTransformer`, only for classes from jars arbitrated to
@@ -748,13 +770,13 @@ is left is the judgement and the refusal:
 `predepends` topologically, then `sortIndex`, then registration order. `MIXIN` is terminal and cannot be registered
 into the chain. On 26.2 nothing is registered in `RAW_PATCH` or `DEOBF_REMAP`.
 
-What `KernelBoot` registers (94 call sites; some conditional):
+What `KernelBoot` registers (101 call sites; some conditional):
 
 | Phase | Registered |
 | --- | --- |
 | `ENV_STRIP` | `EnvironmentStripTransformer` |
 | `ACCESS` | `ClassTweakerTransformer` (Fabric), `access.AccessTransformer` built from every NeoForge mod jar's **and the carrier's** `META-INF/accesstransformer*.cfg` — the carrier's AT is what the base needs too, as natively |
-| `COREMOD` | 89 registrations: the loader-probe rewriter, the Mixin-weaver slot (`FmlContextLoaderRewriter`, `ModuleClassLoaderInitInjector`), `GuestMixinPluginGuard`, the lifecycle redirect, `ForbricMergedBaseCompatTransformer`, `VanillaMemberTwinInjector`, and most of the 69 `*Injector` classes in `transform/`, each repairing one named seam between Fabric and NeoForge's game or restoring one vanilla behaviour |
+| `COREMOD` | 96 registrations: the loader-probe rewriter, the Mixin-weaver slot (`FmlContextLoaderRewriter`, `ModuleClassLoaderInitInjector`), `GuestMixinPluginGuard`, the lifecycle redirect, `ForbricMergedBaseCompatTransformer`, `VanillaMemberTwinInjector`, `PortingLayerMethodMerger`, and most of the `*Injector` classes in `transform/`, each repairing one named seam between Fabric and NeoForge's game or restoring one vanilla behaviour |
 | `FABRIC_BUILTIN` | `RestoredAccessTransformer` (re-applies access to members COREMOD restored), `MergedBaseFrameRecomputer` (recomputes the stack-map frames of every class that has a reference-typed frame — the game's libraries' classes as well as guests' — from the class files actually present, and keeps the recomputed class only where a declared frame disagrees with that hierarchy. Where a join on the way needs a type no class file gives, `java/lang/Object` stands in for that join, the frames inferred over it are never kept, and the class is handed on as it came: without a word when every reference frame it declares was compared and accepts what was inferred for it, with a report to `Caught` otherwise — as also where a type a frame declares has to be looked up and cannot be read, or a hierarchy loops or runs past the walk's bound; §19) |
 
 The post-Mixin stage (`KernelMixinBootstrap`) is a fixed composition:
@@ -778,7 +800,20 @@ Notable repairs by family (read each class's javadoc for the case that motivated
   particle map's view of the live one, which wire `VanillaMemberTwinInjector`'s twins; modded feature flags; the
   reload listeners NeoForge refuses to name; NeoForge's PoI writers pointed at the live table and a Fabric mod mapping
   the PoI states NeoForge mapped for it (`KernelPoiStates`); and the resource-condition seams of §9.4.
-  `WidenedFieldTwinInjector` (vanilla-descriptor twins of re-typed fields), `MethodBodyNeuter`.
+  `WidenedFieldTwinInjector` (vanilla-descriptor twins of re-typed fields), `MethodBodyNeuter`. Alongside its
+  `vanilla-delegate-twins.txt` rows, `VanillaMemberTwinInjector` also strips carrier-added `ACC_FINAL` on classes and
+  non-private virtual methods that vanilla left non-final (`-Dforbric.vanillaMemberTwins.stripAddedFinal=off`) and
+  synthesizes `$Builder`-backed missing vanilla constructors (`Kind.BUILDER_CTOR`, such as 6-arg
+  `CreativeModeTab.<init>`, `-Dforbric.vanillaMemberTwins.builderCtors=off`).
+- **Porting-layer carrier grafting** — `PortingLayerMethodMerger` (`COREMOD`) performs fixed-point structural grafting
+  of extra helper methods (verified with a hierarchy-aware `BasicVerifier` over `classBytes`), non-conflicting instance
+  fields (with `ACC_FINAL` stripped), and safe `<init>` constructors (Path A chaining `this(...)` or `super() → this()`
+  when the carrier declares `<init>()V`; Path B subtype-widened same-arity forwarding `<init>`;
+  `-Dforbric.portingLayerMethodMerge=off`, `-Dforbric.portingLayerMethodMerge.ctors=off`) from losing Fabric
+  porting-layer `net.neoforged.*` classes onto carrier classes. Its `ClassWriter(COMPUTE_FRAMES)` overrides
+  `getCommonSuperClass` using raw class-header lookup over `classBytes` (falling back to `java/lang/Object`) so it never
+  calls `Class.forName` on the parent boot loader. In the post-Mixin stage, `PostMixinFixups` preserves pre-populated
+  entries on mutable static `Map` fields across carrier `<clinit>` / initializer re-assignments.
 - **Packs and data** — `DataPackHookInjector`, `ClientPackHookInjector`, `PackMetadataFailSoftInjector`,
   `PackOverlayMutabilityInjector`, `NullPackGuardInjector`, `RegistryDirectoryOwnerInjector`,
   `CarrierPackIdMigrationInjector` (a world saved by an older install names the carrier's pack under an id with the
@@ -882,7 +917,9 @@ it is marked as history.
 (with `ForbricMixinServiceBootstrap` and `ForbricGlobalPropertyService`); the Mixin library is Fabric's fork
 (`net.fabricmc:sponge-mixin`, `mixin_version` in `gradle.properties`), and MixinExtras is the kernel-bundled
 `mixinextras-fabric` (game-side, because its generated `LocalRef` classes must share the game's loader).
-`KernelMixinBootstrap.init` binds the service, registers every config, installs `KernelMixinErrorHandler`, installs
+`KernelMixinBootstrap.init` binds the service, registers every config (skipping declared mixin config resources absent
+from the classpath instead of letting Mixin abort preparation; `-Dforbric.skipMissingMixinConfigs=off`), installs
+`KernelMixinErrorHandler`, installs
 the weaver as the last pipeline stage, then moves the environment to `INIT` and `DEFAULT`. Configs are prepared —
 and plugins constructed — on the first class that passes through the transformer after `init`, not by `init` itself.
 
@@ -1011,7 +1048,12 @@ registration order only breaks ties, so the least-proven set becomes the outer w
    base `Gui` draws the screen through `ClientHooks.extractScreen`, and fabric-screen-api's screen draw events fire
    beside spruceui and JourneyMap (§7.4); balm's moisture hook has not been measured again there. Without
    `countInjections` (a player's setup) the same packs never reached the isolation.
-   `-Dforbric.lateInjectionIsolation=off` restores upstream.
+   `-Dforbric.lateInjectionIsolation=off` restores upstream. As a second safety net on relaxed guest mixins
+   (`-Dforbric.relaxedMixinVerifyRollback=off`), `LateInjectionIsolation` also snapshots the target `ClassNode` in
+   `preApply` (resetting every ASM `LabelNode` in `finally` via `InsnList.resetLabels()` so Mixin's downstream
+   `MixinClassWriter(COMPUTE_FRAMES)` never reuses polluted `Label` state); if `postApply` ends with non-empty
+   `suppressedExceptions` and `BasicVerifier` fails on any method, it prunes unreferenced broken merged mixin methods
+   when the remaining class verifies, or rolls the entire `ClassNode` back cleanly with `ClassReader.EXPAND_FRAMES`.
 3. **Per-mixin drops** — the union of `KernelGuestMixinAdapter.unfitMixins` (below), the hand list
    `MergedBaseMixinCompat.SUPPRESSED_MIXINS`, and `-Dforbric.suppressMixins=config:Mixin,…`, minus
    `-Dforbric.keepMixins`. Dropping a mixin also drops every mixin that depends on an interface it contributed.
@@ -1279,9 +1321,12 @@ mod's own game is the base.
   A native occurrence whose operand the carrier changed is paired with its merged counterpart by the aligned consumer
   of its value (Mod Menu's constant hook wraps three buttons, as natively, not NeoForge's mods button as a fourth).
 - **Where the code went.** `MixinStubRebind` (now also with slices, a state-sharing redirect together with its siblings,
-  a head argument modifier together with the head callback it reads, and a `@ModifyVariable` whose slot is pinned by
-  the value it holds natively; judged at the Mixin level the mod is woven at), `MixinTwinRebind` (above), `MixinRenamedBodyEdges` (an edge injector on a body a
-  carrier renamed also reaches each method that only forwards to it), `MixinSplitBodyEdges` + `SplitBodyRuns` (the
+  a head argument modifier together with the head callback it reads, a `@ModifyVariable` whose slot is pinned by
+  the value it holds natively, and renamed+widened forwarding stubs under `-Dforbric.mixinStubRebind.renamed=off` —
+  e.g. `Explosion.finalizeExplosion(boolean)` in `carrier-stubs.txt`; judged at the Mixin level the mod is woven at),
+  `MixinTwinRebind` (above), `MixinRenamedBodyEdges` (an edge injector on a body a
+  carrier renamed also reaches each method that only forwards to it, and routes multi-return `RETURN` `@Inject`s across
+  `PIECE` bodies under `-Dforbric.renamedBodyEdges.pieceReturns=off`), `MixinSplitBodyEdges` + `SplitBodyRuns` (the
   start and end of a method a carrier split into pieces are the start of the first piece and the end of the last, and
   a cancel at the start skips the later pieces), `NativeCallInlining` (a carrier helper is
   inlined back where a mod's injector names a call the helper took), `MixinFieldInitialiserPlacement` (a mixin field
@@ -1289,8 +1334,10 @@ mod's own game is the base.
   the kernel routed through a thunk). A moved handler keeps its place in the mixin's declaration order.
 - **Decisions the carrier replaced.** `CarrierDecisions` (an injector at a vanilla decision moves onto the decision the
   carrier makes in its place, its answer's polarity mapped both ways), `CarrierGuardedPoints` (an `@Inject` the carrier
-  put behind a branch of its own moves back ahead of it), `CarrierDefaultChains` (a redirect of a vanilla call the
-  carrier now makes through an inherited implementation), `CarrierHelperResults` (an `@Inject` at a vanilla call the
+  put behind a branch of its own moves back ahead of it), `CarrierDefaultChains` (a `@Redirect`, `@WrapOperation(INVOKE)`
+  or `@ModifyExpressionValue(INVOKE)` of a vanilla call the carrier now makes through an inherited implementation —
+  up to 4-level chains under `-Dforbric.carrierDefaultChains.wrap=off`, and traversing forwarding stubs under
+  `-Dforbric.carrierDefaultChains.viaStub=off`), `CarrierHelperResults` (an `@Inject` at a vanilla call the
   carrier now makes inside a helper runs on the helper's answer, where that answer is proved to say whether the call
   was made; inside a body the carrier renamed whole, the renamed-body rule takes precedence), `CarrierReturnedCalls`
   (a wrap of a call whose answer was the method's answer), `CarrierMethodReferences` (a redirect inside a native lambda
@@ -1310,7 +1357,7 @@ mod's own game is the base.
   native read right after it), `NativeDeadValueConsumers` + `NativeValueRelay` (a value a guest changed is handed to
   the carrier's own consumer where the merged method now computes it for nothing), `NativeLocalPins` (a by-type
   `@Local` points at the local its own loader hands it), `NativeLocalMaterialization`, `MixinCapturedLocals` (a
-  `locals = CAPTURE_*` capture becomes `@Local`s that read the native locals), `MixinCameraRollAdapter`'s argument
+  `locals = CAPTURE_*` capture becomes `@Local`s that read the native locals, also traversing forwarding stubs), `MixinCameraRollAdapter`'s argument
   lists (an argument-list hook moves from the call its slice picks natively to the widened call that plays its role),
   and `MixinDelegationEquivalence` (report-only proof that an argument modifier with nothing to attach to loses
   nothing).
@@ -1464,7 +1511,11 @@ merge mutating a list fabric-api has frozen (`KernelPackRepair` documents both).
   main copies that set before NeoForge declares its registries, so their elements were sent and none of their tags, and
   a client joining with such a registry's tags unbound ended in "Network Protocol Error" (Ecliptic Seasons +
   Promenade). Both under `-Dforbric.datapackRegistryReconcile=off`.
-- **Data maps** — NeoForge data maps are loaded (`KernelNeoDataMapWatch`, `KernelNeoWorldgen`). Every holder-based
+- **Data maps & late reload context** — NeoForge data maps are loaded (`KernelNeoDataMapWatch`, `KernelNeoWorldgen`).
+  In `SimpleReloadInstance.startTasks`, `PostMixinFixups` + `KernelNeoDataMapWatch` also capture the live
+  `(ICondition.IContext, HolderLookup.Provider)` from already-injected NeoForge `ContextAwareReloadListener`s and
+  propagate it to late-added `ContextAwareReloadListener`s (such as porting-layer listeners wrapped inside Fabric's
+  `DataResourceLoader`), clearing it on `allDone.whenComplete` (`-Dforbric.lateReloadContext=off`). Every holder-based
   lookup ends in `Holder.Reference.getData`, which asked `key()` and threw `Trying to access unbound value` for a value
   not registered yet; vanilla's oxidation, waxing and stripping maps answer for any block. `UnboundHolderDataInjector`
   makes an unbound holder answer "no data" (a value with no key is in no data map), so NeoForge's hooks fall back to
@@ -2057,7 +2108,7 @@ The last round's results are in §19.
 
 ## 17. System properties
 
-Set with `-D` on the JVM. The installed profile sets none. There are 468 distinct `"forbric.*"` string literals in
+Set with `-D` on the JVM. The installed profile sets none. There are 507 distinct `"forbric.*"` string literals in
 `src/main` and `src/runtime`, 86 of them retired names (`ForbricSwitches.RETIRED`: setting one changes nothing and logs
 a WARN saying why, among them every MinecraftForge switch); a renamed switch's old name still works with a WARN
 (`ForbricSwitches.RENAMED`); almost every repair has an `-Dforbric.<name>=off` switch, and turning one off logs a
@@ -2101,6 +2152,8 @@ developer reaches for:
 | `forbric.mixinCompat` | `latest`: every Fabric config at Mixin's newest level instead of the level Fabric Loader gives its mod (§7.1) |
 | `forbric.captureLanding` | `off`: below 0.10.0, a TAIL capture the kernel moved after a call that falls into the tail's join gets no `NOP` to land on, and Mixin skips it (§7.1) |
 | `forbric.lateInjectionIsolation` | `off`: a MixinExtras late injector that fails in an optional mixin hands its whole target class back unwoven, as upstream (§7.2); on, a newer MixinExtras a guest starts after install takes the same path, and the log says so once |
+| `forbric.relaxedMixinVerifyRollback` | `off`: disables `preApply` `ClassNode` snapshot and `postApply` `BasicVerifier` orphan-prune/rollback after suppressed relaxed-mixin failures (§7.2) |
+| `forbric.skipMissingMixinConfigs` | `off`: declared mixin config resources absent from the classpath are handed to Mixin instead of skipped (§7.1) |
 | `forbric.relaxMixinOverwrites` | csv (`*` glob) of configs to relax |
 | `forbric.mixinDiagnostics` | keep injection requirements strict to surface every misfit |
 | `forbric.mixinFit` | `strict`: also drop `PARTIAL` mixins |
@@ -2116,10 +2169,10 @@ developer reaches for:
 
 **Native-equivalence mechanisms** (§7.4.1, §6; each `=off` turns one off and logs what is lost):
 `forbric.nativeOccurrences`, `forbric.addedCallOccurrences`, `forbric.nativeSliceOccurrences`, `forbric.returnOrdinals`,
-`forbric.shiftedPoints`, `forbric.vanillaEarlyReturns`, `forbric.mixinStubRebind`,
-`forbric.mixinTwinRebind`, `forbric.renamedBodyEdges`, `forbric.splitBodyEdges`,
+`forbric.shiftedPoints`, `forbric.vanillaEarlyReturns`, `forbric.mixinStubRebind` (and `.renamed`),
+`forbric.mixinTwinRebind`, `forbric.renamedBodyEdges` (and `.pieceReturns`), `forbric.splitBodyEdges`,
 `forbric.nativeCallInlining` (and `.registeredMixins`), `forbric.operationSeams.additions`, `forbric.mixinFieldInitialisers`, `forbric.expressionThunks`, `forbric.carrierDecisions`,
-`forbric.carrierGuardedPoints`, `forbric.carrierDefaultChains`, `forbric.carrierHelperResults`,
+`forbric.carrierGuardedPoints`, `forbric.carrierDefaultChains` (and `.wrap`, `.viaStub`), `forbric.carrierHelperResults`,
 `forbric.carrierReturnedCalls`, `forbric.carrierMethodReferences`, `forbric.replacedDecisionValues`,
 `forbric.nativeDecisionIsland`, `forbric.placementCallWitness`, `forbric.nativeValueStores`,
 `forbric.nativeConsumerStores`, `forbric.nativeDeadValueConsumers`, `forbric.nativeLocalPins`,
@@ -2129,8 +2182,9 @@ developer reaches for:
 `MixinPrivateDefaultCollision`), `forbric.lambdaShapeEvidence` (`LambdaShapeEvidence`: the lambda shapes a Fabric mod's
 game had that the base no longer gives, which the handler shims need before treating a handler as written for a live
 lambda), `forbric.postMixinFixups.nativeDelegation` (the delegated-constructor replay stands down where the mixin's
-own platform already delegates), `forbric.vanillaMemberTwins` (`VanillaMemberTwinInjector`: members vanilla has and
-the base lacks, re-added from the vanilla reference).
+own platform already delegates), `forbric.vanillaMemberTwins` (and `.stripAddedFinal`, `.builderCtors`;
+`VanillaMemberTwinInjector`: members vanilla has and the base lacks, re-added from the vanilla reference, plus
+carrier-added `ACC_FINAL` stripping and `$Builder`-backed constructors).
 
 **Diagnostics and test drivers**
 
@@ -2150,7 +2204,10 @@ the base lacks, re-added from the vanilla reference).
 `forbric.emptyFluidTypeTracker`, `forbric.supersededMixins`, `forbric.neoScanData` (the `ModFileScanData` index,
 §4.1), `forbric.modFilePerJar` (§4.1), `forbric.neoConditions.fabricPacksOnly` (§9.4), `forbric.fatalErrorWindow`
 (§3.2), `forbric.mixinPluginDefaults` (§7.2), `forbric.modClassOrder` and `forbric.enumExtensions.unassigned` (§5.2),
-`forbric.deferredStateCaches` and `forbric.fabricRegistryWindow` (§3.4).
+`forbric.deferredStateCaches` and `forbric.fabricRegistryWindow` (§3.4), `forbric.earlyModListContainers` (§3.2),
+`forbric.gameLibraryManifestMixins` and `forbric.isolateForeignBridgeServices` (§4.1),
+`forbric.foreignShimRegistries` (and `.onDemandBind`, §3.4/§5.1), `forbric.portingLayerMethodMerge` (and `.ctors`,
+§6), and `forbric.lateReloadContext` (§9.4).
 
 **Fabric adaptations on NeoForge's base** (§6; each restores what the mod does on native Fabric) —
 `forbric.itemDamageHandler`, `forbric.shearsRelayMobs`, `forbric.fluidReactionNeighbourChange` (and `.head`),
@@ -2514,7 +2571,7 @@ Located, not yet fixed (no impossibility proof):
   Two more things from those Windows runs are attributed to the mods themselves rather than the kernel: BCLib's
   `world-fixer` off-render-thread assertion (`Rendersystem called from wrong thread`) comes from vanilla's thread check
   plus BCLib/WunderLib's own threading, and the hotbar item's missing texture is the item's own shipped texture.
-- **Resolved on `enhance/mod-loading` (66 units)**:
+- **Merged from `enhance/mod-loading` into `main` (66 fix units + structural Fabric loading & Mixin compatibility pass)**:
   - **Installer (`#19`)**: `InProcessJavaTool` + `NeoFormInProcess` fall back in-process whenever
     `ProcessBuilder.start()` throws `IOException` (e.g. `EACCES`/`EPERM` in `exec`-restricted hosts such as FCL/Android),
     with full zh-CN/en localization across `InstallerText` while keeping machine-readable tags intact.
@@ -2531,6 +2588,25 @@ Located, not yet fixed (no impossibility proof):
     Loader `0.19.5` / `sponge-mixin 0.17.4+mixin.0.8.7` / `MixinExtras 0.5.5` / compatibility level `17004` upgrade
     (`#64`, including `At[]`/`Slice[]` array handling, `INVOKEVIRTUAL` handler call support in
     `SharedFinalSourceCertifier`, and native `Hooks.startServer` / internal ABI coverage).
+  - **Structural Fabric mod loading & Mixin compatibility (`0fa69397`)**: vanilla surface parity in
+    `VanillaMemberTwinInjector` (stripping carrier-added `ACC_FINAL` and synthesizing `$Builder`-backed constructors),
+    `KernelForeignShimRegistries` + `FabricRegistryWindowInjector` synchronous `RegisterEvent` delivery and on-demand
+    `DeferredHolder` binding during Fabric's open registry window, pre-`Bootstrap` `ModList` container seeding,
+    `GAMELIBRARY`/`LIBRARY` manifest `MixinConfigs` discovery and foreign Fabric-on-Forge bridge service isolation,
+    missing mixin config skipping, `LateInjectionIsolation` `ClassNode` snapshot / `LabelNode`-reset / `BasicVerifier`
+    orphan-prune and rollback, `PortingLayerMethodMerger` structural field/constructor/helper grafting with
+    classload-free frame computation and mutable static `Map` preservation, `SimpleReloadInstance` live reload-context
+    propagation to late `ContextAwareReloadListener`s, and unlocked general Mixin channels (`CarrierDefaultChains`
+    `@WrapOperation`/`@ModifyExpressionValue` + stub traversal, renamed forwarding stubs + stub-traversing local
+    capture, and `PIECE` multi-return `RETURN` `@Inject` routing).
+  - **Measured on `sweep300-20261211` (300-mod strict A/B server regression on NeoForge `26.2.0.93`, macOS)**:
+    primary-mod pass rate rose from `220/300 (73.3%)` to `235/300 (78.3%)` (+15 net; 365/365 active modules `OK`,
+    0 `CAUGHT`, 0 `mixin_fail`, 0 `ERROR`, `exit=0`), with Fabric primary mods rising from `91/150 (60.7%)` to
+    `105/150 (70.0%)` (+14 gained, 0 regressions) and NeoForge from `129/150 (86.0%)` to `130/150 (86.7%)`.
+    Remaining open categories from that sweep: deferred `ItemAbility` (`ItemStack.is(Items.SHEARS)` →
+    `canPerformAction`) bridging, deeper Mixin body rewrites on heavily refactored carrier methods, cross-ecosystem
+    optional-dependency class probes (where a Fabric mod sees a NeoForge soft dependency's mod id and links absent
+    Fabric API classes), foreign bridge mods (such as Connector / Forgified Fabric API), and mod-own bugs.
 - **Open in the gate harness**: nothing bounds a gate's whole run: a download that trickled held one sweep
   for 49 minutes, until the gate was ended by hand. A stop signal that reaches the soak between its client's start
   and the guarded wait still leaves the client running (a window of milliseconds; read from the code, not measured).
