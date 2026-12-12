@@ -2,6 +2,10 @@
 
 English | [简体中文](README.zh-CN.md)
 
+> **First-generation module (retired).** The active loader is [`forbric-kernel/`](../forbric-kernel/README.md)
+> (installed by `forbric-kernel-installer/`), which runs **Fabric and NeoForge** mods only and no longer
+> supports traditional MinecraftForge mods.
+
 A standalone, dependency-free installer that makes Forbric launchable from a stock Minecraft launcher
 (PCL2, HMCL, or anything else that reads the vanilla `versions/` layout). It is pure JDK — no third-party
 libraries — so the build produces one runnable jar.

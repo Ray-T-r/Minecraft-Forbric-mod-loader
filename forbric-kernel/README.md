@@ -2,8 +2,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A **sovereign** unified Minecraft mod loader that runs **Fabric + traditional MinecraftForge + NeoForge**
-mods on one Minecraft 26.2 instance — a ground-up rewrite of the `forbric-loader` "weld".
+A **sovereign** unified Minecraft mod loader that runs **Fabric + NeoForge**
+mods on one Minecraft 26.2 instance (traditional MinecraftForge-only mods are refused) — a ground-up rewrite
+of the `forbric-loader` "weld".
 
 For source development, start with [the development guide](run/README.md). From the repository root,
 `python3 tools/dev.py client` prepares an isolated game environment and launches the current kernel.
@@ -16,12 +17,15 @@ fabric-loader/Knot as host (8 substrate patches), real FML and FancyModLoader re
 driven side-by-side, over a byte-merged 3-ABI game base. It works, but a 38-wall root-cause census showed
 **~53% of the conflicts are direct artifacts of that architecture** (lifecycle-welding + multi-pipeline
 byte-merge). This kernel deletes the weld: **one** transforming classloader, **one** lifecycle state machine,
-**one** registry/tag model — with the three ecosystems reduced to adapters over kernel-owned services. No
-genuine loader lifecycle ever boots; the Forge/NeoForge universal jars are passive ABI carriers only.
+**one** registry/tag model — running **Fabric and NeoForge** over NeoForge's own patched game base, with
+the two ecosystems reduced to adapters over kernel-owned services (traditional MinecraftForge support and the
+3-ABI merged base were removed in Stage 4). No genuine loader lifecycle ever boots; the NeoForge universal
+jar is a passive ABI carrier only.
 
-The two wall categories a rewrite does *not* eliminate — guest-mixin/ABI mismatch against the merged base (C),
-and cross-ecosystem registry/tag/resource/network semantics (D) — become first-class kernel workstreams
-(the mixin adapter layer; the single-freeze registry model that makes "Tags not bound" structurally impossible).
+The two wall categories a rewrite does *not* eliminate — guest-mixin/ABI mismatch against NeoForge's patched
+base (C), and cross-ecosystem registry/tag/resource/network semantics (D) — become first-class kernel
+workstreams (the mixin adapter layer; the single-freeze registry model that makes "Tags not bound" structurally
+impossible).
 
 The milestone plan this was built against is not in the repository; what it asserted is, as the gate
 scripts under `run/` — one per milestone, each asserting on the real logs of a real instance.
@@ -32,42 +36,41 @@ scripts under `run/` — one per milestone, each asserting on the real logs of a
   the transform pipeline, the Mixin service, mapping, access, metadata, the vendored `net.fabricmc.api.*`
   surface. No game types.
 - **GAME side** (`ForbricClassLoader`, the one transforming CL, `forbric-kernel-runtime.jar`): everything that
-  references `net.minecraft.*` / `net.minecraftforge.*` / `net.neoforged.*` / `net.fabricmc.fabric.*` —
+  references `net.minecraft.*` / `net.neoforged.*` / `net.fabricmc.fabric.*` —
   registry/lifecycle/event/network/resource machinery — typed against the staged jars, JiJ-nesting MixinExtras.
 
 The old "Knot classloader split" law survives as the kernel's own boot↔game split.
 
-**Status of the game side:** filled. `src/runtime/java` (130 files at the time of writing; introduction.md §2
-keeps the current count) is compiled against the staged jars and shipped as `forbric-kernel-runtime.jar` —
-registry and lifecycle drivers, both families' setup phases, the condition evaluators, the pack sources, the
-unified Mods screen. An earlier revision of this file said it was empty, which was true when it was written
-and stopped being true without the sentence changing.
+**Status of the game side:** filled. `src/runtime/java` (see `introduction.md §2` for the current count) is
+compiled against the staged jars and shipped as `forbric-kernel-runtime.jar` — registry and lifecycle drivers,
+NeoForge's setup phases, the condition evaluators, the pack sources, the unified Mods screen. An earlier
+revision of this file said it was empty, which was true when it was written and stopped being true without
+the sentence changing.
 
-Injected bytecode still calls some boot-side statics directly, and a few classes are still synthesized at
-runtime with ASM by boot-side factories (`KernelModContainerFactory`, `KernelHudBridge`, `KernelGameLookup`) —
-those are the cases that cannot be compiled at all, and each says why where it lives.
+Injected bytecode still calls some boot-side statics directly, and `KernelModContainerFactory` synthesizes
+concrete FML container subclasses at runtime with ASM where boot-side code cannot link game types directly.
 
 ## The unified API (`net.forbric.api`)
 
-Being grown domain by domain: the vocabulary and services the kernel and all three compatibility layers align to,
+Being grown domain by domain: the vocabulary and services the kernel and both compatibility layers align to,
 instead of accommodating each other pairwise. Parent-pinned in `DelegationPolicy` for the same reason
 `net.fabricmc.api.` is — exactly one copy per JVM.
 
 | type | what it replaced |
 |---|---|
-| `Ecosystem` | five different ecosystem enums (two with different spellings, one missing NeoForge, one dead) plus a hand-written translator |
-| `ForeignType` | pairs of adjacent Forge/NeoForge class-name literals at each call site |
+| `Ecosystem` | five different ecosystem enums (`FABRIC` and `NEOFORGE`; traditional MinecraftForge is `LoaderKind.MINECRAFTFORGE` and refused) plus a hand-written translator |
+| `ForeignType` | scattered NeoForge runtime class-name literals at each call site |
 | `DiscoveredMod`, `UnifiedDependency` | moved here from `kernel.metadata`; the one mod model |
 | `ModPresence` | `boot.KernelForeignMods`; the one answer to "is mod X running", which injected bytecode now calls as `net/forbric/api/ModPresence.isLoaded` |
 | `ModCatalog` | the one list a player sees, and what became of each mod — `OK`, `DEGRADED` or `FAILED` |
 
 Two rules it is built on, both learned the hard way:
 
-- **The hub carries per-family divergence as data; it does not average it away.** An earlier unified subscriber
-  registration broke three things at once (see `KernelEventSubscribers`' own javadoc). So `ForeignType` maps
-  *names* only — the two `ServerModLoader.load` triggers keep their different descriptors and different hooks.
-- **Not every grouping is a missing split.** `LoaderProbePolicy.Family` stays two-valued on purpose: a NeoForge
-  mod probing for MinecraftForge's `FMLLoader` must still be told yes.
+- **The hub carries per-ecosystem divergence as data; it does not average it away.** An earlier unified
+  subscriber registration broke three things at once (see `KernelEventSubscribers`' own javadoc). So
+  `ForeignType` maps *names* only, while lifecycle hooks keep their exact descriptors.
+- **Loader-probe answers follow the arbitrated ecosystem.** `LoaderProbePolicy` answers `Class.forName`
+  platform probes consistently with whichever ecosystem owns the calling jar.
 
 ## Compatibility contracts
 
@@ -88,11 +91,12 @@ method (`MixinOverlapLint`), and one mod's injector taking a call that another m
 (`ContendedCallSites`: Mixin runs every injector before any config plugin's `postApply`, so the injector keeps the
 call and the patch finds nothing, as it does with both mods in any game that runs Mixin's own applicator).
 
-## Shared assets (kept, not rewritten)
+## Game artifacts
 
-The merged-base pipeline stays in `../forbric-loader`: `src/tools/{MergedBaseBuilder,MergedLinkChecker,
-RuntimeInteropPatcher}` + `run/{build-merged-base,assemble-*-runtime}.sh` produce the 3-ABI game jar and the
-passive runtime jars. The kernel consumes them (compileOnly for typing, runtime-supplied at launch). LGPL /
+`tools/dev.py prepare` (reusing `../forbric-kernel-installer`'s artifact pipeline) builds and stages the three
+local game artifacts under `.dev/staged/run/`: NeoForge's patched game (`patched-mc-neoforge-26.2.jar`), the
+passive NeoForge runtime carrier (`neoforge-runtime.jar`), and the resources-only `vanilla-reference-26.2.jar`
+sidecar. The kernel consumes them (`compileOnly` for typing, runtime-supplied at launch). LGPL /
 Mojang-derived artifacts are never bundled.
 
 ## Milestones
@@ -104,9 +108,9 @@ onwards as unfinished long after their gates were passing — so the scripts the
 | gate | what it proves |
 |---|---|
 | `gate-m0` | build + the whole unit suite (asserted from the JUnit XML, not gradle's exit code) + discovery vs an independent parser |
-| `gate-m1` / `gate-m3` | merged base boots to Done with zero mods; both Forge-family baselines + a real `@Mod`, natively |
+| `gate-m1` / `gate-m3` | NeoForge's patched base boots to Done with zero mods; NeoForge baseline + a real `@Mod`, natively |
 | `gate-m2` / `gate-m2b` | a real Fabric mod, then full fabric-api, with no Fabric Loader anywhere |
-| `gate-m4` / `gate-m4-canary` / `gate-m7-neo` | real third-party Fabric and NeoForge mods in one server, on the carrier that still holds MinecraftForge; pure NeoForge |
+| `gate-m4` / `gate-m4-canary` / `gate-m7-neo` | real third-party Fabric and NeoForge mods in one server; pure NeoForge |
 | `gate-m9-client` | the client half: a 97-jar pack into a world, the unified Mods screen, a clean exit |
 | `gate-m12` … `gate-m16` | multiplayer over a real socket, an anti-cheat's opinion, a pure Fabric server (with a Forge+Fabric universal jar that must load as Fabric), a universal jar's channel on its NeoForge half, NeoForge's configuration-phase config sync |
 | `gate-m17` | the installer, resolved and launched the way a launcher does it |
@@ -175,15 +179,14 @@ The rest (`m8`, `m10`, `m11`, `m18`–`m23`) each pin one previously-shipped def
 had not been run for a day when that was last measured, and one of them had been red the whole time — which is
 why `gate-m0` now refuses to report on a test task that did not execute.
 
-The old `forbric-loader` is kept runnable as the **differential oracle**, and still builds the shared game
-artifacts the kernel consumes. It refuses a merged base that declares removed mutable ancestors
-(`required-ancestor-compositions.tsv`); the kernel runs on NeoForge's own base, which declares none.
+The old `forbric-loader` is kept only as a first-generation differential reference and holds legacy test
+fixtures; it no longer builds any game artifact the kernel consumes.
 
 ## Generic compatibility and protocol extensions
 
 Mixin suppression, contributed interfaces, call relocation and local capture follow actual source/current bytecode and control-flow evidence. Class names, mod ids, handler names and fixed ordinals no longer authorize these compatibility rules. An unproved callback is never moved across another event's effects. Native-reference hashes establish provenance rather than pinning a mod release.
 
-A mod's declarations to other mods cross ecosystems (`CrossEcosystemDeclarations`). A Fabric mod's `custom` values appear in its `[modproperties]` table, as FML's TOML reader would type them. The class names it declares under a namespaced entrypoint key appear there too, but only under a key some reader's own bytecode reads as a `String` and none reads as anything else. A Forge-family mod's namespaced properties that name classes its own jar defines are Fabric entrypoints of that key; any other value stays a property only. A class that reads `getModProperties()` out of a Forge-family `ModList` sees, in that class only, the Fabric mods that declare something (`DeclarationReaderModListInjector`). If adding them fails, that class gets the native answer and a `SUSPECTED` finding names it. Other `ModList` readers, such as the Mods screen, the handshake and version checks, keep the native list.
+A mod's declarations to other mods cross ecosystems (`CrossEcosystemDeclarations`). A Fabric mod's `custom` values appear in its `[modproperties]` table, as FML's TOML reader would type them. The class names it declares under a namespaced entrypoint key appear there too, but only under a key some reader's own bytecode reads as a `String` and none reads as anything else. A NeoForge mod's namespaced properties that name classes its own jar defines are Fabric entrypoints of that key; any other value stays a property only. A class that reads `getModProperties()` out of NeoForge's `ModList` sees, in that class only, the Fabric mods that declare something (`DeclarationReaderModListInjector`). If adding them fails, that class gets the native answer and a `SUSPECTED` finding names it. Other `ModList` readers, such as the Mods screen, the handshake and version checks, keep the native list.
 
 Optional SDKs publish independent adapters through `META-INF/services/net.forbric.api.ProtocolExtension`, with one registry per game loader. Providers can offer absent APIs, register transforms, receive configuration lifecycle events and provide configuration screens.
 

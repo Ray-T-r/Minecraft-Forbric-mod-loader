@@ -222,7 +222,7 @@ Fabric 和 NeoForge 在构造函数里需要的状态正好相反，所以内核
 - 一个 mod 自己的 id 优先于别的 mod 用 `provides` 声明的同名别名，不管谁先到：`KernelFabricLoader.register`、`ModConstructionOrder` 和 `ModPresence` 的索引都先收齐所有真实 id，再收别名，和 `DuplicateModArbiter` 从不让别名占用 id 的规则一致。owo-sentinel 嵌在需要 owo-lib 的 mod 里，它 provides `owo`，而且不依赖任何已安装的 mod，所以先注册；结果 owo-lib 本身被当成"重复 id"丢掉，连同它的别名 `owo-impl`。现在装了 owo-lib 时 sentinel 本身也不加载，和 Fabric Loader 的解析器一样（每个 id 只加载一个 mod，provides 也算，见上文）；两者都保留的情况下（`mods/` 里的两个 jar，或被留下的内嵌 mod），仍由真实 id 优先的顺序决定。
 - `ModConstructionOrder` 按拓扑顺序构造 NeoForge mod —— 一个 mod 排在它依赖的、以及它声明 `AFTER` 的所有 mod 之后；并列时按字母序；遇到环会点名报出，不会悄悄拆开（`-Dforbric.modOrder=name` 恢复按文件名排序）。只要依赖顺序被用上了，启动日志每次都会给出结论，而不只是在有类被挪动时才说：一行以 `[Forbric/Order] construction order is dependency order` 开头的日志，不管这些类是被重新排过，还是本来就按这个顺序被发现（gate-m9 和 `run/compat/assert.sh` 找的正是这句话；`ConstructionOrderVerdictTest`）；排序被关掉，或者依赖顺序里一个正在构造的类都没提到时，会另有一行说明。还有一种情况仍然一声不响：依赖顺序为空时什么都不写，而 `-Dforbric.crossEcosystemPresence=off` 会让构建这个顺序所用的列表变空，于是这个开关也顺带把 NeoForge 的构造退回到按发现顺序，日志里却没有任何一行提到（未解决，见 §19）。Fabric mod 按 Fabric Loader 自己的顺序初始化，即按 mod id 排序（`FabricLoadOrder`；`-Dforbric.fabricOrder=off` 让它们回到拓扑顺序）。
 
-## 5. 由内核驱动的三个生态
+## 5. 由内核驱动的生态
 
 ### 5.1 Fabric —— 不运行任何 Fabric Loader 代码
 

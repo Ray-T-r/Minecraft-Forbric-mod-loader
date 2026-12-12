@@ -591,7 +591,7 @@ classpath (first-URL-wins would otherwise let it shadow the winner and contribut
   Loader's own order, by mod id (`FabricLoadOrder`; `-Dforbric.fabricOrder=off` puts them back on the topological
   order).
 
-## 5. The three ecosystems, driven by the kernel
+## 5. The ecosystems, driven by the kernel
 
 ### 5.1 Fabric — no Fabric Loader code runs
 

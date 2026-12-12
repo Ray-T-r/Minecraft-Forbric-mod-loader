@@ -6,8 +6,7 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 This repository contains four modules, all Apache-2.0:
 
     forbric-kernel/            the sovereign kernel — the current loader, which
-                               runs Fabric, MinecraftForge and NeoForge mods in
-                               one instance
+                               runs Fabric and NeoForge mods in one instance
     forbric-kernel-installer/  the standalone installer for the kernel; it builds
                                the game artifacts on the user's own machine
     forbric-loader/            the first-generation loader, kept as a differential
@@ -56,7 +55,7 @@ forbric-kernel-installer
 ================================================================================
 forbric-kernel-installer is Forbric's own code. At install time it downloads and
 BUILDS, on the user's own machine, artifacts that are not part of this
-repository — game files from Mojang and the Forge-family runtime jars — each of
+repository — game files from Mojang and the NeoForge runtime jar — each of
 which keeps its own licence and its publisher's terms. Those artifacts are never
 published by this project.
 

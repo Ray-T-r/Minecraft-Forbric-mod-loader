@@ -1,6 +1,8 @@
 # forbric-installer
 [English](README.md) | 简体中文
 
+> **第一代模块（已退役）。** 当前维护的加载器是 [`forbric-kernel/`](../forbric-kernel/README.zh-CN.md)（由 `forbric-kernel-installer/` 安装），仅支持运行 **Fabric 与 NeoForge** mod，已不再支持传统 MinecraftForge mod。
+
 一个独立、无依赖的安装器，让 Forbric 能从现成的 Minecraft 启动器（PCL2、HMCL，或其他任何读取原版 `versions/` 目录结构的启动器）启动。它只用 JDK，不依赖任何第三方库，所以构建产出的是一个可直接运行的 jar。
 
 它做两件事：

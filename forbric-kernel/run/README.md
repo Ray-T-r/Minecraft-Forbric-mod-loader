@@ -11,10 +11,11 @@ python3 tools/dev.py client
 ```
 
 On Windows, use `py tools/dev.py client` (or `python` if that is your Python command). The first run
-prepares the game automatically: it downloads Minecraft 26.2, assembles both carriers and the merged base,
-checks their links, downloads platform libraries/assets and pinned Fabric API/Energy APIs, builds the two
-canary mods the unit tests read (`forbric-loader/run/livemod-src*`, as `build-testmods.sh` does), then builds and
-launches the kernel. Later launches reuse those inputs and rebuild changed kernel source.
+prepares the game automatically: it downloads Minecraft 26.2, builds NeoForge's patched game, the NeoForge
+carrier and the vanilla-reference sidecar, checks their links, downloads platform libraries/assets and pinned
+Fabric API/Energy APIs, builds the NeoForge canary mod the unit tests read (`forbric-loader/run/livemod-src-neoforge`,
+as `build-testmods.sh` does), then builds and launches the kernel. Later launches reuse those inputs and rebuild
+changed kernel source.
 
 Everything goes under `forbric-kernel/.dev/`: `minecraft/` holds upstream downloads and build caches,
 `staged/run/` holds the assembled game inputs, `api/` holds the compile APIs, `client/` and `server/`
@@ -141,9 +142,9 @@ changed a fixture *world* by hand (the cache keys on jars and sources, not on sa
 | `forbric-kernel/run/compat/` | Compatibility sweep, evidence and platform tools; see [PROTOCOL.md](compat/PROTOCOL.md) |
 | `forbric-kernel/.dev/`, `run/client-*/`, `run/server-*/` | Ignored local runtime state |
 | `forbric-kernel/build/` | Build outputs, test reports and gate logs |
-| `forbric-loader/src/tools/` | Shared standalone merge/link tools; no bootstrap required for `mergeToolsJar` |
+| `forbric-kernel/src/main/java/net/forbric/kernel/linkcheck/` | Standalone link checker bundled into the installer (`:linkCheckJar`) |
 | `forbric-kernel-installer/` | Current player installer and the artifact pipeline reused by `devToolsJar` |
-| `forbric-loader/run/launch-*.sh`, `forbric-installer/` | First-generation boot and installer paths |
+| `forbric-loader/`, `forbric-installer/` | Retired first-generation boot and installer modules |
 
 Keep new probes under `forbric-kernel/canary/` and verification tools under `run/compat/`, rather than
 inside an instance directory. The old scripts retain their paths because existing gates and external

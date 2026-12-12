@@ -2,45 +2,45 @@
 
 [English](README.md) | 简体中文
 
-一个**自主**的统一 Minecraft mod 加载器，在同一个 Minecraft 26.2 实例上运行 **Fabric + 传统 MinecraftForge + NeoForge** 的 mod。它从零重写了 `forbric-loader` 的“焊接方案”。
+一个**自主**的统一 Minecraft mod 加载器，在同一个 Minecraft 26.2 实例上运行 **Fabric + NeoForge** 的 mod（仅支持传统 MinecraftForge 的 mod 会被拒绝）。它从零重写了 `forbric-loader` 的“焊接方案”。
 
 做源码开发的话，先看[开发指南](run/README.md)。在仓库根目录运行 `python3 tools/dev.py client`，会准备一个隔离的游戏环境，然后启动当前的内核。Gradle 还提供 `prepareDev`、`runClient`、`runServer`、`toolTest` 和 `integrationTest` 这几个任务。
 
 ## 为什么重写
 
-`../forbric-loader` 做到三合一的办法是*把三个真正的独立加载器焊接在一起*：以真正的 fabric-loader/Knot 为宿主（8 个底座补丁），借助反射冒充，并排驱动真正的 FML 和 FancyModLoader，底下是一个按字节合并出来的 3-ABI 游戏基底。这套方案能用，但对 38 堵墙做的一次根因普查表明，**约 53% 的冲突直接由这种架构造成**（生命周期焊接 + 多条流水线的字节合并）。本内核删掉了焊接方案：**一个**转换型类加载器，**一个**生命周期状态机，**一套**注册表/标签模型；三个生态都只是构建在内核自有服务之上的适配器。真正的加载器生命周期从不启动，Forge/NeoForge 的通用 jar 只是被动的 ABI 载体。
+`../forbric-loader` 做到三合一的办法是*把三个真正的独立加载器焊接在一起*：以真正的 fabric-loader/Knot 为宿主（8 个底座补丁），借助反射冒充，并排驱动真正的 FML 和 FancyModLoader，底下是一个按字节合并出来的 3-ABI 游戏基底。这套方案能用，但对 38 堵墙做的一次根因普查表明，**约 53% 的冲突直接由这种架构造成**（生命周期焊接 + 多条流水线的字节合并）。本内核删掉了焊接方案：**一个**转换型类加载器，**一个**生命周期状态机，**一套**注册表/标签模型——在 NeoForge 自己打过补丁的游戏基底上运行 **Fabric 和 NeoForge**，两个生态都只是构建在内核自有服务之上的适配器（传统 MinecraftForge 支持与 3-ABI 合并基底已在第 4 阶段移除）。真正的加载器生命周期从不启动，NeoForge 的通用 jar 只是被动的 ABI 载体。
 
-重写*消除不了*的两类墙是第三方 mixin/ABI 与合并基底不匹配（C），以及跨生态的注册表/标签/资源/网络语义（D）。它们成了内核的一等工作线：mixin 适配器层；只冻结一次的注册表模型，它让“Tags not bound”在结构上不可能发生。
+重写*消除不了*的两类墙是第三方 mixin/ABI 与 NeoForge 补丁基底不匹配（C），以及跨生态的注册表/标签/资源/网络语义（D）。它们成了内核的一等工作线：mixin 适配器层；只冻结一次的注册表模型，它让“Tags not bound”在结构上不可能发生。
 
 构建它时依据的里程碑计划不在仓库里。不过计划断言的内容都在，就是 `run/` 下的闸门脚本：每个里程碑一个，各自对真实实例的真实日志做断言。
 
 ## 架构（两侧，没有 JPMS 模块层）
 
 - **引导侧**（系统类加载器，`forbric-kernel.jar`）：类加载、发现、依赖解析、转换流水线、Mixin 服务、映射、访问权限、元数据，以及内置的 `net.fabricmc.api.*` 接口面。不含任何游戏类型。
-- **游戏侧**（`ForbricClassLoader`，唯一的转换型类加载器，`forbric-kernel-runtime.jar`）：所有引用 `net.minecraft.*` / `net.minecraftforge.*` / `net.neoforged.*` / `net.fabricmc.fabric.*` 的代码，也就是注册表、生命周期、事件、网络、资源这些机制。这一侧针对暂存的 jar 编译，并以 JiJ 方式内嵌 MixinExtras。
+- **游戏侧**（`ForbricClassLoader`，唯一的转换型类加载器，`forbric-kernel-runtime.jar`）：所有引用 `net.minecraft.*` / `net.neoforged.*` / `net.fabricmc.fabric.*` 的代码，也就是注册表、生命周期、事件、网络、资源这些机制。这一侧针对暂存的 jar 编译，并以 JiJ 方式内嵌 MixinExtras。
 
 旧的“Knot 类加载器分离”法则留了下来，成了内核自己的引导侧↔游戏侧分离。
 
-**游戏侧现状**：已填满。`src/runtime/java`（撰写本文时有 130 个文件，最新数量见 introduction.md §2）针对暂存的 jar 编译，作为 `forbric-kernel-runtime.jar` 分发。里面有注册表和生命周期驱动、两个 Forge 系的初始化阶段、条件求值器、包来源，以及统一的 Mods 界面。本文件的早先版本说它是空的。写那句话时确实如此，后来情况变了，那句话却一直没改。
+**游戏侧现状**：已填满。`src/runtime/java`（最新数量见 `introduction.zh-CN.md` §2）针对暂存的 jar 编译，作为 `forbric-kernel-runtime.jar` 分发。里面有注册表和生命周期驱动、NeoForge 的初始化阶段、条件求值器、包来源，以及统一的 Mods 界面。本文件的早先版本说它是空的。写那句话时确实如此，后来情况变了，那句话却一直没改。
 
-注入的字节码仍会直接调用一些引导侧的静态成员。还有少数类仍由引导侧的工厂（`KernelModContainerFactory`、`KernelHudBridge`、`KernelGameLookup`）在运行时用 ASM 合成。这些是根本没法编译的情况，每一处都在所在位置写明了原因。
+注入的字节码仍会直接调用一些引导侧的静态成员；引导侧无法直接链接游戏类型时，由 `KernelModContainerFactory` 在运行时用 ASM 合成具体的 FML 容器子类。
 
 ## 统一 API（`net.forbric.api`）
 
-正在按领域逐个扩充。它是内核和三个兼容层共同对齐的词汇与服务，免得各层两两互相迁就。它在 `DelegationPolicy` 里固定交给父加载器，理由和 `net.fabricmc.api.` 一样：每个 JVM 里恰好只有一份。
+正在按领域逐个扩充。它是内核和两个兼容层共同对齐的词汇与服务，免得各层两两互相迁就。它在 `DelegationPolicy` 里固定交给父加载器，理由和 `net.fabricmc.api.` 一样：每个 JVM 里恰好只有一份。
 
 | 类型 | 取代了什么 |
 |---|---|
-| `Ecosystem` | 五个不同的生态枚举（两个拼写不同，一个缺了 NeoForge，一个已经没人用），外加一段手写的互相转换代码 |
-| `ForeignType` | 每个调用点上成对相邻的 Forge/NeoForge 类名字面量 |
+| `Ecosystem` | 五个不同的生态枚举（现为 `FABRIC` 与 `NEOFORGE`；传统 MinecraftForge 属于 `LoaderKind.MINECRAFTFORGE` 并被拒绝），外加一段手写的互相转换代码 |
+| `ForeignType` | 分散在各调用点上的 NeoForge 运行时类名字面量 |
 | `DiscoveredMod`, `UnifiedDependency` | 从 `kernel.metadata` 移到这里；唯一的 mod 模型 |
 | `ModPresence` | `boot.KernelForeignMods`；“mod X 是否在运行”的唯一答案，注入的字节码现在通过 `net/forbric/api/ModPresence.isLoaded` 调用它 |
 | `ModCatalog` | 玩家看到的唯一列表，以及每个 mod 的最终结果：`OK`、`DEGRADED` 或 `FAILED` |
 
 它建立在两条规则上，两条都是吃过亏才学到的：
 
-- **中枢把各 Forge 系之间的分歧当作数据保留，不取平均把它抹掉**。早先一版统一的订阅者注册一下子弄坏了三样东西（见 `KernelEventSubscribers` 自己的 javadoc）。所以 `ForeignType` 只映射*名字*，两个 `ServerModLoader.load` 触发点保留各自不同的描述符和不同的钩子。
-- **不是每次归并都意味着漏了拆分。**`LoaderProbePolicy.Family` 故意只有两个取值：一个 NeoForge mod 探测 MinecraftForge 的 `FMLLoader` 时，仍然必须得到肯定的回答。
+- **中枢把各生态之间的分歧当作数据保留，不取平均把它抹掉**。早先一版统一的订阅者注册一下子弄坏了三样东西（见 `KernelEventSubscribers` 自己的 javadoc）。所以 `ForeignType` 只映射*名字*，生命周期钩子各自保留确切描述符。
+- **平台探测回答遵循仲裁归属的生态。** `LoaderProbePolicy` 按调用方 jar 所属生态一致地回答 `Class.forName` 平台探测。
 
 ## 兼容契约
 
@@ -48,10 +48,9 @@
 
 退出时，游戏自己的退出线程结束后，如果撑住 JVM 的只剩“停在等待里、没有任何还在运行的线程能唤醒”的非守护线程（闲置的线程池、没人关闭的 mod 工作线程、错过最后一次通知的工作线程），退出守护线程会直接结束 JVM；不看线程是谁、哪个 mod 起的。注册表初始化按完整循环记录回调，正常返回才发布；注册窗口关闭后只补新增对象，不重复初始化已有对象。公开 entrypoint 和 API 的名称仍作为协议边界保留。第三方 mod 互相争用同一指令的冲突会被报告，不再由加载器内置具名优先级决定谁丢功能；结果与 Mixin 自己处理这两个 mod 时一致：一个 mod 的注入器拿走了另一个 mod 在配置插件 `postApply` 里用原始 ASM 寻找的调用时，Mixin 先应用所有注入器、后调用 `postApply`，所以注入器保有该调用、补丁什么也找不到，`ContendedCallSites` 会点名两个 mod 和这条调用。
 
-## 共用部分（沿用，未重写）
+## 游戏产物
 
-合并基底的流水线留在 `../forbric-loader` 里：`src/tools/{MergedBaseBuilder,MergedLinkChecker,
-RuntimeInteropPatcher}` + `run/{build-merged-base,assemble-*-runtime}.sh` 产出 3-ABI 游戏 jar 和被动运行时 jar。内核使用这些产物（编译时用 compileOnly 提供类型，启动时由运行环境提供）。LGPL 和 Mojang 衍生的产物从不打包进来。
+`tools/dev.py prepare`（复用 `../forbric-kernel-installer` 的产物构建流水线）会在 `.dev/staged/run/` 下构建并暂存三份本地游戏产物：NeoForge 打过补丁的游戏（`patched-mc-neoforge-26.2.jar`）、被动的 NeoForge 运行时载体（`neoforge-runtime.jar`），以及只含资源的原版参照旁挂 jar（`vanilla-reference-26.2.jar`）。内核消费这些产物（编译时用 `compileOnly` 提供类型，启动时由运行环境提供）。LGPL 和 Mojang 衍生的产物从不打包进来。
 
 ## 里程碑
 
@@ -60,9 +59,9 @@ RuntimeInteropPatcher}` + `run/{build-merged-base,assemble-*-runtime}.sh` 产出
 | 闸门 | 证明了什么 |
 |---|---|
 | `gate-m0` | 构建 + 整个单元测试套件（依据 JUnit XML 断言，不看 gradle 的退出码）+ 发现结果与一个独立解析器的比对 |
-| `gate-m1` / `gate-m3` | 合并基底在零 mod 下启动到 Done；两个 Forge 系的基线 + 一个真实的 `@Mod`，以原生方式加载 |
+| `gate-m1` / `gate-m3` | NeoForge 补丁基底在零 mod 下启动到 Done；NeoForge 基线 + 一个真实的 `@Mod`，以原生方式加载 |
 | `gate-m2` / `gate-m2b` | 先是一个真实的 Fabric mod，再是完整的 fabric-api，全程没有任何 Fabric Loader |
-| `gate-m4` / `gate-m4-canary` / `gate-m7-neo` | 真实的第三方 Fabric 和 NeoForge mod 同在一个服务端（运行时里仍带着 MinecraftForge）；纯 NeoForge |
+| `gate-m4` / `gate-m4-canary` / `gate-m7-neo` | 真实的第三方 Fabric 和 NeoForge mod 同在一个服务端；纯 NeoForge |
 | `gate-m9-client` | 客户端这一半：97 个 jar 的整合包进入世界、统一的 Mods 界面、干净退出 |
 | `gate-m12` … `gate-m16` | 走真实 socket 的多人游戏、一款反作弊的判定、纯 Fabric 服务端（带一个必须按 Fabric 加载的 Forge+Fabric 通用 jar）、通用 jar 经 NeoForge 半边的网络频道、NeoForge 配置阶段的配置同步 |
 | `gate-m17` | 安装器，按启动器的方式解析并启动 |
@@ -97,13 +96,13 @@ RuntimeInteropPatcher}` + `run/{build-merged-base,assemble-*-runtime}.sh` 产出
 
 其余闸门（`m8`、`m10`、`m11`、`m18`–`m23`）各自锁定一个曾经发布出去的缺陷。上次统计时，二十五个闸门里有十六个已有一天没跑过，其中一个一直是红的。所以 `gate-m0` 现在拒绝为没有实际执行的测试任务出报告。
 
-旧的 `forbric-loader` 仍保持可运行，用作**差分对照基准**，并且仍负责构建内核所用的共享游戏产物。它会拒绝声明了被移除的有状态父类（`required-ancestor-compositions.tsv`）的合并基底；内核运行在 NeoForge 自己的基底上，而该基底不声明任何此类父类。
+旧的 `forbric-loader` 仅作为第一代差分参考和历史测试夹具保留，不再构建内核所用的任何游戏产物。
 
 ## 通用兼容规则与协议扩展
 
 Mixin 的跳过、接口保留、调用重定位和局部变量选择来自实际源字节码、当前目标和控制流证据。类名、mod id、处理器名或固定 ordinal 不再作为这批兼容规则的许可条件；无法证明的回调不会被搬到另一个事件顺序。原生参考索引中的哈希用于验证证据来源，不用于限制某个 mod 版本。
 
-mod 写给其他 mod 的声明可以跨生态读取（`CrossEcosystemDeclarations`）。Fabric mod 的 `custom` 值会出现在它的 `[modproperties]` 表里，类型与 FML 读 TOML 得到的一致。它在带命名空间的 entrypoint 键下声明的类名也会出现在同名键下，前提是某个读取方自己的字节码把这个键当 `String` 读，且没有读取方把它当成别的类型。Forge 家族 mod 带命名空间、值是它自己 jar 里定义的类名的属性，会成为同名键的 Fabric entrypoint；其他值只保留为属性。一个从 Forge 家族 `ModList` 读 `getModProperties()` 的类，在这个类里能看到有声明的 Fabric mod（`DeclarationReaderModListInjector`）；追加这些 Fabric mod 时如果出错，这个类拿到原生结果，并记一条点名它的 `SUSPECTED` finding；Mods 界面、握手、版本检查等其他 `ModList` 读取方仍然只看到原生列表。
+mod 写给其他 mod 的声明可以跨生态读取（`CrossEcosystemDeclarations`）。Fabric mod 的 `custom` 值会出现在它的 `[modproperties]` 表里，类型与 FML 读 TOML 得到的一致。它在带命名空间的 entrypoint 键下声明的类名也会出现在同名键下，前提是某个读取方自己的字节码把这个键当 `String` 读，且没有读取方把它当成别的类型。NeoForge mod 带命名空间、值是它自己 jar 里定义的类名的属性，会成为同名键的 Fabric entrypoint；其他值只保留为属性。一个从 NeoForge `ModList` 读 `getModProperties()` 的类，在这个类里能看到有声明的 Fabric mod（`DeclarationReaderModListInjector`）；追加这些 Fabric mod 时如果出错，这个类拿到原生结果，并记一条点名它的 `SUSPECTED` finding；Mods 界面、握手、版本检查等其他 `ModList` 读取方仍然只看到原生列表。
 
 可选 SDK 通过 `META-INF/services/net.forbric.api.ProtocolExtension` 提供独立协议适配器，每个游戏类加载器拥有自己的注册表。新增协议可以提供缺失 API、注册转换、接收配置生命周期和提供配置界面。
 

@@ -2,6 +2,10 @@
 
 English | [简体中文](README.zh-CN.md)
 
+> **First-generation module (retired).** The active loader is [`forbric-kernel/`](../forbric-kernel/README.md)
+> (installed by `forbric-kernel-installer/`), which runs **Fabric and NeoForge** mods only and no longer
+> supports traditional MinecraftForge mods.
+
 A **clean-room unified Minecraft mod loader** that loads **Fabric** mods (`fabric.mod.json`) and both
 **Forge-family** kinds — traditional MinecraftForge (`META-INF/mods.toml`) and NeoForge
 (`META-INF/neoforge.mods.toml`) — in one Minecraft 26.2 instance.

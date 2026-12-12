@@ -1,4 +1,4 @@
-Forbric Kernel — a sovereign unified Minecraft mod loader (Fabric + Forge + NeoForge)
+Forbric Kernel — a sovereign unified Minecraft mod loader (Fabric + NeoForge)
 Copyright 2026 The Forbric Project
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
@@ -27,15 +27,16 @@ forbric-loader module (also Apache-2.0, The Forbric Project).
 ================================================================================
 NOT reused: Forge Mod Loader (FML) / FancyModLoader (LGPL)
 ================================================================================
-The kernel's Forge/NeoForge compatibility is an independent clean-room
+The kernel's NeoForge compatibility (and the metadata reader used to recognise
+and refuse legacy MinecraftForge jars) is an independent clean-room
 implementation written from public formats and runtime contracts (the mods.toml
 schema, JarInJar metadata, the IEventBus/registry API contracts, the Maven
 version-range grammar, Mixin). It contains NO source from FML or FancyModLoader
 (GNU LGPL v2.1+), which were consulted only as behavioural references.
 
-The genuine Forge / NeoForge universal jars are NEVER bundled — they are
-runtime-supplied (compileOnly linkage only) and act solely as passive ABI
-carriers. No FML/FancyModLoader lifecycle is booted or reflectively driven.
+The genuine NeoForge universal jar is NEVER bundled — it is runtime-supplied
+(compileOnly linkage only) and acts solely as a passive ABI carrier. No
+FML/FancyModLoader lifecycle is booted or reflectively driven.
 
 ================================================================================
 Mappings
